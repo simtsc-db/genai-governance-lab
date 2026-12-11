@@ -751,6 +751,15 @@ def is_marked(display_name, external_id) -> bool:
 
 # The exact (title, description) pairs lab versions have set on their Genie space: the earlier version's and the
 # current one (LAB_GENIE_TITLE / LAB_GENIE_DESCRIPTION, used by 16_genie_agent to create and update the space).
+def lab_synthetic_tag(endpoint) -> str | None:
+    """The value of the endpoint's lab_synthetic tag (None if untagged). The lab changes an existing serving endpoint's
+    ACL only while this is exactly 'true'."""
+    for t in getattr(endpoint, "tags", None) or []:
+        if getattr(t, "key", None) == "lab_synthetic":
+            return getattr(t, "value", None)
+    return None
+
+
 LAB_GENIE_TITLE = "Clinic visits (GenAI governance lab)"
 LAB_GENIE_DESCRIPTION = "Synthetic visit data. Unity Catalog masks and a row filter apply per user. GenAI governance lab."
 LAB_GENIE_PAIRS = (

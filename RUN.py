@@ -11,6 +11,7 @@
 # MAGIC | `preflight` | the table of what `run` would do: will run / will SKIP and why / needs a manual step. Changes nothing. |
 # MAGIC | `run` | preflight, then (only with confirm=yes) the whole suite; skips finished steps, resumes an unfinished suite. `lab` also creates the personas and schedules one evidence run about 24 h later |
 # MAGIC | `results` | the latest suite: MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard link |
+# MAGIC | `evidence` | `lab` only, with confirm=yes: run the evidence job now for the latest finished suite (when its scheduled run didn't happen) |
 # MAGIC | `uninstall-plan` | what uninstall would remove. Changes nothing. |
 # MAGIC | `uninstall` | the plan, then (only with confirm=yes) export and remove everything the lab created, personas included |
 # MAGIC
@@ -81,6 +82,8 @@ try:
         out = {"suite_run_id": lab.run()}
     elif cfg.action == "results":
         out = {k: v for k, v in lab.results().items() if k != "rows"}
+    elif cfg.action == "evidence":
+        out = {k: v for k, v in lab.evidence().items() if k != "rows"}
     elif cfg.action == "uninstall-plan":
         out = lab.teardown(apply=False)
     elif cfg.action == "uninstall":

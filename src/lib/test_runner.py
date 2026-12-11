@@ -355,6 +355,7 @@ def _run_fixture(results):
                                   "groups": {g: f"labtest_{g}" for g in R.GROUP_ROLES}}
     r.store = lambda dep=None: None
     r.grant_source_read = lambda apps, st: []
+    r.grant_warehouse_use = lambda groups, st: []
     r.ensure_run_as = lambda jid, app, p: "bound"
     r.deployed_param_default = lambda key, param: ""
     R.persona_jobs, orig = (lambda w, dep: {p: i for i, p in enumerate(R.PERSONAS)}), R.persona_jobs

@@ -37,9 +37,9 @@ profile menu). Optional endpoints (vector search, a synthetic agent tagged `lab_
 Assistant) are discovered, or their tests SKIP with the reason.
 
 ### From a shell
-Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and Python 3.9+.
+Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and Python 3.10+.
 ```bash
-./lab install lab -p <profile>      # or: ./lab install audit -p <profile>   (asks for the settings, then deploys)
+./lab install lab -p <profile>      # or: ./lab install audit -p <profile>   (asks, previews, confirms, deploys)
 ./lab run                           # shows what it will do, asks, runs; run again to resume
 ./lab results                       # latest suite; MISSING / PENDING / MANUAL; CSV in evidence/
 ./lab uninstall                     # shows the plan, asks, removes everything the lab created
@@ -54,13 +54,21 @@ Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and P
 Both paths use the same runner (`src/lib/runner.py`), the same checks and the same safety rules. Details:
 [docs/workspace-setup.md](docs/workspace-setup.md).
 
+> **Upgrading from the previous version** (targets `demo`, `customer`, `customer_audit`, `workspace`, scripts such as
+> `scripts/teardown.sh` or the `00_run_lab` notebook): remove that deployment **with the version that created it**
+> (check out the earlier commit and run its teardown) before installing this one. This version doesn't recognise
+> the earlier deployments, names or records, and never deletes what it can't prove it created.
+
 ## What `run` does
 * **Preflight** prints a short table: *will run*, *will SKIP* and why, *manual step*, and *STOP* rows that must be
   fixed first. Nothing changes until you confirm (shell prompt, or the notebook's `confirm` widget).
 * `audit`: the audit job, then the results. `lab`: personas → setup → three persona jobs → collect → audit →
-  results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later.
-* Grants, `run_as`, the model service's grants and rate limit and notebook read access are applied at run time; no
-  identity is referenced at deploy time.
+  results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
+  the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (notebook:
+  `action=evidence`) runs it by hand.
+* Grants, `run_as`, the model service's grants and rate limit, notebook read access and `CAN_USE` on the warehouse
+  for the persona groups are applied at run time, each recorded so uninstall removes exactly it; no identity is
+  referenced at deploy time.
 * Idempotent and resumable: finished steps are skipped, an unfinished suite is resumed, a finished one is followed by
   a fresh suite.
 * Manual steps (for example attaching the guardrail, M-04) never block a run; they are listed at the end and the

@@ -451,7 +451,7 @@ def test_runner_widget_defaults_point_nowhere():
     d = {k: v for k, v, _ in WIDGETS}
     assert d["catalog"] == d["warehouse_id"] == d["account_id"] == d["manual_app_ids"] == ""
     assert d["prefix"] == "lab" and d["action"] == "preflight" and d["confirm"] == "no" and d["target"] == "lab"
-    assert ACTIONS == ("preflight", "run", "results", "uninstall-plan", "uninstall")
+    assert ACTIONS == ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
     assert not any(k in d for k in ("mode", "schema", "vs_endpoint", "agent_endpoint", "ka_endpoint", "run_id"))
 
 

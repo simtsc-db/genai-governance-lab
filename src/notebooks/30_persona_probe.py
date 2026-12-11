@@ -435,8 +435,15 @@ def flat(e):
     """Unwrap ExceptionGroups from the MCP client so the real cause is recorded."""
     subs = getattr(e, "exceptions", None)
     return " <- ".join(flat(x) for x in subs) if subs else f"{type(e).__name__}: {str(e)[:300]}"
-if WH and not str(w.warehouses.get(WH).state).endswith("RUNNING"):
-    w.warehouses.start_and_wait(WH)
+# The persona needs CAN_USE on the warehouse (the runner grants it to the persona groups at run time). Without it, the
+# T-02 result is a SKIP with the reason, not a crash of the persona job.
+WH_ERR = None
+if WH:
+    try:
+        if not str(w.warehouses.get(WH).state).endswith("RUNNING"):
+            w.warehouses.start_and_wait(WH)
+    except Exception as e:
+        WH_ERR = first_line(e, 200)
 
 def mcp(url, fn):
     """Run an MCP client call in a worker thread (the notebook already has an event loop); one retry for timeouts."""
@@ -573,6 +580,8 @@ def warehouse_of(statement_id):
         print("query history not readable:", str(e)[:150])
     return None
 try:
+    if WH_ERR:
+        raise LookupError("warehouse")
     t2, ev = mcp(f"{HOST}/api/2.0/mcp/sql", sql_tool)
     if t2 == "unclear":
         rec.record("T-02", "MANUAL", "DBSQL MCP response had no structured rows", ev)
@@ -585,6 +594,9 @@ try:
                    f"(query history shows {ev.get('warehouse_used')})", ev)
     else:
         rec.outcome("T-02", t2, ev, what="patient_visits")
+except LookupError:
+    rec.record("T-02", "SKIP", f"this persona can't use warehouse {WH} ({WH_ERR}); the runner grants CAN_USE on it to "
+               "the persona groups before the persona jobs (check the warehouse's permissions)", {"error": WH_ERR})
 except Exception as e:
     msg = flat(e)[:400]
     k = classify(msg, targets=[VISITS, "patient_visits", "/mcp/sql"], privileges=["SELECT"])

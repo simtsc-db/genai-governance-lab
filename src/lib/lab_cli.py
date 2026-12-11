@@ -7,6 +7,7 @@
   ./lab preflight            what run would do (changes nothing)
   ./lab run                  preflight, confirm, then run (idempotent; resumes an unfinished suite)
   ./lab results              latest suite, MISSING / PENDING / MANUAL; writes evidence/results-<target>-<suite>.csv
+  ./lab evidence             lab target: run the evidence job now for the latest finished suite
   ./lab uninstall [--plan]   plan, confirm, then remove everything the lab created (--plan: only the plan)
 
 Common options: -t audit|lab (default: the target installed last), -p PROFILE (default: the one used at install),
@@ -26,12 +27,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 
-from runner import (TARGETS, ConfigError, NotConfirmed, Runner, Stop, parse_config, pick_warehouse,  # noqa: E402
-                    rows_csv)
+from checks import lab_names  # noqa: E402
+from runner import (TARGETS, ConfigError, NotConfirmed, Runner, Stop, dashboard_title, parse_config,  # noqa: E402
+                    pick_warehouse, render_table, rows_csv)
 
 STATE_DIR = os.path.join(".databricks", "lab")          # gitignored (.databricks/)
 _PROFILE_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
-COMMANDS = ("install", "preflight", "run", "results", "uninstall")
+COMMANDS = ("install", "preflight", "run", "results", "evidence", "uninstall")
 
 
 def parse_args(argv: list) -> argparse.Namespace:
@@ -49,6 +51,8 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("--plan", action="store_true", help="uninstall: show the plan only")
     p.add_argument("--yes", "-y", action="store_true", help="confirm without asking")
     a = p.parse_args(argv)
+    if a.command == "evidence" and (a.target or a.target_opt) == "audit":
+        p.error("the audit target has no evidence run")
     if a.command == "install" and not (a.target or a.target_opt):
         p.error("install needs a target: ./lab install audit | ./lab install lab")
     if a.target and a.target_opt and a.target != a.target_opt:
@@ -164,8 +168,32 @@ def export_local(root: str, target: str, rows: list) -> str | None:
     return out
 
 
+def install_preview(target: str, cfg, host: str, user: str, warehouse_note: str) -> str:
+    """What `bundle deploy` will create or update, as a table (shown before anything is deployed)."""
+    n = lab_names(cfg.prefix)
+    jobs = [n["jobs"]["lab_audit"]] + ([n["jobs"][k] for k in ("lab_setup", "lab_persona_clinician",
+                                                              "lab_persona_pii_reader", "lab_persona_outsider",
+                                                              "lab_collect", "lab_evidence", "lab_teardown")]
+                                       if target == "lab" else [])
+    rows = [("deploy", "target", f"{target} (bundle genai-governance-lab)"),
+            ("deploy", "workspace", f"{host} as {user}"),
+            ("deploy", "schema", f"{cfg.full_schema}" + (f", {cfg.tools_schema}" if target == "lab" else "")
+             + " (no grants)"),
+            ("deploy", "jobs", ", ".join(jobs) + (" (no run_as)" if target == "lab" else "")),
+            ("deploy", "files", f"this folder's files, to the bundle folder .bundle/genai-governance-lab/{target}")]
+    if target == "lab":
+        rows.append(("deploy", "model service", f"{cfg.full_schema}.{n['chat']} (no grants, no rate limit)"))
+    rows += [("later", "warehouse", f"{cfg.warehouse_id}: {warehouse_note} (used by ./lab run)"),
+             ("later", "run", f"./lab run shows its own preflight (personas, grants, dashboard "
+                             f"{dashboard_title(cfg.prefix, target)!r}) and asks again"),
+             ("never", "identities", "nothing identity-related is deployed: no personas, grants or ACLs")]
+    return render_table(rows)
+
+
 def install(args, root: str, run=subprocess.run) -> int:
     target = args.target
+    if not args.yes and not sys.stdin.isatty():
+        raise Stop("./lab install is interactive; without a terminal, pass the settings and --yes")
     saved = load_settings(root, target)
     was_uninstalled = bool(saved.get("uninstalled"))
     s = merged_settings(args, saved)
@@ -187,9 +215,12 @@ def install(args, root: str, run=subprocess.run) -> int:
     if target == "lab" and not s["account_id"]:
         s["account_id"] = str(getattr(w.config, "account_id", "") or "")
     cfg = config_for("install", target, s)
-    print(f"installing the {target} target: catalog {cfg.catalog}, schema {cfg.schema}, prefix {cfg.prefix}, "
-          f"warehouse {note}" + (f", account {cfg.account_id or '(not set: run will ask for it)'}"
-                                 if target == "lab" else ""))
+    me = w.current_user.me()
+    print(f"INSTALL PREVIEW (nothing deployed yet)\n{install_preview(target, cfg, w.config.host, me.user_name, note)}"
+          + (f"\naccount ID: {cfg.account_id or '(not set: ./lab run will stop until it is given)'}"
+             if target == "lab" else ""))
+    if not confirmer(args)(f"deploy the {target} target as shown above?"):
+        raise NotConfirmed("install not confirmed: nothing was deployed or saved")
     save_settings(root, target, s)
     stale = os.path.join(root, ".databricks", "bundle", target)
     if was_uninstalled and os.path.isdir(stale):
@@ -220,6 +251,8 @@ def main(argv: list, root: str = ROOT) -> int:
             r.preflight()
         elif args.command == "run":
             r.run()
+        elif args.command == "evidence":
+            r.evidence()
         elif args.command == "results":
             out = export_local(root, target, r.results()["rows"])
             if out:

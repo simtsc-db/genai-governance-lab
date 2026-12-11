@@ -6,10 +6,11 @@ identical.
 
 | | Shell | Git folder |
 |---|---|---|
-| install | `./lab install audit` or `./lab install lab` (bundle validate + deploy) | bundle panel > target `audit` or `lab` > **Deploy** |
+| install | `./lab install audit` or `./lab install lab` (preview, confirm, bundle validate + deploy) | bundle panel > target `audit` or `lab` > **Deploy** |
 | what would happen | `./lab preflight` | `RUN` notebook, `action=preflight` |
 | run | `./lab run` (asks before it changes anything) | `action=run`, `confirm=yes` |
 | results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `action=results` |
+| evidence now (`lab`) | `./lab evidence` | `action=evidence`, `confirm=yes` |
 | uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `action=uninstall-plan`, then `action=uninstall` with `confirm=yes` |
 
 ```
@@ -73,8 +74,17 @@ preflight checks items 4 and 5 and lists the rest as a *manual step*.
 ## Prerequisites
 * A **workspace admin** runs the lab (checklist item 4), with `CREATE SCHEMA` and `MANAGE` on the catalog.
 * A **serverless SQL warehouse**, serverless notebooks and jobs; for the Git-folder path, Git folders.
-* Shell path: the Databricks CLI, signed in (`databricks auth login -p <profile>`), and Python 3.9+. The first `./lab`
-  call installs the pinned Python dependencies (`src/constraints.txt`) into `.databricks/lab/venv` if needed.
+* Shell path: the Databricks CLI, signed in (`databricks auth login -p <profile>`), and Python 3.10+. If the Python
+  found doesn't have exactly the versions pinned in `src/constraints.txt`, `./lab` installs them into
+  `.databricks/lab/venv` (once) and uses that.
+* `lab` only: you can manage the permissions of the warehouse (workspace admin, or `CAN_MANAGE` on it), because the
+  personas need `CAN_USE` on it. Preflight stops otherwise.
+
+**Upgrading from the previous version.** Deployments made with the earlier targets (`demo`, `customer`,
+`customer_audit`, `workspace`), scripts (`scripts/run_demo.sh`, `scripts/teardown.sh`, ...) or the `00_run_lab`
+notebook must be removed **with that version** (check out the commit that created them and run its teardown) before
+you install this one. This version uses other names and records, doesn't recognise those deployments, and never
+deletes what it can't prove it created.
 * `lab` only: the account ID, and for the evidence run `SELECT` on `system.access.audit` and
   `system.ai_gateway.usage`.
 
@@ -95,8 +105,10 @@ or exclude the lab's `prefix` from the sync.
 ## Install
 **Shell.** `./lab install lab -p <profile>` (or `audit`). It asks for the settings (or takes `--catalog`, `--prefix`,
 `--warehouse`, `--account-id`; `--yes` for no questions), resolves a blank warehouse to the first available serverless
-one, saves the settings, then runs `databricks bundle validate --strict` and `databricks bundle deploy` for that
-target. Run it again to redeploy (for example after pulling a new version).
+one, prints a preview of what the deploy creates (target, workspace, user, catalog and schemas, every job, the model
+service, the files) and asks for confirmation (non-interactive: `--yes` is required). Only then does it save the
+settings and run `databricks bundle validate --strict` and `databricks bundle deploy` for that target. Run it again to
+redeploy (for example after pulling a new version).
 
 **Git folder.** Workspace > your user folder > **Create > Git folder**, paste the repository URL, check out the branch
 (your Git credentials need read access: Settings > Linked accounts). Optionally edit the `catalog` / `prefix` defaults
@@ -128,13 +140,23 @@ With any STOP row nothing happens. Otherwise run asks for confirmation (shell: `
   O-03 and G-04 are PENDING). Before the persona jobs the runner gives each persona `CAN_READ` on the folder that
   holds the deployed notebooks (with a before/after receipt) and sets **`run_as`** on each persona job and verifies
   it, before every run. The probe also checks it runs as exactly that persona (`expected_principal`): if not, the
-  persona job **fails** without writing results, and the runner records the SKIPs itself.
+  persona job **fails** without writing results, and the runner records the SKIPs itself. The runner also gives the
+  persona groups **`CAN_USE` on the warehouse** (only where a group has no entry yet, each with a before/after
+  receipt; uninstall removes exactly that entry). A persona that still can't use the warehouse records T-02 as SKIP
+  with the reason instead of failing its job.
 
 **Idempotent and resumable.** Every step is logged in `lab_runner_steps` under one suite run ID. If a step fails, the
 run stops (collect and audit never run on partial persona results); fix the cause and run again: it resumes the
 unfinished suite at the first step that didn't succeed and reruns every step after it. When the last suite finished,
 the next run starts a fresh suite (for example after you attached the M-04 guardrail). Waits are bounded per job;
 the persona probe keeps its 65-second pauses for the rate-limit test.
+
+**Evidence run (latest suite only).** The runner sets the evidence job's parameters for the suite and its one-off
+schedule in two separate updates and reads each back; the schedule is recorded only once it reads back as set.
+Only the latest suite has a scheduled evidence run: a new suite replaces a pending one for an earlier suite (`run`
+warns, and that suite's O-01 … O-03 / G-04 stay PENDING). If the schedule can't be set, `run` says *not scheduled*;
+the next day run `./lab evidence` (notebook: `action=evidence`), which runs the job for the latest finished suite with
+its persona IDs and sealed table IDs.
 
 **Results dashboard.** The runner creates it once per deployment (in the deployment folder, recorded in the sealed
 generation record), binds it to the warehouse of the run and publishes it. A dashboard of the same name that the
@@ -219,8 +241,12 @@ uninstall still removes those. You still need the Service Principal User role on
      the results dashboard (only if its live ID, name and folder still match the record), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
-     and nothing is dropped; never `CASCADE`), then the jobs and the bundle's deployment folder. The Git folder is not
-     touched.
+     and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively: every
+     object in it is checked first, and only content the lab provably created is deleted, one object at a time
+     (bundle state and artifacts, synced copies of the lab's own files, the runner's records, recorded dashboards),
+     then the emptied folders. Anything else (a same-name dashboard the lab has no record of, a file someone added,
+     a file of an earlier lab version) is listed for manual review, nothing in the folder is deleted and uninstall
+     stops; run it again once you removed or moved those items. The Git folder is not touched.
 
 **Deployment generations (install again after an uninstall).** A deployment's first `run` (in
 **both** targets: an audit run creates a generation too) or `uninstall` records a **generation ID** in its
@@ -257,6 +283,7 @@ the lab's. Check each item, remove it by hand if it is, then run `uninstall` aga
 done). The cases are:
 - audit results tables that existed before the deployment's first run, have no recorded table ID, or were replaced;
 - identities or ACL entries whose live state no longer matches their receipt;
-- a results dashboard that was renamed or moved;
+- a results dashboard that was renamed or moved, or whose folder can't be read;
+- anything in the deployment folder the lab can't prove it created (see the last uninstall phase);
 - Genie spaces without creation proof;
 - objects left in a schema after the scoped cleanup.

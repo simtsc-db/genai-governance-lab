@@ -41,7 +41,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
-    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -290,6 +290,10 @@ if AGENT:
     def agent_acl():
         from databricks.sdk.service.serving import ServingEndpointAccessControlRequest, ServingEndpointPermissionLevel
         ep = w.serving_endpoints.get(AGENT)
+        # Re-checked on the live endpoint right before its ACL changes: the runner picks only endpoints tagged
+        # lab_synthetic=true, and a tag removed since then means the endpoint is no longer the lab's to touch.
+        if lab_synthetic_tag(ep) != "true":
+            return "skip: the endpoint is no longer tagged lab_synthetic=true; its ACL was not changed"
         wanted = [(G_CLIN, "CAN_QUERY")]
         note = add_acl_entries("serving-endpoints", ep.id, wanted,
             lambda: w.serving_endpoints.get_permissions(ep.id),
