@@ -232,7 +232,12 @@ uninstall still removes those. You still need the Service Principal User role on
      nothing is dropped: the tables are listed for manual review and the teardown stops. Otherwise each table is
      dropped (`DROP TABLE`, never `CASCADE`) and verified gone. This phase is resumable: a rerun after a partial drop
      treats the dropped tables as gone and drops the rest;
-  3. removes the `CAN_READ` entries the runner added, each only if it is still exactly that entry, then deletes only
+  3. removes the ACL entries the runner added (`CAN_READ` on the notebooks for each persona's application ID,
+     `CAN_USE` on the warehouse for each persona group), each only if it is still exactly that entry. A group entry
+     is removed only while the group of that name is still the group recorded when it was added (same immutable
+     ID, same name, the only group with that name); a renamed, replaced or duplicated group is manual review, checked
+     before any ACL is changed. The `<prefix>_teardown` job applies the same rule to the endpoint ACL entries it
+     removes. Then it deletes only
      identities with a **receipt**, only if the live ID, displayName and (service principals) applicationId all
      match it, and verifies each is gone. Only a structured not-found counts as gone, never an error message.
      Provided identities are released, not deleted. Anything else is **unresolved**: it stays recorded and the
@@ -241,12 +246,15 @@ uninstall still removes those. You still need the Service Principal User role on
      the results dashboard (only if its live ID, name and folder still match the record), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
-     and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively: every
-     object in it is checked first, and only content the lab provably created is deleted, one object at a time
-     (bundle state and artifacts, synced copies of the lab's own files, the runner's records, recorded dashboards),
-     then the emptied folders. Anything else (a same-name dashboard the lab has no record of, a file someone added,
-     a file of an earlier lab version) is listed for manual review, nothing in the folder is deleted and uninstall
-     stops; run it again once you removed or moved those items. The Git folder is not touched.
+     and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively, and where an
+     object sits is never taken as proof of ownership. An object is deleted only if a record names it: the files the
+     bundle deployed (exact path and type from the bundle's own `state/deployment.json`, and only if that record is the
+     one this deployment generation saw when it started), the bundle's state files by name, the runner's own records,
+     and the dashboards the bundle state or the runner recorded (ID and path). Folders are removed only if they are on
+     the expected path list and empty by then. Anything else (a file under `state/` or `artifacts/` the bundle didn't
+     record, an extra folder, a same-name dashboard the lab has no record of, a file of an earlier lab version) is
+     listed for manual review: nothing in the folder is deleted and uninstall stops; run it again once you removed or
+     moved those items. The Git folder is not touched.
 
 **Deployment generations (install again after an uninstall).** A deployment's first `run` (in
 **both** targets: an audit run creates a generation too) or `uninstall` records a **generation ID** in its

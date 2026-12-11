@@ -41,7 +41,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
-    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -82,13 +82,21 @@ def add_acl_entries(obj_type, obj_id, wanted, get_acl, patch):
     manifest ONLY entries that were absent before and are present now. Pre-existing entries are never claimed."""
     before = direct_entries(get_acl())
     groups_before = {g for g, _ in before}
-    add = [(g, lvl) for g, lvl in wanted if g not in groups_before]
+    # ACL entries name the group; the group's immutable ID is recorded too, so teardown removes an entry only while
+    # the group of that name is still the same group (not renamed, not deleted and recreated).
+    ids = {}
+    for g, _ in wanted:
+        named = groups_named(w, g)
+        if len(named) == 1:
+            ids[g] = named[0][0]
+    add = [(g, lvl) for g, lvl in wanted if g not in groups_before and g in ids]
     if add:
         patch(add)
     after = direct_entries(get_acl())
     confirmed = [(g, lvl) for g, lvl in add if (g, lvl) in after and (g, lvl) not in before]
     for g, lvl in confirmed:
-        man.add("acl_entry", f"{obj_type}|{obj_id}|group|{g}|{lvl}", {"confirmed_absent_before": True})
+        man.add("acl_entry", f"{obj_type}|{obj_id}|group|{g}|{lvl}", {"confirmed_absent_before": True,
+                                                                     "group_id": ids[g]})
     return (f"added and confirmed {len(confirmed)} of {len(add)} new entr{'y' if len(add) == 1 else 'ies'}; "
             f"{len(wanted) - len(add)} group(s) already had an entry (not claimed, kept by teardown)")
 

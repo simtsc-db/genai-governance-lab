@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 
 from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
                     RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
-                    is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
+                    group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
                     q, sealed_table_drop_decision, verify_sealed_table_id)
 
 ACTIONS = ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
@@ -941,65 +941,74 @@ def dashboard_trash_check(rec: dict, rid: str, live) -> str | None:
 
 
 RUNNER_FILES = ("generation.json", "identity_store.json", "teardown_checkpoint.json")
-BUNDLE_OWNED_DIRS = ("state", "artifacts")          # written only by the bundle engine
+BUNDLE_STATE_FILES = ("deployment.json", "metadata.json", "terraform.tfstate", "resources.json")
+EXPECTED_DIRS = ("state", "files", "artifacts", "artifacts/.internal", "runner")   # created empty by bundle / runner
 NOTEBOOK_EXTS = (".py", ".sql", ".scala", ".r", ".ipynb")
 
 
-def folder_decisions(objs: list, root: str, source_files: set, dashboards: set) -> tuple:
-    """Decide every object in a deployment folder BEFORE anything is deleted.
-    objs          [(workspace path, object type, resource_id)] of everything under root, recursively
-    source_files  repository-relative paths of the lab's own files (the bundle syncs them to <root>/files)
-    dashboards    IDs of dashboards the bundle state or the runner recorded
-    -> (delete [(path, type)] files first, then folders deepest first; manual [why]) where only content the lab
-       provably created is deleted: bundle state and artifacts, synced copies of the lab's files, the runner's own
-       records, recorded dashboards. Anything else is manual review (the folder is kept)."""
+def deployed_objects(doc) -> dict:
+    """{deployment-root-relative path: object type} of what the bundle recorded in state/deployment.json: every
+    synced file (notebooks without their extension) and the bundle's own state files. {} if doc isn't a readable
+    deployment record (then nothing the bundle synced can be proven)."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("files"), list) or not doc.get("id"):
+        return {}
+    out = {f"state/{n}": "FILE" for n in BUNDLE_STATE_FILES}
+    for f in doc["files"]:
+        lp = str((f or {}).get("local_path") or "")
+        parts = lp.split("/")
+        if not lp or lp.startswith("/") or any(x in ("", ".", "..") for x in parts):
+            continue                                       # never a path outside files/
+        nb = (f or {}).get("is_notebook") is True
+        if nb:
+            stem, ext = posixpath.splitext(lp)
+            lp = stem if ext.lower() in NOTEBOOK_EXTS else lp
+        out[f"files/{lp}"] = "NOTEBOOK" if nb else "FILE"
+    return out
+
+
+def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict) -> tuple:
+    """Decide every object in a deployment folder BEFORE anything is deleted. Location is never ownership: an object
+    is deleted only if a record names it.
+    objs        [(workspace path, object type, resource_id)] of everything under root, recursively
+    recorded    {root-relative path: object type} the bundle recorded for this deployment (deployed_objects)
+    dashboards  {dashboard ID: root-relative path or None} the bundle state or the runner recorded
+    The runner's own record files (runner/<RUNNER_FILES>) are recorded by name. A folder is deleted only if its path
+    is expected (EXPECTED_DIRS, or a parent of a recorded path) and, as everything else must be proven too, it is
+    empty by then. -> (delete [(path, type)]: files first, then folders deepest first, the root last;
+                       manual [why]: anything else; with any manual item the caller deletes nothing)"""
     root = ws_path(root).rstrip("/")
+    owned = dict(recorded)
+    owned.update({f"runner/{n}": "FILE" for n in RUNNER_FILES})
+    want_dirs = set(EXPECTED_DIRS)
+    for rel in list(owned) + [r for r in dashboards.values() if r]:
+        parts = rel.split("/")[:-1]
+        want_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
     files, dirs, manual = [], [], []
     for path, otype, rid in objs:
         path = ws_path(str(path)).rstrip("/")
+        otype = str(otype or "")
         if not path.startswith(root + "/"):
             manual.append(f"{path}: outside the deployment folder")
             continue
         rel = path[len(root) + 1:]
-        top, _, rest = rel.partition("/")
-        otype = str(otype or "")
         if otype == "DIRECTORY":
-            if top in ("files", "runner", "resources", *BUNDLE_OWNED_DIRS):
+            if rel in want_dirs:
                 dirs.append(path)
             else:
-                manual.append(f"{path}: folder the lab doesn't create")
-            continue
-        ok = False
-        if top in BUNDLE_OWNED_DIRS and rest:
-            ok = otype in ("FILE", "NOTEBOOK")
-        elif top == "runner":
-            ok = otype == "FILE" and rest in RUNNER_FILES
-        elif top == "files" and rest:
-            ok = otype in ("FILE", "NOTEBOOK") and (rest in source_files or (
-                otype == "NOTEBOOK" and any(rest + x in source_files for x in NOTEBOOK_EXTS)))
-        if otype == "DASHBOARD":
-            ok = str(rid or "") in dashboards and top in ("resources", rel)
-        if ok:
+                manual.append(f"{path} (folder): not on the lab's expected paths")
+        elif otype == "DASHBOARD":
+            rid = str(rid or "")
+            if rid in dashboards and dashboards[rid] in (None, rel):
+                files.append((path, otype))
+            else:
+                manual.append(f"{path} (dashboard {rid or '?'}): not a dashboard the lab recorded")
+        elif owned.get(rel) == otype:
             files.append((path, otype))
         else:
-            manual.append(f"{path} ({otype or 'unknown type'}): not provably the lab's")
+            manual.append(f"{path} ({otype or 'unknown type'}): not recorded as deployed by the lab"
+                          + (f" (recorded as {owned[rel]})" if rel in owned else ""))
     dirs = sorted(set(dirs), key=lambda d: (-d.count("/"), d))
     return files + [(d, "DIRECTORY") for d in dirs] + [(root, "DIRECTORY")], manual
-
-
-def local_source_files(root: str) -> set:
-    """Repository-relative paths of the lab's own files under root (what the bundle syncs); empty if root isn't
-    the lab's checkout (then nothing synced can be proven)."""
-    if not os.path.isfile(os.path.join(root, "databricks.yml")):
-        return set()
-    out = set()
-    skip = {".git", ".databricks", "local", "evidence", "__pycache__", ".venv"}
-    for d, subdirs, names in os.walk(root):
-        subdirs[:] = [x for x in subdirs if x not in skip]
-        for n in names:
-            if not n.endswith(".pyc"):
-                out.add(os.path.relpath(os.path.join(d, n), root).replace(os.sep, "/"))
-    return out
 
 
 def dashboard_title(prefix: str, target: str) -> str:
@@ -1509,7 +1518,9 @@ class Runner:
         if not create:
             return None
         gen = new_generation_id()
+        bundle_doc = self.deployment_record(dep.root) or {}
         self.write_text(p, seal({"generation": gen, "deployment_key": key, "audit_job": dep.jobs.get("lab_audit"),
+                                 "bundle_deployment_id": str(bundle_doc.get("id") or "") or None,
                                  "created_by": self.me.user_name, "created_at": str(now()), "actions": []}))
         back = self._read_optional(p, "generation record")
         if back is None or unseal(back, f"generation record {p}").get("generation") != gen:
@@ -2175,16 +2186,20 @@ class Runner:
                 raise Stop(f"warehouse {wid} not found while granting CAN_USE")
             if before:
                 continue                                  # an entry the lab didn't add: kept as it is, not recorded
+            named = groups_named(self.w, g)
+            if len(named) != 1:
+                raise Stop(f"{len(named)} workspace groups are named {g}: the CAN_USE entry can't be tied to one")
+            gid = named[0][0]
             self.w.permissions.update("warehouses", wid, access_control_list=[
                 AccessControlRequest(group_name=g, permission_level=PermissionLevel.CAN_USE)])
             after = sorted(retry(lambda g=g: self.principal_levels("warehouses", wid, "group", g) or [],
                                  sleep=self.sleep, ok=lambda v: v == ["CAN_USE"]))
             if after != ["CAN_USE"]:
                 raise Stop(f"CAN_USE on warehouse {wid} for {g} not visible as exactly CAN_USE (got {after})")
-            st.add_receipt("acl", f"warehouses|{wid}|{role}", g, "", "",
+            st.add_receipt("acl", f"warehouses|{wid}|{role}", g, gid, "",
                            {"confirmed_absent_before": True, "before": [], "after": ["CAN_USE"], "level": "CAN_USE",
-                            "principal_type": "group", "principal": g, "object": f"warehouse {wid}",
-                            "created_at": str(now())})
+                            "principal_type": "group", "principal": g, "principal_id": gid,
+                            "object": f"warehouse {wid}", "created_at": str(now())})
             added.append(g)
         return added
 
@@ -2416,8 +2431,25 @@ class Runner:
                     todo.append(o.path)
         return out
 
-    def source_files(self) -> set:
-        return local_source_files(self.source_dir)
+    def deployment_record(self, root: str) -> dict | None:
+        """The bundle's own record of this deployment (state/deployment.json), None if missing or not JSON."""
+        text = self._read_optional(f"{root}/state/deployment.json", "bundle deployment record")
+        try:
+            return json.loads(text) if text is not None else None
+        except ValueError:
+            return None
+
+    def folder_records(self, root: str, gen_rec: dict, cp_dashboard: dict | None, bundle_dashboards) -> tuple:
+        """(recorded objects, recorded dashboards) for folder_decisions. The bundle's deployment record counts only
+        if it is the one this generation recorded when it started (same deployment ID)."""
+        doc = self.deployment_record(root)
+        want = (gen_rec or {}).get("bundle_deployment_id")
+        recorded = deployed_objects(doc) if doc and want and str(doc.get("id")) == str(want) else {}
+        dash = {str(x): None for x in (bundle_dashboards or [])}
+        d = cp_dashboard or (gen_rec or {}).get("dashboard") or {}
+        if d.get("id"):
+            dash[str(d["id"])] = f"{d.get('title')}.lvdash.json" if d.get("title") else None
+        return recorded, dash
 
     def _ls(self, folder: str) -> list:
         try:
@@ -2488,9 +2520,8 @@ class Runner:
             notes.append(f"{job_name} isn't deployed: O-01 … O-03 and G-04 stay PENDING")
             return
         prior = (self.generation_record(dep) or {}).get("evidence_schedule") or {}
-        if prior.get("suite") and prior["suite"] != suite and str(prior.get("at") or "") > now().isoformat():
-            notes.append(f"the evidence run pending for the earlier suite {prior['suite']} ({prior.get('at')} UTC) is "
-                         f"replaced: only the latest suite gets one. For {prior['suite']}, its results stay PENDING")
+        replaces = bool(prior.get("suite") and prior["suite"] != suite and
+                        str(prior.get("at") or "") > now().isoformat())
         at = evidence_at(now())
         cron = evidence_cron(at)
         values = {"evidence_run_id": suite, "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
@@ -2521,16 +2552,36 @@ class Runner:
             except Exception as e:  # noqa: BLE001
                 why = f"the schedule was rejected: {first_line(e, 150)}"
         if sched_ok:
+            if replaces:
+                notes.append(f"the evidence run pending for the earlier suite {prior['suite']} ({prior.get('at')} UTC) "
+                             f"was replaced: only the latest suite gets one. For {prior['suite']}, its results stay "
+                             "PENDING")
             self.update_generation(dep, lambda r: r.__setitem__("evidence_schedule", {
                 "job_id": str(jid), "suite": suite, "at": at.isoformat(), "cron": cron, "verified": True}))
             self.log(f"evidence: {job_name} scheduled once for {at:%Y-%m-%d %H:%M} UTC (suite {suite}; parameters "
                      "and schedule verified)")
             return
-        if prior:
-            self.update_generation(dep, lambda r: r.pop("evidence_schedule", None))
-        notes.append(f"{job_name} not scheduled ({why}): {fallback}"
+        # The prior verified record stays: this run never removed that schedule. Say what is live now.
+        notes.append(f"{job_name} not scheduled for suite {suite} ({why}). Active now: "
+                     f"{self.live_evidence_state(int(jid), prior)}. {fallback[0].upper() + fallback[1:]}"
                      + (f". Its parameters were verified to point at suite {suite}, so the job's Run now works too "
                         "until the next deploy" if params_ok else ""))
+
+    def live_evidence_state(self, jid: int, prior: dict) -> str:
+        """What the evidence job will actually do, read from the job now (schedule and the suite its parameters name)."""
+        try:
+            st = self.w.jobs.get(jid).settings
+        except Exception as e:  # noqa: BLE001
+            return f"unknown (couldn't read the job: {first_line(e, 100)})"
+        sch = getattr(st, "schedule", None)
+        target = next((p.default for p in (st.parameters or []) if p.name == "evidence_run_id"), "") or "(none)"
+        if not sch:
+            return "no evidence run is scheduled"
+        cron = getattr(sch, "quartz_cron_expression", None)
+        if prior and cron == prior.get("cron"):
+            return (f"the earlier verified schedule ({prior.get('at')} UTC, recorded for suite {prior.get('suite')}); "
+                    f"the job's parameters name suite {target}, so that run collects evidence for {target}")
+        return f"a schedule the lab didn't verify ({cron}), for suite {target}"
 
     def latest_finished_suite(self, dep: Deployment) -> str | None:
         """The latest suite of this generation whose every step succeeded (the one an evidence run belongs to)."""
@@ -2823,9 +2874,8 @@ class Runner:
             if gen_rec.get("evidence_schedule"):
                 report["evidence_schedule"] = f"removed first: {gen_rec['evidence_schedule'].get('at')} UTC"
             try:
-                dash_ids = ({str(x) for x in (dep.dashboards or {}).values()}
-                            | {str((gen_rec.get("dashboard") or {}).get("id") or "")}) - {""}
-                _, keep = folder_decisions(self._walk(dep.root), dep.root, self.source_files(), dash_ids)
+                recorded, dash = self.folder_records(dep.root, gen_rec, None, (dep.dashboards or {}).values())
+                _, keep = folder_decisions(self._walk(dep.root), dep.root, recorded, dash)
                 report["deployment_folder"] = ("everything in it is the lab's: removed last" if not keep else
                                                {"kept for manual review (uninstall stops before the folder)": keep})
             except Stop as e:
@@ -2837,7 +2887,7 @@ class Runner:
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": self.bundle_resources(dep, gen_rec),
-                    "dashboard": gen_rec.get("dashboard")}
+                    "dashboard": gen_rec.get("dashboard"), "bundle_deployment_id": gen_rec.get("bundle_deployment_id")}
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -2969,6 +3019,9 @@ class Runner:
         if rec["kind"] == "acl":
             otype, oid, _ = rec["role"].split("|")
             try:
+                why = self.acl_owner_check(rec)          # before anything is read as "the lab's entry"
+                if why:
+                    return "unresolved", f"{why}: manual review"
                 return acl_teardown_action(rec, self.principal_levels(otype, oid, *acl_principal(rec)))
             except Exception as e:  # noqa: BLE001
                 return "unresolved", f"couldn't read the ACL: {first_line(e, 120)}"
@@ -3018,12 +3071,37 @@ class Runner:
                 unresolved.append(f"{label}: {why}")
         return unresolved
 
+    def _group_by_id(self, gid: str):
+        """(id, displayName) of the live workspace group, None after a structured not-found, else {'error': ...}."""
+        try:
+            g = self.w.groups.get(str(gid))
+            return str(g.id), g.display_name
+        except Exception as e:  # noqa: BLE001
+            return None if is_not_found(e) else {"error": first_line(e, 120)}
+
+    def acl_owner_check(self, rec) -> str | None:
+        """Group ACL receipts: None only if the group the ACL entry names is still exactly the group recorded at grant
+        time (same ID, same name, the only group with that name). Service principal receipts key on the immutable
+        application ID, so they need no lookup."""
+        ptype, who = acl_principal(rec)
+        if ptype != "group":
+            return None
+        gid = _proof(rec).get("principal_id") or rec.get("scim_id")
+        try:
+            named = groups_named(self.w, who)
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't look up group {who}: {first_line(e, 120)}"
+        return group_identity_verdict(gid, who, named, self._group_by_id(gid) if gid else None)
+
     def _remove_acl_entry(self, rec) -> tuple:
         """Remove exactly the recorded entry (PUT of every other direct entry, unchanged), then verify the principal
         has no direct entry and every other direct entry is still there."""
         from databricks.sdk.service.iam import AccessControlRequest
         otype, oid, _ = rec["role"].split("|")
         ptype, who = acl_principal(rec)
+        why = self.acl_owner_check(rec)                  # re-checked right before the ACL is changed
+        if why:
+            return False, f"{why}: manual review"
         field_ = PRINCIPAL_FIELD[ptype]
         want = acl_level(rec)
         acl = self.w.permissions.get(otype, oid).access_control_list or []
@@ -3187,10 +3265,11 @@ class Runner:
                 raise Stop(f"refusing to delete {rid}: it is a {info.object_type}, not the bundle's own folder")
             # Never a recursive delete: every object in the folder must be provably the lab's first; then each is
             # deleted on its own and the folders bottom-up (a folder delete fails if anything appeared meanwhile).
-            dashboards = ({str(x) for x in ((cp.get("deployment") or {}).get("dashboards") or {}).values()}
-                          | {str((cp.get("dashboard") or {}).get("id") or "")}) - {""}
+            gen_rec = {"bundle_deployment_id": cp.get("bundle_deployment_id")}
+            recorded, dashboards = self.folder_records(rid, gen_rec, cp.get("dashboard"),
+                                                       ((cp.get("deployment") or {}).get("dashboards") or {}).values())
             objs = self._walk(root)
-            delete, manual = folder_decisions(objs, root, self.source_files(), dashboards)
+            delete, manual = folder_decisions(objs, root, recorded, dashboards)
             if manual:
                 raise Stop(f"the deployment folder {rid} holds content the lab can't prove it created; nothing in it "
                            "was deleted and it is kept (manual review). Remove or move these by hand, then run "

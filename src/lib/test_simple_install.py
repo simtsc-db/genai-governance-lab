@@ -218,7 +218,21 @@ def test_si_evidence_schedule_recorded_only_when_verified():
     j4.reject_params = True
     n4 = []
     r4.schedule_evidence(r4._dep, "suite-b", IDENT, "{}", n4)
-    assert "evidence_schedule" not in r4.generation_record(r4._dep) and "point at" not in n4[0]
+    assert "point at" not in n4[0]
+    # the earlier verified schedule was never removed: its record stays, and the note says it is what is live
+    assert r4.generation_record(r4._dep)["evidence_schedule"]["suite"] == "suite-a"
+    assert "Active now: the earlier verified schedule" in n4[0] and "collects evidence for suite-a" in n4[0]
+    # parameters moved to suite-c but its schedule is rejected: still the earlier schedule, now for suite-c's params
+    j4.reject_params, j4.reject_schedule = False, True
+    n6 = []
+    r4.schedule_evidence(r4._dep, "suite-c", IDENT, "{}", n6)
+    assert r4.generation_record(r4._dep)["evidence_schedule"]["suite"] == "suite-a"
+    assert "collects evidence for suite-c" in n6[0]
+    # nothing live at all
+    j4.schedule = None
+    n7 = []
+    r4.schedule_evidence(r4._dep, "suite-d", IDENT, "{}", n7)
+    assert "no evidence run is scheduled" in n7[0]
     # any failure is a note: the run is never blocked
     r5 = _sched_runner(NS(get=lambda jid: (_ for _ in ()).throw(RuntimeError("boom"))))
     n5 = []
@@ -556,75 +570,122 @@ def test_si_cli_needs_an_install_first_and_exports_without_overwriting():
 
 # ---------------------------------------------------------------------------------------------- review fixes
 WS_ROOT = ROOT[len("/Workspace"):]
+DEPLOY_DOC = {"version": 1, "seq": 3, "id": "dep-1", "files": [
+    {"local_path": "databricks.yml", "is_notebook": False},
+    {"local_path": "src/notebooks/20_audit_settings.py", "is_notebook": True}]}
+TITLE = "GenAI governance lab – results (labtest, lab)"
 
 
 def _folder(extra=()):
-    """A deployment folder as the Workspace API lists it: bundle state, synced lab files, runner records."""
-    objs = [(f"{WS_ROOT}/state", "DIRECTORY", None), (f"{WS_ROOT}/state/resources.json", "FILE", None),
+    """A deployment folder as the Workspace API lists it (shape seen in real CLI deployments): bundle state, an empty
+    artifacts/.internal, synced lab files, runner records and the runner's dashboard."""
+    objs = [(f"{WS_ROOT}/state", "DIRECTORY", None), (f"{WS_ROOT}/state/deployment.json", "FILE", None),
+            (f"{WS_ROOT}/state/terraform.tfstate", "FILE", None), (f"{WS_ROOT}/state/metadata.json", "FILE", None),
+            (f"{WS_ROOT}/artifacts", "DIRECTORY", None), (f"{WS_ROOT}/artifacts/.internal", "DIRECTORY", None),
             (f"{WS_ROOT}/files", "DIRECTORY", None), (f"{WS_ROOT}/files/src", "DIRECTORY", None),
             (f"{WS_ROOT}/files/src/notebooks", "DIRECTORY", None),
             (f"{WS_ROOT}/files/src/notebooks/20_audit_settings", "NOTEBOOK", None),
             (f"{WS_ROOT}/files/databricks.yml", "FILE", None), (f"{WS_ROOT}/runner", "DIRECTORY", None),
             (f"{WS_ROOT}/runner/generation.json", "FILE", None),
-            (f"{WS_ROOT}/GenAI governance lab – results (labtest, lab).lvdash.json", "DASHBOARD", "d1")]
+            (f"{WS_ROOT}/{TITLE}.lvdash.json", "DASHBOARD", "d1")]
     return objs + list(extra)
 
 
-SOURCE = {"databricks.yml", "src/notebooks/20_audit_settings.py"}
+RECORDED = R.deployed_objects(DEPLOY_DOC)
+DASH = {"d1": f"{TITLE}.lvdash.json"}
 
 
-def test_si_folder_decisions_delete_only_proven_content():
-    delete, manual = R.folder_decisions(_folder(), ROOT, SOURCE, {"d1"})
+def test_si_deployed_objects_come_from_the_bundle_record():
+    assert RECORDED["files/src/notebooks/20_audit_settings"] == "NOTEBOOK" and RECORDED["files/databricks.yml"] == "FILE"
+    assert RECORDED["state/deployment.json"] == "FILE" and "state/unowned.txt" not in RECORDED
+    assert R.deployed_objects(None) == {} and R.deployed_objects({"files": []}) == {}      # no deployment ID
+    bad = R.deployed_objects({"id": "x", "files": [{"local_path": "../escape"}, {"local_path": "/abs"},
+                                                   {"local_path": "a//b"}]})
+    assert not [k for k in bad if k.startswith("files/")]
+
+
+def test_si_folder_positive_case_deletes_exactly_the_recorded_content():
+    delete, manual = R.folder_decisions(_folder(), ROOT, RECORDED, DASH)
     assert not manual
     paths = [p for p, _ in delete]
-    assert paths[-1] == WS_ROOT and f"{WS_ROOT}/files/src/notebooks" in paths            # folders last, root last
-    assert paths.index(f"{WS_ROOT}/files/src/notebooks") < paths.index(f"{WS_ROOT}/files/src") < \
-        paths.index(f"{WS_ROOT}/files")                                                  # deepest folder first
     n_files = sum(1 for _, t, _ in _folder() if t != "DIRECTORY")
-    assert all(t != "DIRECTORY" for _, t in delete[:n_files])                            # every file before any folder
-    assert all(t == "DIRECTORY" for _, t in delete[n_files:])
+    assert all(t != "DIRECTORY" for _, t in delete[:n_files]) and all(t == "DIRECTORY" for _, t in delete[n_files:])
+    assert paths[-1] == WS_ROOT and paths.index(f"{WS_ROOT}/files/src/notebooks") < paths.index(f"{WS_ROOT}/files/src")
+    assert paths.index(f"{WS_ROOT}/artifacts/.internal") < paths.index(f"{WS_ROOT}/artifacts")
+
+
+def test_si_folder_reviewer_reproductions_are_kept_for_manual_review():
+    for extra in ((f"{WS_ROOT}/state/unowned.txt", "FILE", None),                 # reproduction 1: under state/
+                  (f"{WS_ROOT}/artifacts/private-notebook", "NOTEBOOK", None),    # reproduction 2: under artifacts/
+                  (f"{WS_ROOT}/files/unowned-empty-folder", "DIRECTORY", None)):  # reproduction 3: an empty folder
+        delete, manual = R.folder_decisions(_folder([extra]), ROOT, RECORDED, DASH)
+        assert len(manual) == 1 and extra[0] in manual[0], (extra, manual)
     for extra, why in (
-            ((f"{WS_ROOT}/GenAI governance lab – results (labtest, lab).lvdash.json", "DASHBOARD", "d9"),
-             "not provably"),                                                            # unadopted same-name dashboard
-            ((f"{WS_ROOT}/notes.txt", "FILE", None), "not provably"),                     # someone's file
-            ((f"{WS_ROOT}/runner/other.json", "FILE", None), "not provably"),
-            ((f"{WS_ROOT}/files/src/notebooks/old_notebook", "NOTEBOOK", None), "not provably"),   # earlier version
-            ((f"{WS_ROOT}/mine", "DIRECTORY", None), "doesn't create"),
-            ((f"{WS_ROOT}/files/repo", "REPO", None), "not provably"),
+            ((f"{WS_ROOT}/{TITLE}.lvdash.json", "DASHBOARD", "d9"), "not a dashboard the lab recorded"),
+            ((f"{WS_ROOT}/resources/{TITLE}.lvdash.json", "DASHBOARD", "d1"), "not a dashboard the lab recorded"),
+            ((f"{WS_ROOT}/files/src/notebooks/old_notebook", "NOTEBOOK", None), "not recorded"),
+            ((f"{WS_ROOT}/files/databricks", "NOTEBOOK", None), "not recorded"),
+            ((f"{WS_ROOT}/runner/other.json", "FILE", None), "not recorded"),
+            ((f"{WS_ROOT}/state/deploy.lock", "FILE", None), "not recorded"),
+            ((f"{WS_ROOT}/mine", "DIRECTORY", None), "expected paths"),
             (("/Users/elsewhere/x", "FILE", None), "outside")):
-        _, manual = R.folder_decisions(_folder([extra]), ROOT, SOURCE, {"d1"})
+        _, manual = R.folder_decisions(_folder([extra]), ROOT, RECORDED, DASH)
         assert manual and why in manual[0], (extra, manual)
-    _, manual = R.folder_decisions(_folder(), ROOT, set(), {"d1"})              # no lab checkout: files unproven
-    assert len(manual) == 2
+    # a synced file recorded as a notebook but now a plain file (or the reverse) is not the recorded object
+    _, manual = R.folder_decisions([(f"{WS_ROOT}/files/databricks.yml", "NOTEBOOK", None)], ROOT, RECORDED, DASH)
+    assert "recorded as FILE" in manual[0]
+    # without the bundle's record nothing synced is provable
+    _, manual = R.folder_decisions(_folder(), ROOT, {}, DASH)
+    assert len(manual) == 7 and all("state/" in m or "files/" in m for m in manual)       # files and their folders
 
 
-def test_si_folder_kept_with_unknown_content_and_never_deleted_recursively():
-    r, w, *_ = make()
-    r.source_files = lambda: SOURCE
+def _folder_runner(extra=(), deploy_doc=DEPLOY_DOC, gen_dep_id="dep-1"):
+    r, w, tables, fs, _ = make()
+    if deploy_doc is not None:
+        fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(deploy_doc)
     listing = {}
-    for path, t, rid in _folder([(f"{WS_ROOT}/notes.txt", "FILE", None)]):
+    for path, t, rid in _folder(extra):
         listing.setdefault(path.rsplit("/", 1)[0], []).append(NS(path=path, object_type=NS(value=t),
                                                                   resource_id=rid))
-    deleted = []
-    w.workspace = NS(get_status=lambda p: NS(object_type=NS(value="DIRECTORY")) if p in listing or p == WS_ROOT
-                     else (_ for _ in ()).throw(NotFound(p)),
-                     list=lambda p: listing.get(p, []),
-                     delete=lambda p, **kw: deleted.append((p, kw)))
-    cp = {"dashboard": {"id": "d1"}, "deployment": {"dashboards": {}}}
-    msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
-    assert "notes.txt" in msg and "kept" in msg and not deleted                       # nothing deleted at all
-    listing[WS_ROOT] = [o for o in listing[WS_ROOT] if not o.path.endswith("notes.txt")]
-    gone = set()
+    gone, deleted = set(), []
 
     def delete(p, **kw):
         deleted.append((p, kw))
         gone.add(p)
-    w.workspace.delete = delete
-    w.workspace.get_status = lambda p: (_ for _ in ()).throw(NotFound(p)) if p in gone \
-        else NS(object_type=NS(value="DIRECTORY"))
+    w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)) if p in gone
+                     else NS(object_type=NS(value="DIRECTORY")),
+                     list=lambda p: [] if p in gone else listing.get(p, []), delete=delete)
+    cp = {"dashboard": {"id": "d1", "title": TITLE}, "deployment": {"dashboards": {}},
+          "bundle_deployment_id": gen_dep_id}
+    return r, cp, deleted
+
+
+def test_si_folder_destroy_deletes_nothing_when_anything_is_unproven():
+    for extra in ([(f"{WS_ROOT}/state/unowned.txt", "FILE", None)],
+                  [(f"{WS_ROOT}/artifacts/private-notebook", "NOTEBOOK", None)],
+                  [(f"{WS_ROOT}/files/unowned-empty-folder", "DIRECTORY", None)]):
+        r, cp, deleted = _folder_runner(extra)
+        msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
+        assert extra[0][0] in msg and "kept" in msg and not deleted, (extra, deleted)
+    # the bundle record belongs to another deployment (not this generation's): nothing synced is provable
+    r, cp, deleted = _folder_runner(gen_dep_id="dep-OTHER")
+    assert "not recorded" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not deleted
+    r, cp, deleted = _folder_runner(deploy_doc=None)
+    assert "not recorded" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not deleted
+
+
+def test_si_folder_destroy_positive_case_is_never_recursive():
+    r, cp, deleted = _folder_runner()
     r._destroy("bundle_folder", ROOT, cp, None)
-    assert deleted and all(not kw for _, kw in deleted)                                 # never recursive=True
-    assert deleted[-1][0] == WS_ROOT
+    assert deleted and all(not kw for _, kw in deleted) and deleted[-1][0] == WS_ROOT
+    assert {p for p, _ in deleted} == {ws for ws, _, _ in _folder()} | {WS_ROOT}
+
+
+def test_si_generation_records_the_bundle_deployment_id():
+    r, w, tables, fs, _ = make(action="run")
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    r.generation(r._dep, create=True)
+    assert r.generation_record(r._dep)["bundle_deployment_id"] == "dep-1"
 
 
 def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
@@ -648,6 +709,14 @@ def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
                          all_permissions=[NS(permission_level=q_.permission_level, inherited=False)])
                       for q_ in access_control_list]
     w.permissions = NS(get=lambda otype, oid: NS(access_control_list=list(acl[otype])), update=update, set=set_)
+    live = {"g1": "labtest_clinicians", "g2": "labtest_pii_readers", "g3": "labtest_outsiders"}   # SCIM id -> name
+
+    def get_group(gid):
+        if gid not in live:
+            raise NotFound(f"group {gid}")
+        return NS(id=gid, display_name=live[gid])
+    w.groups = NS(list=lambda filter=None: [NS(id=i, display_name=n) for i, n in live.items()
+                                            if f'"{n}"' in (filter or "")], get=get_group)
     groups = {"clinicians": "labtest_clinicians", "pii_readers": "labtest_pii_readers",
               "all_facilities": "labtest_all_facilities", "outsiders": "labtest_outsiders"}
     added = r.grant_warehouse_use(groups, st)
@@ -655,10 +724,28 @@ def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
     recs = [x for x in st.receipts() if x["kind"] == "acl"]
     assert {x["role"] for x in recs} == {"warehouses|w1|clinicians", "warehouses|w1|pii_readers"}
     assert all(R.receipt_proof_ok(x) and R.acl_level(x) == "CAN_USE" for x in recs)
+    assert {x["scim_id"] for x in recs} == {"g1", "g2"}                               # the immutable group IDs
+    assert {json.loads(x["proof"])["principal_id"] for x in recs} == {"g1", "g2"}
     assert r.grant_warehouse_use(groups, st) == []                                    # idempotent, no new receipt
     assert len([x for x in st.receipts() if x["kind"] == "acl"]) == 2
     rec = next(x for x in recs if x["role"].endswith("clinicians"))
     assert r._receipt_decision(rec)[0] == "remove"
+    # the group was renamed, or deleted and another group created under its name: manual review, ACL untouched
+    before = [(a.group_name, a.all_permissions) for a in acl["warehouses"]]
+    live["g1"] = "renamed_clinicians"
+    live["g7"] = "labtest_clinicians"
+    for case in ("renamed, another group took the name", "deleted, another group took the name"):
+        act, why = r._receipt_decision(rec)
+        assert act == "unresolved" and "manual review" in why, (case, why)
+        ok, why = r._remove_acl_entry(rec)
+        assert not ok and "manual review" in why
+        assert [(a.group_name, a.all_permissions) for a in acl["warehouses"]] == before      # nothing changed
+        live.pop("g1", None)                                 # second case: the recorded group is gone
+    live.pop("g7")
+    live["g1"] = "labtest_clinicians"
+    live["g8"] = "labtest_clinicians"                        # two groups with the name: not provable either
+    assert r._receipt_decision(rec)[0] == "unresolved"
+    live.pop("g8")
     ok, why = r._remove_acl_entry(rec)
     assert ok, why
     left = {(a.group_name or a.user_name): [p.permission_level for p in a.all_permissions] for a in acl["warehouses"]}
@@ -782,13 +869,38 @@ def test_si_docs_and_gitignore():
 
 def test_si_uninstall_plan_lists_unproven_folder_content():
     r, w, tables, fs, _ = make(action="uninstall-plan")
-    r.source_files = lambda: SOURCE
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    r.generation(r._dep, create=True)
     r.run_job = lambda key, params: {"state": "SUCCESS", "run_id": 1, "url": "u"}
     r._notebook_result = lambda res: {"state": res["state"]}
     listing = {}
-    for path, t, rid in _folder([(f"{WS_ROOT}/notes.txt", "FILE", None)]):
+    for path, t, rid in _folder([(f"{WS_ROOT}/state/unowned.txt", "FILE", None)]):
         listing.setdefault(path.rsplit("/", 1)[0], []).append(NS(path=path, object_type=NS(value=t), resource_id=rid))
     w.workspace.list = lambda p: listing.get(p[len("/Workspace"):] if p.startswith("/Workspace/") else p, [])
+    before = dict(fs.files)
     rep = r.teardown(apply=False)
     kept = rep["deployment_folder"]["kept for manual review (uninstall stops before the folder)"]
-    assert any("notes.txt" in k for k in kept) and not fs.files                      # read only
+    assert len(kept) == 2 and any("unowned.txt" in k for k in kept)      # + the dashboard (not recorded here)
+    assert fs.files == before                                              # read only
+
+
+def test_si_group_identity_rule():
+    v = R.group_identity_verdict
+    assert v("g1", "lab_g", [("g1", "lab_g")], ("g1", "lab_g")) is None
+    assert "no group ID" in v(None, "lab_g", [("g1", "lab_g")], ("g1", "lab_g"))
+    assert "now named" in v("g1", "lab_g", [], ("g1", "other"))                       # renamed
+    assert "no longer exists" in v("g1", "lab_g", [("g2", "lab_g")], None)             # replaced
+    assert "another group now has its name" in v("g1", "lab_g", [("g2", "lab_g")], None)
+    assert "not (only)" in v("g1", "lab_g", [("g1", "lab_g"), ("g2", "lab_g")], ("g1", "lab_g"))
+    assert "couldn't read" in v("g1", "lab_g", [], {"error": "HTTP 500"})
+
+
+def test_si_endpoint_acl_entries_are_tied_to_group_ids():
+    setup = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read()
+    fn = setup[setup.index("def add_acl_entries("):setup.index("# Earlier lab versions recorded ACL entries")]
+    assert "groups_named(w, g)" in fn and '"group_id": ids[g]' in fn
+    assert fn.index("groups_named(w, g)") < fn.index("patch(add)")                   # resolved before any change
+    td = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
+    loop = td[td.index("acl = {}"):td.index("for (obj_type, obj_id), entries in acl.items():")]
+    assert "group_identity_verdict(" in loop and 'get("group_id")' in loop and "not revoked" in loop
+    assert td.index("group_identity_verdict(gid") < td.index("remove_acl_entries(t, i, e)")   # checked first

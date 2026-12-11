@@ -751,6 +751,32 @@ def is_marked(display_name, external_id) -> bool:
 
 # The exact (title, description) pairs lab versions have set on their Genie space: the earlier version's and the
 # current one (LAB_GENIE_TITLE / LAB_GENIE_DESCRIPTION, used by 16_genie_agent to create and update the space).
+def groups_named(w, display_name: str) -> list:
+    """[(id, displayName)] of the workspace-visible groups named exactly display_name (filter, then compare in code)."""
+    principal(display_name, "group")
+    return [(str(g.id), g.display_name) for g in w.groups.list(filter=f'displayName eq "{display_name}"')
+            if g.display_name == display_name]
+
+
+def group_identity_verdict(recorded_id, display_name: str, named: list, by_id) -> str | None:
+    """None if the group the permissions API names `display_name` is provably the group recorded at grant time,
+    else why not. ACL entries name groups; a group that was renamed, or deleted and recreated under the same name, is
+    another principal, so an entry is only removed while ID and name still agree.
+    named  [(id, displayName)] of the live groups with that name; by_id: the live group with the recorded ID as
+           (id, displayName), None if it is gone (structured not-found), or {'error': ...}"""
+    if not recorded_id:
+        return "no group ID was recorded when the entry was added"
+    if isinstance(by_id, dict):
+        return f"couldn't read group {recorded_id}: {by_id.get('error')}"
+    if by_id is None:
+        return f"group {recorded_id} no longer exists" + (" (another group now has its name)" if named else "")
+    if by_id[1] != display_name:
+        return f"group {recorded_id} is now named {by_id[1]!r}, not {display_name!r}"
+    if len(named) != 1 or str(named[0][0]) != str(recorded_id):
+        return f"the group named {display_name!r} is not (only) group {recorded_id}: {named}"
+    return None
+
+
 def lab_synthetic_tag(endpoint) -> str | None:
     """The value of the endpoint's lab_synthetic tag (None if untagged). The lab changes an existing serving endpoint's
     ACL only while this is exactly 'true'."""
