@@ -1324,3 +1324,19 @@ def test_si_uninstall_of_a_never_run_install_seals_the_planned_inventory():
     r.confirm = lambda text: True
     r.uninstall()
     assert seen[-1] is True and r.generation_record(r._dep)["bundle_inventory"]["sha256"] == plan_sha
+
+
+def test_si_synced_dashboard_file_counts_as_the_recorded_file():
+    """Live finding: the bundle syncs src/dashboards/results.lvdash.json, and the Workspace lists it as a DASHBOARD."""
+    rec = R.deployed_objects({**DEPLOY_DOC, "files": DEPLOY_DOC["files"] + [
+        {"local_path": "src/dashboards/results.lvdash.json", "is_notebook": False}]})
+    synced = (f"{WS_ROOT}/files/src/dashboards/results.lvdash.json", "DASHBOARD", "99")
+    objs = _folder([(f"{WS_ROOT}/files/src/dashboards", "DIRECTORY", None), synced])
+    delete, manual = R.folder_decisions(objs, ROOT, rec, DASH)
+    assert not manual and (synced[0], "DASHBOARD") in delete
+    # the same object at a path the inventory doesn't record, or recorded as something else, is still refused
+    _, manual = R.folder_decisions(_folder([(f"{WS_ROOT}/files/other.lvdash.json", "DASHBOARD", "98")]), ROOT, rec, DASH)
+    assert manual and "not a dashboard the lab recorded" in manual[0]
+    _, manual = R.folder_decisions(_folder([(f"{WS_ROOT}/files/src/notebooks/20_audit_settings", "DASHBOARD", "97")]),
+                                   ROOT, rec, DASH)
+    assert manual

@@ -1147,6 +1147,10 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict, di
                 dirs_.append(path)
             else:
                 manual.append(f"{path} (folder): not on the lab's expected paths")
+        elif otype == "DASHBOARD" and rel.endswith(".lvdash.json") and owned.get(rel) == "FILE":
+            # a synced .lvdash.json file: the Workspace presents it as a dashboard object (seen live); the sealed
+            # inventory names exactly this path as a file the bundle deployed
+            files.append((path, otype))
         elif otype == "DASHBOARD":
             rid = str(rid or "")
             if rid in dashboards and dashboards[rid] in (None, rel):
