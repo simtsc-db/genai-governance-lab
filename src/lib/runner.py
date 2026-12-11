@@ -142,6 +142,10 @@ class NotConfirmed(Stop):
     """The preflight table wasn't confirmed: nothing was changed."""
 
 
+class Unprotected(Stop):
+    """The identity store can be written by others: its receipts are never trusted to delete anything."""
+
+
 class NoDeployment(Stop):
     """No bundle deployment matches (as opposed to an ambiguous or inconsistent one): only then may teardown resume
     from a home-folder checkpoint."""
@@ -1396,8 +1400,10 @@ class IdentityStore:
                        "state can't be proven, not used")
         return rec
 
-    def open(self, create: bool) -> bool:
-        """True if the store is usable (verified). create=True creates it when neither record nor tables exist."""
+    def open(self, create: bool, verify_protection: bool = True) -> bool:
+        """True if the store is usable (verified). create=True creates it when neither record nor tables exist.
+        verify_protection=False (uninstall only) opens a store that others can write, marked untrusted: its receipts
+        are then never used to delete anything."""
         rec = self._load_record()
         exists = {k: self.r.tables.exists(f) for k, f in self.full.items()}
         if rec is None:
@@ -1432,7 +1438,14 @@ class IdentityStore:
                 if p.get(STORE_PROP) != rec["store_id"] or p.get(BINDING_PROP) != sha256(self.binding)[:32]:
                     raise Stop(f"{f} doesn't carry this runner's store marker: not trusted")
             self.record = rec
-        self.check_protected()
+        self.untrusted = False
+        if verify_protection:
+            self.check_protected()
+        else:
+            try:
+                self.check_protected()
+            except Unprotected:
+                self.untrusted = True
         return True
 
     def check_protected(self):
@@ -1449,7 +1462,7 @@ class IdentityStore:
             if owner != me:
                 problems.append(f"{f}: owned by {owner}, not {me}")
         if problems:
-            raise Stop("identity store is writable by others; not trusted:\n  " + "\n  ".join(problems))
+            raise Unprotected("identity store is writable by others; not trusted:\n  " + "\n  ".join(problems))
 
     # -- records ---------------------------------------------------------------------------------
     def _same_generation(self, rows: list, what: str) -> list:
@@ -1928,6 +1941,10 @@ class Runner:
         try:
             self.w.catalogs.get(cfg.catalog)
             add(ST_RUN, "catalog", f"{cfg.catalog} (schema {cfg.schema})")
+            if cfg.target == "lab":
+                why = self.catalog_writers_check()
+                if why:
+                    add(ST_STOP, "catalog write access", why)
         except Exception as e:  # noqa: BLE001
             add(ST_STOP, "catalog", f"{cfg.catalog} is not readable: {first_line(e, 150)}")
         try:
@@ -2079,6 +2096,23 @@ class Runner:
             return "stop"
         add(ST_RUN, "personas", "; ".join(f"{k} {', '.join(v)}" for k, v in sorted(acts.items())))
         return "create"
+
+    def catalog_writers_check(self) -> str | None:
+        """lab target: None if only the caller can write in the catalog (directly or inherited), else why not. The lab's
+        manifest (what uninstall may delete) and its identity receipts live in the lab schema, so nobody else may be
+        able to write there; schema privileges inherit from the catalog."""
+        try:
+            eff = self.api("GET", f"{UC}/effective-permissions/catalog/{self.cfg.catalog}")
+        except Exception as e:  # noqa: BLE001
+            return f"can't read the effective permissions of {self.cfg.catalog} ({first_line(e, 120)})"
+        others = unexpected_writers(eff, {self.me.user_name})
+        if not others:
+            return None
+        who = sorted({o.split(":")[0] for o in others})
+        return (f"{len(who)} other principal(s) can write in {self.cfg.catalog} (MODIFY / MANAGE / ALL PRIVILEGES, directly "
+                f"or inherited), e.g. {', '.join(who[:3])}. The lab's manifest and identity receipts must be writable "
+                "only by you: use a catalog nobody else can write (a metastore admin can create one for the lab). "
+                "The audit target has no such records and works here")
 
     def manual_steps_index(self) -> list:
         try:
@@ -3128,11 +3162,13 @@ class Runner:
         store_ok = False
         if st is not None:
             try:
-                store_ok = st.open(create=False)
+                store_ok = st.open(create=False, verify_protection=False)
             except Stop:
                 if not (cp and cp.get("phases", {}).get("identities") == "done"):
                     raise
-        if store_ok:
+            if store_ok and st.untrusted:
+                self.log("NOTE: the identity store can be written by others: no identity is deleted from its receipts")
+        if store_ok and not st.untrusted:
             try:
                 groups = self.personas(st)["groups"]
             except Stop:
@@ -3339,6 +3375,11 @@ class Runner:
     def teardown_identities(self, st: IdentityStore | None, cp: dict) -> list:
         """ACL entries first, then identities, from the receipts. Only exact matches are removed (verified)."""
         receipts = st.receipts() if st else cp.get("receipts", [])
+        if st is not None and getattr(st, "untrusted", False):
+            # Others can write the store: a receipt there proves nothing, so nothing is deleted from it. An empty
+            # store (nothing was ever created) leaves nothing to do; anything else is manual review.
+            return [f"{r['kind']} {r['display_name']}: receipt in an identity store others can write; not deleted, "
+                    "check and remove by hand" for r in receipts if r["state"] == "active"]
         order = sorted((r for r in receipts if r["state"] == "active"), key=lambda r: r["kind"] != "acl")
         unresolved = []
 

@@ -1340,3 +1340,47 @@ def test_si_synced_dashboard_file_counts_as_the_recorded_file():
     _, manual = R.folder_decisions(_folder([(f"{WS_ROOT}/files/src/notebooks/20_audit_settings", "DASHBOARD", "97")]),
                                    ROOT, rec, DASH)
     assert manual
+
+
+def test_si_preflight_stops_the_lab_target_in_a_catalog_others_can_write():
+    """Live finding: in a shared catalog 'account users' inherit MODIFY/MANAGE, so anyone could write the lab's manifest
+    and identity receipts. Preflight must say so before anything is confirmed or created."""
+    eff = {"privilege_assignments": [
+        {"principal": "account users", "privileges": [{"privilege": "MODIFY", "inherited_from_type": "CATALOG",
+                                                       "inherited_from_name": "cat"}]},
+        {"principal": "someone", "privileges": [{"privilege": "ALL_PRIVILEGES"}]}]}
+
+    def api(m, p, query=None, body=None):
+        return eff if "effective-permissions/catalog/" in p else {"Resources": []}
+    r, w, tables, fs = _preflight_runner("lab")
+    w.api_client = NS(do=api)
+    rep = r.preflight()
+    stop = [d for _, i, d in rep["blockers"] if i == "catalog write access"]
+    assert stop and "account users" in stop[0] and "audit target" in stop[0]
+    assert not fs.files and not tables.ops                                      # nothing written
+    eff["privilege_assignments"] = [{"principal": "someone", "privileges": [{"privilege": "ALL_PRIVILEGES"}]}]
+    assert not [1 for _, i, _ in r.preflight()["blockers"] if i == "catalog write access"]
+    ra, wa, *_ = _preflight_runner("audit")
+    wa.api_client = NS(do=api)
+    eff["privilege_assignments"].append({"principal": "account users", "privileges": [{"privilege": "MODIFY"}]})
+    assert not [1 for _, i, _ in ra.preflight()["rows"] if i == "catalog write access"]   # audit target: fine
+
+
+def test_si_uninstall_never_trusts_an_identity_store_others_can_write():
+    r, w, tables, fs, calls = make()
+    st = r.store(create_generation=True)
+    st.open(create=True)
+    st.untrusted = True
+    assert r.teardown_identities(st, {}) == []                                  # empty store: nothing to delete
+    st.add_receipt("service_principal", "clinician", "labtest-clinician", "9", "app",
+                   {"confirmed_absent_before": True, "marker": "genie-governance-lab:labtest-clinician"})
+    deleted = []
+    r.api = lambda m, p, query=None, body=None: deleted.append((m, p)) if m == "DELETE" else {}
+    out = r.teardown_identities(st, {})
+    assert out and "not deleted" in out[0] and not deleted                      # a receipt others could forge
+    # opening for uninstall marks it untrusted instead of failing; normal use still refuses it
+    eff = {"privilege_assignments": [{"principal": "account users", "privileges": [{"privilege": "MODIFY"}]}]}
+    r.api = lambda m, p, query=None, body=None: eff
+    st2 = r.store()
+    assert st2.open(create=False, verify_protection=False) and st2.untrusted
+    assert isinstance(_exc(lambda: r.store().open(create=False)), R.Unprotected)
