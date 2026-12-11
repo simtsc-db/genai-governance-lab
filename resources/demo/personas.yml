@@ -46,7 +46,9 @@ x-outsider: &outsider
 x-collect: &collect
   name: ${var.resource_prefix}_collect
   description: "DEMO mode. Trusted collector: merges each persona's staging results into test_results. Run after the persona jobs."
-  parameters: [{name: suite_run_id, default: ""}]
+  parameters:
+    - {name: suite_run_id, default: ""}
+    - {name: sealed_table_ids, default: "{}"}
   tasks:
     - task_key: collect
       notebook_task:

@@ -29,7 +29,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Recorder, name, q, register_suite, suite_run_id, first_line
+from checks import Recorder, name, q, register_suite, suite_run_id, first_line, sealed_table_ids, ensure_table, \
+    guarded_sql_write
 from databricks.sdk import WorkspaceClient
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("warehouse_id", ""),
@@ -43,9 +44,10 @@ if WH:
     name(WH, "warehouse_id")
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
-register_suite(spark, C, S, RUN, MODE)
 w = WorkspaceClient()
-rec = Recorder(spark, C, S, persona="admin", run_id=RUN)
+SEALED = sealed_table_ids(dbutils)
+register_suite(spark, C, S, RUN, MODE, SEALED, w)
+rec = Recorder(spark, C, S, persona="admin", run_id=RUN, ids=SEALED, workspace=w)
 
 def safe(fn, default=None):
     try:
@@ -119,9 +121,11 @@ csp = safe(lambda: w.settings.compliance_security_profile.get().as_dict())
 csp_on = bool(csp.get("compliance_security_profile_workspace", {}).get("is_enabled")) if not failed(csp) else None
 rec.record("P-08", "INFO", f"CSP enabled={csp_on}", csp)
 # Share the CSP state with the platform probe (it switches D-07's expectation).
-spark.sql(f"CREATE TABLE IF NOT EXISTS {T}.lab_setup_status (key STRING, value STRING)")
-spark.sql(f"DELETE FROM {T}.lab_setup_status WHERE key = 'csp_enabled'")
-spark.sql(f"INSERT INTO {T}.lab_setup_status VALUES ('csp_enabled', :v)", args={"v": str(csp_on)})
+setup_status = f"{T}.lab_setup_status"
+ensure_table(setup_status, SEALED, w)
+guarded_sql_write(spark, setup_status, f"DELETE FROM {setup_status} WHERE key = 'csp_enabled'", SEALED, w)
+guarded_sql_write(spark, setup_status, f"INSERT INTO {setup_status} VALUES ('csp_enabled', :v)",
+                  SEALED, w, {"v": str(csp_on)})
 
 # C-01 statement timeout on the Genie warehouse. Documented field: statement_timeout (seconds, 0-172800; 0 = none)
 # on the warehouse (Create/Update warehouse API). Precedence: session > warehouse > workspace.

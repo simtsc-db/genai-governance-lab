@@ -33,7 +33,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Manifest, name, q, principal, suite_run_id, genie_space_owned, has_proof, LAB_GENIE_TITLE, LAB_GENIE_DESCRIPTION
+from checks import Manifest, name, q, principal, suite_run_id, genie_space_owned, has_proof, LAB_GENIE_TITLE, \
+    LAB_GENIE_DESCRIPTION, sealed_table_ids, guarded_sql_write
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -44,6 +45,7 @@ C, S, WH = (dbutils.widgets.get(k) for k in ("catalog", "schema", "warehouse_id"
 name(C, "catalog"); name(S, "schema"); name(WH, "warehouse_id")
 TITLE = LAB_GENIE_TITLE   # fixed: ownership checks compare the exact (title, description) pair
 T = f"{q(C)}.{q(S)}"
+SEALED = sealed_table_ids(dbutils)
 w = WorkspaceClient()
 man = Manifest(spark, C, S, "16_genie_agent", suite_run_id(dbutils))
 
@@ -116,7 +118,9 @@ acl = [AccessControlRequest(group_name=principal(dbutils.widgets.get(g)), permis
        for g in ("clinicians_group", "pii_readers_group") if dbutils.widgets.get(g)]
 w.permissions.update("genie", space_id, access_control_list=acl)
 
-spark.sql(f"DELETE FROM {T}.lab_setup_status WHERE key = 'genie_space_id'")
-spark.sql(f"INSERT INTO {T}.lab_setup_status VALUES ('genie_space_id', :v)", args={"v": space_id})
+guarded_sql_write(spark, f"{T}.lab_setup_status",
+                  f"DELETE FROM {T}.lab_setup_status WHERE key = 'genie_space_id'", SEALED, w)
+guarded_sql_write(spark, f"{T}.lab_setup_status",
+                  f"INSERT INTO {T}.lab_setup_status VALUES ('genie_space_id', :v)", SEALED, w, {"v": space_id})
 host = w.config.host.rstrip("/")
 displayHTML(f'<a href="{host}/genie/rooms/{space_id}">Open the lab Genie Agent</a>')

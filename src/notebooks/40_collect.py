@@ -22,7 +22,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import PERSONAS, Manifest, q, name, suite_run_id, expected_probe_name, lab_names
+from checks import PERSONAS, Manifest, q, name, suite_run_id, expected_probe_name, lab_names, \
+    sealed_table_ids, guarded_sql_write
 
 dbutils.widgets.text("catalog", "main")
 dbutils.widgets.text("schema", "genie_governance_lab")
@@ -31,6 +32,7 @@ N = lab_names(dbutils.widgets.get("resource_prefix"))
 C, S = name(dbutils.widgets.get("catalog")), name(dbutils.widgets.get("schema"))
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
+SEALED = sealed_table_ids(dbutils)
 man = Manifest(spark, C, S, "40_collect", RUN)
 TOOLS = f"{C}.{S}_tools"
 
@@ -41,10 +43,10 @@ for p in PERSONAS + ("facilitator",):
     if not spark.catalog.tableExists(f"{C}.{S}.test_results_{p}"):
         continue
     bad = spark.sql(f"SELECT count(*) AS n FROM {st} WHERE persona <> :p", args={"p": p}).first().n
-    spark.sql(f"""MERGE INTO {T}.test_results t
+    guarded_sql_write(spark, f"{T}.test_results", f"""MERGE INTO {T}.test_results t
                   USING (SELECT * FROM {st} WHERE persona = :p) s
                   ON t.run_id = s.run_id AND t.test_id = s.test_id AND t.persona = s.persona AND t.ts = s.ts
-                  WHEN NOT MATCHED THEN INSERT *""", args={"p": p})
+                  WHEN NOT MATCHED THEN INSERT *""", SEALED, args={"p": p})
     n = spark.sql(f"SELECT count(*) AS n FROM {st} WHERE persona = :p", args={"p": p}).first().n
     report[p] = {"rows": n, "rejected_wrong_persona": bad}
     # Probe objects for teardown, from the persona's probe log (latest state per object)

@@ -11,6 +11,7 @@ targets:
             - {name: evidence_run_id, default: ""}
             - {name: persona_apps, default: "${var.clinician_sp},${var.pii_reader_sp},${var.outsider_sp}"}
             - {name: gateway_endpoint, default: "${var.gateway_endpoint}"}
+            - {name: sealed_table_ids, default: "{}"}
           tasks:
             - task_key: collect
               notebook_task:

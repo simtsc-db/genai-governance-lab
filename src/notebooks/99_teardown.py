@@ -37,7 +37,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import (PERSONAS, name, q, qp, principal, first_line, paginate, has_proof, genie_space_owned, lab_names,
-                    is_not_found, attempt)
+                    is_not_found, attempt, sealed_table_ids, drop_sealed_tables)
 from databricks.sdk import WorkspaceClient
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("delete_governed_tag", "true"), ("dry_run", "true"),
@@ -49,6 +49,7 @@ C, S = name(dbutils.widgets.get("catalog")), name(dbutils.widgets.get("schema"))
 DRY = dbutils.widgets.get("dry_run").lower() != "false"
 T, TOOLS = f"{q(C)}.{q(S)}", f"{C}.{S}_tools"
 LAB_GROUPS = [principal(g.strip()) for g in dbutils.widgets.get("lab_groups").split(",") if g.strip()]
+SEALED = sealed_table_ids(dbutils)
 manual = []   # things the lab can't prove it owns: listed for manual removal, never deleted
 UC = "/api/2.1/unity-catalog"
 w = WorkspaceClient()
@@ -76,6 +77,27 @@ by = {}
 for it in items:
     by.setdefault(it["kind"], []).append(it)
 print(f"manifest: {len(items)} item(s):", {k: len(v) for k, v in by.items()})
+
+RESULT_TABLES = ("test_results", "suite_runs", "test_catalogue", "lab_setup_status")
+protected_t = [it["object_id"] for it in by.get("table", [])
+               if it["object_id"].split(".")[-1] in RESULT_TABLES]
+
+def protected_table_decisions(drop=lambda table: None):
+    return drop_sealed_tables(protected_t, SEALED, w, drop)
+
+def protected_manual(decisions):
+    return [f"{table}: {why}" for table, action, why in decisions if action == "manual"]
+
+# Fail before deleting anything when the generation cannot prove every live protected result table. The exact-ID
+# decision is repeated immediately before the table drops to catch replacements during a long teardown.
+initial_protected = protected_table_decisions()
+initial_manual = protected_manual(initial_protected)
+manual.extend(x for x in initial_manual if x not in manual)
+if not DRY and initial_manual:
+    print(json.dumps({"dry_run": DRY, "planned": len(plan), "done": len(done), "failures": failures,
+                      "manual_review": manual}, indent=1))
+    raise RuntimeError("teardown: protected results tables lack exact sealed-ID proof; nothing deleted. "
+                       f"Review manually and rerun: {initial_manual}")
 
 # COMMAND ----------
 # MAGIC %md ## Workspace objects
@@ -328,10 +350,10 @@ if dbutils.widgets.get("delete_governed_tag") == "true":
 # MAGIC succeeded**, so a failed teardown keeps the evidence and the record of what is still to delete.
 
 # COMMAND ----------
-RESULT_TABLES = ("test_results", "suite_runs", "test_catalogue", "lab_setup_status")
 tables = [it["object_id"] for it in by.get("table", []) if it["object_id"] != f"{C}.{S}.lab_manifest"]
 data_t = [t for t in tables if t.split(".")[-1] not in RESULT_TABLES and not t.split(".")[-1].startswith("test_results_")]
 result_t = [t for t in tables if t not in data_t]
+staging_result_t = [t for t in result_t if t not in protected_t]
 def drop_tables(ts):
     for t in ts:
         c, s_, tb = t.split(".")
@@ -345,9 +367,21 @@ if not DRY and failures:
 drop_tables(data_t)
 if not DRY and failures:
     raise RuntimeError(f"teardown: dropping data tables failed; results and manifest kept: {failures}")
-drop_tables(result_t)
+drop_tables(staging_result_t)
 if not DRY and failures:
     raise RuntimeError(f"teardown: dropping results tables failed; manifest kept: {failures}")
+
+latest_protected = protected_table_decisions(
+    lambda table: step(f"drop protected table {table} (sealed UC table ID matches)",
+                       lambda table=table: spark.sql(f"DROP TABLE {'.'.join(q(x) for x in table.split('.'))}")))
+latest_manual = protected_manual(latest_protected)
+manual.extend(x for x in latest_manual if x not in manual)
+if not DRY and latest_manual:
+    print(json.dumps(summary(), indent=1))
+    raise RuntimeError("teardown: protected results tables changed during teardown; they and the manifest were kept "
+                       f"for manual review: {latest_manual}")
+if not DRY and failures:
+    raise RuntimeError(f"teardown: dropping protected results tables failed; manifest kept: {failures}")
 step(f"drop table {C}.{S}.lab_manifest", lambda: spark.sql(f"DROP TABLE IF EXISTS {MAN}"))
 
 print(json.dumps(summary(), indent=1))

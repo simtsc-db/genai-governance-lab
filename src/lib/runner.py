@@ -21,8 +21,9 @@ Rule: when ownership or state can't be proven, fail closed (stop, record unresol
   workspace, target, root, lab names and the deployed audit job) the first time personas, run / resume (both modes)
   or teardown-apply use it; personas and run note in it that they started. Teardown skips the export only with
   positive evidence that no suite ran (generation record and step log), else it stops.
-* Audit-only deployments: the runner records the audit results tables' absence before the first run and their UC
-  table IDs after it (generation record); teardown drops only exact ID matches, else manual review and stop.
+* The runner records the protected results tables' absence before the first run, plain-creates them, then seals their
+  UC table IDs before launching the first writer. Every writer gets those IDs and verifies them immediately before
+  writing. Audit-only teardown drops only exact ID matches, else manual review and stop.
   The identity store record, every receipt and every teardown checkpoint carry it. A redeploy after teardown is a new
   generation, so nothing recorded for an earlier one (in particular a 'complete' checkpoint) is ever reused for it.
 * Teardown is resumable: a sealed checkpoint (sha256) with the generation, the verified export, the identity receipts
@@ -49,9 +50,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from checks import (DEFAULT_PREFIX, GROUP_ROLES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS, app_id, first_line,
-                    identity_marker, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities,
-                    prefix_ok, principal, q, run_id_ok, valid_lookback_days)
+from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
+                    RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
+                    is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
+                    q, run_id_ok, sealed_table_drop_decision, valid_lookback_days, verify_sealed_table_id)
 
 ACTIONS = ("preflight", "personas", "run", "resume", "results", "evidence", "teardown-plan", "teardown-apply")
 MODES = ("demo", "audit")
@@ -68,10 +70,12 @@ STORE_PROP, BINDING_PROP, KIND_PROP = "genai_governance_lab.store_id", "genai_go
     "genai_governance_lab.runner_table"
 WRITE_PRIVS = {"MODIFY", "ALL_PRIVILEGES", "MANAGE"}
 GUARD_MARK = "LAB_IDENTITY_GUARD"                  # 30_persona_probe raises with this when the identity is wrong
-# Tables the audit job (20_audit_settings, 25_platform_probe via checks.register_suite / Recorder) creates in the lab
-# schema. In demo mode lab_teardown drops them from lab_manifest; an audit-only deployment has no teardown job, so the
-# runner records their absence before its first run and their UC table IDs after it, and drops only exact matches.
+# Protected results tables written by setup/audit jobs and the runner. Every generation records their absence before
+# its first writer and seals IDs after creation. In demo mode lab_teardown drops them from lab_manifest; an audit-only
+# deployment has no teardown job, so the runner drops only exact recorded/live ID matches.
 AUDIT_RESULT_TABLES = ("suite_runs", "test_catalogue", "test_results", "lab_setup_status")
+AUDIT_RESULT_COLUMNS = {"suite_runs": SUITE_RUNS_COLS, "test_catalogue": CATALOGUE_COLS,
+                        "test_results": RESULTS_TABLE_COLS, "lab_setup_status": SETUP_STATUS_COLS}
 GEN_FILE = "generation.json"                       # under <root>/runner: the deployment generation record
 GEN_RE = re.compile(r"^gen-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 
@@ -1071,46 +1075,145 @@ class Runner:
             {"action": action, "detail": detail, "by": self.me.user_name, "at": str(now())}))
         return rec["generation"]
 
-    # ---- audit results tables: creation proof (audit-only deployments) -----------------------
-    def table_absent(self, full: str) -> bool:
-        """True only on a structured not-found from Unity Catalog; False if it exists; Stop if that can't be told."""
+    # ---- protected results tables: generation-bound creation and identity proof --------------
+    def audit_result_table_id(self, full: str) -> str | None:
+        """Return the live Unity Catalog ID, or None only on a structured not-found."""
         try:
-            self.w.tables.get(full)
-            return False
+            tid = self.w.tables.get(full).table_id
         except Exception as e:  # noqa: BLE001
             if is_not_found(e):
-                return True
-            raise Stop(f"couldn't tell whether {full} exists ({first_line(e, 150)}): state can't be proven")
+                return None
+            raise Stop(f"couldn't read the Unity Catalog table ID ({first_line(e, 150)}): state can't be proven")
+        if not tid:
+            raise Stop("Unity Catalog returned no table ID: state can't be proven")
+        return str(tid)
 
     def record_results_absence(self, dep: Deployment):
-        """Before the audit job first runs in this generation: for each table it will create, record whether it was
+        """Before the first results writer in this generation: for each table it can create, record whether it was
         absent (structured not-found). Entries are written once and never changed afterwards."""
         todo = {}
         rec = self.generation_record(dep) or {}
         known = rec.get("results_tables") or {}
         for t in AUDIT_RESULT_TABLES:
             if t not in known:
-                todo[t] = {"absent_before": self.table_absent(f"{self.cfg.full_schema}.{t}"), "table_id": None,
-                           "checked_at": str(now())}
+                full = f"{self.cfg.full_schema}.{t}"
+                try:
+                    absent = self.audit_result_table_id(full) is None
+                except Stop as e:
+                    raise Stop(f"{full}: {e}") from e
+                todo[t] = {"absent_before": absent, "table_id": None, "checked_at": str(now())}
         if todo:
             self.update_generation(dep, lambda r: r.setdefault("results_tables", {}).update(todo))
             pre = [t for t, v in todo.items() if not v["absent_before"]]
             if pre:
                 self.log(f"NOTE: {', '.join(pre)} existed before this generation's first run: teardown won't drop them")
 
-    def record_results_ids(self, dep: Deployment):
-        """After the audit job ran: the UC table ID of each table this generation created (absent before, no ID yet)."""
+    def check_results_ids(self, dep: Deployment):
+        """Refuse to start a run unless every recorded protected-table ID still matches the live table."""
+        proofs = (self.generation_record(dep) or {}).get("results_tables") or {}
+        drift = []
+        for t in AUDIT_RESULT_TABLES:
+            recorded = (proofs.get(t) or {}).get("table_id")
+            if not recorded:
+                continue
+            full = f"{self.cfg.full_schema}.{t}"
+            try:
+                live = self.audit_result_table_id(full)
+            except Stop as e:
+                drift.append(f"{full}: {e}")
+                continue
+            if live is None:
+                drift.append(f"{full}: recorded table ID {recorded}, but the table is gone")
+            elif live != str(recorded):
+                drift.append(f"{full}: live table ID {live} differs from the recorded {recorded}")
+        if drift:
+            raise Stop("couldn't verify protected results tables against this generation's record; "
+                       "nothing was run or written: " + "; ".join(drift)
+                       + ". Inspect the tables and run teardown-plan to check what needs manual review.")
+
+    def sealed_results_ids(self, dep: Deployment, proofs: dict | None = None) -> str:
+        """Compact job parameter sourced only from the verified, sealed generation record."""
+        if proofs is None:
+            proofs = (self.generation_record(dep) or {}).get("results_tables") or {}
+        ids = {t: str(proofs[t]["table_id"]) for t in AUDIT_RESULT_TABLES
+               if (proofs.get(t) or {}).get("table_id")}
+        return json.dumps(ids, sort_keys=True, separators=(",", ":"))
+
+    def require_sealed_results_ids(self, dep: Deployment) -> str:
+        """All downstream protected-table writers require a complete current-generation ID set."""
+        encoded = self.sealed_results_ids(dep)
+        ids = json.loads(encoded)
+        missing = [t for t in AUDIT_RESULT_TABLES if t not in ids]
+        if missing:
+            raise Stop("protected results tables have no sealed ID for this generation "
+                       f"({', '.join(missing)}): write blocked")
+        return encoded
+
+    def create_and_seal_results_tables(self, dep: Deployment, retry: bool = False) -> str:
+        """Plain-create each absent protected table and seal its live ID before any result row can be written."""
         rec = self.generation_record(dep) or {}
-        ids = {}
-        for t, v in (rec.get("results_tables") or {}).items():
-            if v.get("absent_before") and not v.get("table_id"):
-                full = f"{self.cfg.full_schema}.{t}"
-                if not self.table_absent(full):
-                    ids[t] = self.table_id(full)
-        if ids:
-            self.update_generation(dep, lambda r: [r["results_tables"][t].update(
-                {"table_id": i, "recorded_at": str(now())}) for t, i in ids.items()])
-            self.log(f"recorded the UC table IDs of {', '.join(sorted(ids))} (created by this generation)")
+        proofs = rec.get("results_tables") or {}
+        recorded = [t for t in AUDIT_RESULT_TABLES if (proofs.get(t) or {}).get("table_id")]
+        if recorded:
+            # A partial set can only be a retry after interrupted creation. Never recreate or infer the missing IDs.
+            sealed = self.require_sealed_results_ids(dep)
+            self.check_results_ids(dep)
+            return sealed
+        if retry:
+            return self.require_sealed_results_ids(dep)
+        incomplete = [t for t in AUDIT_RESULT_TABLES if t not in proofs]
+        preexisting = [t for t in AUDIT_RESULT_TABLES if not (proofs.get(t) or {}).get("absent_before")]
+        if incomplete or preexisting:
+            detail = incomplete or preexisting
+            raise Stop("protected results tables lack create-once absence proof "
+                       f"({', '.join(detail)}): review manually; nothing was written")
+        created = {}
+        for table in AUDIT_RESULT_TABLES:
+            full = f"{self.cfg.full_schema}.{table}"
+            try:
+                self.tables.create(full, AUDIT_RESULT_COLUMNS[table],
+                                   f"GenAI governance lab protected results: {table}",
+                                   {KIND_PROP: "protected_results"})
+            except Exception as e:  # noqa: BLE001 - resolve an exists race from live UC state, never error text
+                try:
+                    live = self.audit_result_table_id(full)
+                except Stop as verify_error:
+                    raise Stop(f"{full}: create failed and state couldn't be verified ({verify_error}); "
+                               "review manually; nothing was written") from e
+                if live is not None:
+                    raise Stop(f"{full}: table appeared after the absence check; review manually; "
+                               "nothing was written") from e
+                raise Stop(f"{full}: CREATE TABLE failed ({first_line(e, 150)}); nothing was written") from e
+            live = self.audit_result_table_id(full)
+            if live is None:
+                raise Stop(f"{full}: table wasn't visible after CREATE TABLE; ID not sealed; nothing was written")
+            created[table] = live
+
+        def seal_created(r):
+            for table, table_id in created.items():
+                proof = (r.get("results_tables") or {}).get(table) or {}
+                if not proof.get("absent_before") or proof.get("table_id") not in (None, table_id):
+                    raise Stop(f"{table}: results table creation proof changed while in use: not sealed")
+                proof.update({"table_id": table_id, "recorded_at": str(now())})
+
+        self.update_generation(dep, seal_created)
+        sealed = self.require_sealed_results_ids(dep)
+        self.check_results_ids(dep)
+        return sealed
+
+    def guarded_results_insert(self, dep: Deployment, full: str, row: dict):
+        """Insert into a protected results table only after its just-in-time UC identity check."""
+        table = full.rsplit(".", 1)[-1]
+        if table not in AUDIT_RESULT_TABLES:
+            raise Stop(f"{full} isn't a protected results table: write blocked")
+        ids = json.loads(self.sealed_results_ids(dep))
+        if table not in ids:
+            raise Stop(f"{full} has no sealed table ID for this generation: write blocked")
+        try:
+            verify_sealed_table_id(full, ids, self.w)
+        except RuntimeError as e:
+            raise Stop(str(e)) from e
+        self.tables.insert(full, row)
 
     def audit_results_decisions(self, proofs: dict) -> list:
         """[(table, action, why)] for the audit results tables: action 'drop' (live UC ID equals the recorded one),
@@ -1118,26 +1221,19 @@ class Runner:
         out = []
         for t in AUDIT_RESULT_TABLES:
             full = f"{self.cfg.full_schema}.{t}"
-            try:
-                if self.table_absent(full):
-                    out.append((full, "gone", "structured not-found"))
-                    continue
-                live = self.table_id(full)
-            except Stop as e:
-                out.append((full, "manual", str(e)))
-                continue
             proof = proofs.get(t)
+            action, why = sealed_table_drop_decision(full, (proof or {}).get("table_id"), self.w)
+            if action == "gone":
+                out.append((full, action, why))
+                continue
             if not proof:
                 out.append((full, "manual", "no creation record for this generation"))
             elif not proof.get("absent_before"):
                 out.append((full, "manual", "it existed before this generation's first run"))
             elif not proof.get("table_id"):
                 out.append((full, "manual", "its table ID was never recorded after creation"))
-            elif str(proof["table_id"]) != str(live):
-                out.append((full, "manual", f"table ID {live} differs from the recorded {proof['table_id']} "
-                                           "(replaced since the run)"))
             else:
-                out.append((full, "drop", f"table ID {live} matches the record"))
+                out.append((full, action, why))
         return out
 
     def teardown_audit_results(self, cp: dict) -> list:
@@ -1646,8 +1742,9 @@ class Runner:
         """Trusted SKIP rows (written by the runner, not by the wrongly-running job) for a refused persona job."""
         rows = guard_skip_rows(persona, reason, suite, load_catalogue())
         t = f"{self.cfg.full_schema}.test_results"
+        dep = self.deployment()
         for r in rows:
-            self.tables.insert(t, {c: r[c] for c in RESULTS_COLS})      # typed: layer INT, ts TIMESTAMP
+            self.guarded_results_insert(dep, t, {c: r[c] for c in RESULTS_COLS})  # typed: layer INT, ts TIMESTAMP
         return len(rows)
 
     def run(self, resume_id: str = "") -> str:
@@ -1658,18 +1755,17 @@ class Runner:
         st = self.store() if mode == "demo" else None
         ident = self.personas(st) if mode == "demo" else None
         suite = resume_id or new_suite_id()
-        self.generation(dep, create=True)   # audit-mode runs get a generation too
+        self.generation(dep)              # verify an existing record is bound to this deployment
+        self.generation(dep, create=True)
+        before = self.generation_record(dep) or {}
+        retry = bool(resume_id or any(a.get("action") == "run" for a in before.get("actions", [])))
+        self.record_results_absence(dep)
+        sealed = self.create_and_seal_results_tables(dep, retry=retry)
         self.ensure_steps_table()
         self.mark_generation(dep, "run", suite)
-        if mode == "audit":
-            self.record_results_absence(dep)
-        try:
-            return self._run_steps(dep, mode, suite, resume_id, ident, st)
-        finally:
-            if mode == "audit":
-                self.record_results_ids(dep)
+        return self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
 
-    def _run_steps(self, dep, mode, suite, resume_id, ident, st) -> str:
+    def _run_steps(self, dep, mode, suite, resume_id, ident, st, sealed: str) -> str:
         plan = run_plan(mode)
         done = self.done_steps(suite) if resume_id else set()
         todo = pending_steps(plan, done)
@@ -1678,6 +1774,7 @@ class Runner:
             self.log("nothing left to run for this suite")
             return suite
         params = self.base_params(suite, ident["groups"] if ident else None)
+        params["sealed_table_ids"] = sealed
         jobs = persona_jobs(self.w, dep) if mode == "demo" else {}
         if mode == "demo":
             added = self.grant_source_read(ident["apps"], st)
@@ -1734,9 +1831,12 @@ class Runner:
     def evidence(self) -> dict:
         self.require_admin()
         ident = self.personas()
-        self.require_deployed_files(self.deployment(), ["lab_evidence"])
+        dep = self.deployment()
+        self.require_deployed_files(dep, ["lab_evidence"])
+        sealed = self.require_sealed_results_ids(dep)
         params = {"suite_run_id": new_suite_id(), "evidence_run_id": self.cfg.run_id,
-                  "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS)}
+                  "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
+                  "sealed_table_ids": sealed}
         r = self.run_job("lab_evidence", params)
         if r["state"] != "SUCCESS":
             raise Stop(f"lab_evidence ended {r['state']} ({r['url']})")
@@ -1931,8 +2031,11 @@ class Runner:
             report = {"apply": False, "generation": gen, "checkpoint": cp and cp.get("phases")}
             if dep.mode == "demo" and dep.jobs.get("lab_teardown") and not (cp and cp["phases"].get("lab_teardown")):
                 self.require_deployed_files(dep, ["lab_teardown"])
+                proofs = (cp or {}).get("results_tables") or ((self.generation_record(dep) or {})
+                                                              .get("results_tables") or {})
                 report["lab_teardown"] = self._notebook_result(
-                    self.run_job("lab_teardown", {"dry_run": "true", "lab_groups": lab_groups}))
+                    self.run_job("lab_teardown", {"dry_run": "true", "lab_groups": lab_groups,
+                                                  "sealed_table_ids": self.sealed_results_ids(dep, proofs)}))
             receipts = (st.receipts() if store_ok else (cp or {}).get("receipts", []))
             report["identities"] = [(r["kind"], r["display_name"], *self._receipt_decision(r))
                                     for r in receipts if r["state"] == "active"]
@@ -1945,6 +2048,8 @@ class Runner:
             return report
         cp = cp or {"version": 2, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": self.bundle_resources(dep)}
+        if "results_tables" not in cp:
+            cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
         # 1. export (a verified checkpoint export is reused: the results tables may already be gone). A deployment
         #    generation that never ran a suite (neither results table exists) has nothing to export; anything else
@@ -1967,7 +2072,9 @@ class Runner:
         # 2. the deployment's own teardown job (manifest items)
         if dep.mode == "demo" and phases.get("lab_teardown") != "done":
             self.require_deployed_files(dep, ["lab_teardown"])
-            r = self.run_job("lab_teardown", {"dry_run": "false", "lab_groups": lab_groups})
+            r = self.run_job("lab_teardown", {"dry_run": "false", "lab_groups": lab_groups,
+                                              "sealed_table_ids": self.sealed_results_ids(
+                                                  dep, cp.get("results_tables") or {})})
             cp["lab_teardown"] = self._notebook_result(r)
             if r["state"] != "SUCCESS":
                 self.save_checkpoint(cp, dep)

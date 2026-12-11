@@ -16,6 +16,7 @@ targets:
             - {name: outsiders_group, default: "${var.outsiders_group}"}
             - {name: vs_endpoint, default: "${var.vs_endpoint}"}
             - {name: agent_endpoint, default: "${var.agent_endpoint}"}
+            - {name: sealed_table_ids, default: "{}"}
           tasks:
             - task_key: setup_data
               notebook_task:

@@ -9,6 +9,7 @@ targets:
           parameters:
             - {name: dry_run, default: "true"}
             - {name: lab_groups, default: "${var.clinicians_group},${var.pii_readers_group},${var.outsiders_group}"}
+            - {name: sealed_table_ids, default: "{}"}
           tasks:
             - task_key: teardown
               notebook_task:

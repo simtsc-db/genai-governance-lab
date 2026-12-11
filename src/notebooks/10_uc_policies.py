@@ -37,7 +37,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Manifest, q, qp, sql_str, principal, tag_key, suite_run_id, first_line, lab_names, name
+from checks import Manifest, q, qp, sql_str, principal, tag_key, suite_run_id, first_line, lab_names, name, \
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids
 
 dbutils.widgets.text("catalog", "main")
 dbutils.widgets.text("schema", "genie_governance_lab")
@@ -49,6 +50,7 @@ for g in ("clinicians_group", "pii_readers_group", "all_facilities_group", "outs
 dbutils.widgets.text("pii_tag_key", "class.phone_number")
 dbutils.widgets.text("pii_tag_value", "")
 dbutils.widgets.text("nric_tag_keys", "class.sg_nric,class.sg_fin,class.sg_work_permit_number")
+SEALED = sealed_table_ids(dbutils)
 TAG, TAGV = tag_key(dbutils.widgets.get("pii_tag_key")), dbutils.widgets.get("pii_tag_value")
 if TAGV:
     tag_key(TAGV)
@@ -217,8 +219,8 @@ for p, g in PERSONA_GROUP.items():
 for k, v in legacy.items():
     if not k.startswith(("use_catalog_", "select_status_", "modify_results_", "select_setup_status_")):
         status.setdefault(k, v)
-spark.createDataFrame([(k, str(v)) for k, v in status.items()], "key STRING, value STRING") \
-     .write.mode("overwrite").saveAsTable(f"{T}.lab_setup_status")
+refresh_rows(spark, f"{T}.lab_setup_status", SETUP_STATUS_COLS,
+             [(k, str(v)) for k, v in status.items()], SEALED)   # same table ID
 man.add("table", f"{C}.{S}.lab_setup_status")
 for p, g in PERSONA_GROUP.items():
     run(f"select_setup_status_{p}", f"GRANT SELECT ON TABLE {T}.lab_setup_status TO {qp(g)}")
