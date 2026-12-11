@@ -45,7 +45,8 @@ Agree on the following first. `action=preflight` verifies items 4 and 5 and prin
 
 **Effects of Enforce Unity Gateway** (Settings > Advanced). When it is on, `databricks-*` pay-per-token endpoints
 are disabled, so a vector index with managed embeddings, an agent endpoint that calls one, and `ai_query` on a
-`databricks-*` endpoint name stop working: V-01, V-02, S-01 and F-02 then **SKIP** with that reason (gap 30), and
+`databricks-*` endpoint name stop working: V-01, V-02, S-01 and F-02 then **SKIP** with that reason
+([configuration notes](configuration-notes.md#classic-serving-and-enforce-unity-gateway)), and
 new classic external-model endpoints can't be created (B-05). preflight prints the setting.
 
 **Guardrail (M-04).** G-02 passes only once a service policy that blocks the NRIC prompt is attached to the lab's
@@ -179,11 +180,19 @@ already has; only when none is configured is the clinicians / PII readers group 
      done) to the deployment folder and your home folder (`teardown-checkpoint-<binding>-<generation>.json`). A retry
      reuses the verified export, so it still works after the results tables are gone, and resumes from the checkpoint
      even after the deployment's jobs are gone;
-  2. runs `<prefix>_teardown` (demo; deletes only what `lab_manifest` records) and stops if anything fails.
-     **Audit-only deployments** have no teardown job. There, the runner removes the results tables the audit job
-     created (`suite_runs`, `test_catalogue`, `test_results`, `lab_setup_status`), but only with proof. Before the
-     generation's first `run`, it records in the sealed generation record that each table didn't exist (a structured
-     not-found). After the run, it records each table's Unity Catalog table ID. Teardown first checks every table:
+  2. runs `<prefix>_teardown` (demo; deletes only what `lab_manifest` records) and stops if anything fails. The runner
+     passes the generation's sealed IDs to this job; it keeps the protected results tables and manifest for manual
+     review unless every live protected-table ID still matches, so the teardown can be retried safely.
+     In both modes, before the generation's first `run`, the runner records whether each protected results table
+     (`suite_runs`, `test_catalogue`, `test_results`, `lab_setup_status`) was absent. On the first run, the runner uses
+     plain `CREATE TABLE` for each one, reads the UC IDs immediately, and seals the complete set before launching any
+     job; a table that appears after the absence check stops the run for manual review. Every job receives those IDs.
+     Later runs update rows in place and keep the same IDs. Before
+     `run` or `resume`, the runner verifies every recorded ID; it also passes those sealed IDs to the jobs, whose
+     shared write guard checks the target table again immediately before every write and never recreates a table with
+     a sealed ID. Any missing, changed, unreadable or unsealed ID stops downstream writes. **Audit-only deployments**
+     have no teardown job, so the runner itself removes their results tables with the same exact-ID proof. In both
+     teardown paths, every protected table is checked first:
      a table may be dropped only if its live table ID equals the recorded one, and a table that is already gone is
      fine. If any table existed before the first run, has no recorded ID, or has a different ID (it was replaced),
      nothing is dropped: the tables are listed for manual review and the teardown stops. Otherwise each table is

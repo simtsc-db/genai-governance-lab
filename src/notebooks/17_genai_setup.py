@@ -40,7 +40,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names
+from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -52,6 +53,7 @@ N = lab_names(dbutils.widgets.get("resource_prefix"))
 TOOL_FN, NRIC_GUARD = N["tool_fn"], N["nric_guard"]
 C, S = name(dbutils.widgets.get("catalog")), name(dbutils.widgets.get("schema"))
 T, TOOLS = f"{q(C)}.{q(S)}", f"{q(C)}.{q(S + '_tools')}"
+SEALED = sealed_table_ids(dbutils)
 VS, AGENT, EMB = (dbutils.widgets.get(k) for k in ("vs_endpoint", "agent_endpoint", "embedding_model"))
 for v in (VS, AGENT, EMB):
     if v:
@@ -384,6 +386,5 @@ step("chat_rate_limit", chat_rate_limit)
 # COMMAND ----------
 merged = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
 merged.update({k: str(v) for k, v in status.items()})
-spark.createDataFrame(list(merged.items()), "key STRING, value STRING") \
-     .write.mode("overwrite").saveAsTable(f"{T}.lab_setup_status")
+refresh_rows(spark, f"{T}.lab_setup_status", SETUP_STATUS_COLS, list(merged.items()), SEALED, w)   # same table ID
 display(spark.table(f"{T}.lab_setup_status"))

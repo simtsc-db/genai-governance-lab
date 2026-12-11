@@ -39,7 +39,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Recorder, error_kind, mask_verdict, synthetic_sentence, name, q, tag_key, principal, suite_run_id, first_line, paginate, \
-    gateway_enforcement_verdict, ENFORCE_GATEWAY_KEY, ai_endpoint_inventory, valid_lookback_days, usage_tracking_enabled, fetch_full_endpoints
+    gateway_enforcement_verdict, ENFORCE_GATEWAY_KEY, ai_endpoint_inventory, valid_lookback_days, usage_tracking_enabled, fetch_full_endpoints, \
+    sealed_table_ids
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("ka_endpoint", ""), ("ka_invoke", "false"),
              ("approved_builders", ""), ("nric_tag_keys", "class.sg_nric,class.sg_fin,class.sg_work_permit_number"),
@@ -48,14 +49,15 @@ for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("ka_endpo
 C, S = name(dbutils.widgets.get("catalog")), name(dbutils.widgets.get("schema"))
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
-rec = Recorder(spark, C, S, persona="admin", run_id=RUN)
-status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
-    if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
 # Synthetic sentence built at runtime: a fictional patient label, an NRIC with an invalid check letter (never a
 # real NRIC) and a phone number on the reserved level 5 (can't be dialled in Singapore).
 SAMPLE = synthetic_sentence()
 from databricks.sdk import WorkspaceClient
 w = WorkspaceClient()
+SEALED = sealed_table_ids(dbutils)
+rec = Recorder(spark, C, S, persona="admin", run_id=RUN, ids=SEALED, workspace=w)
+status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
+    if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
 
 # COMMAND ----------
 try:

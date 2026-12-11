@@ -979,6 +979,295 @@ def test_release_check_rejects_every_trailer_unless_permitted():
         assert res.returncode == 0, res.stdout
     _release(prose)
 
+
+# ---------------------------------------------------------------------------------------------- table identity
+def _sealed_drop_fixture():
+    from types import SimpleNamespace as NS
+    tables = [f"cat.lab_s.{name}" for name in ("suite_runs", "test_catalogue", "test_results", "lab_setup_status")]
+    live = {table: f"id-{i}" for i, table in enumerate(tables)}
+
+    def get(table):
+        return NS(table_id=live[table])
+
+    ids = {table.rsplit(".", 1)[-1]: table_id for table, table_id in live.items()}
+    return tables, live, ids, NS(tables=NS(get=get))
+
+
+def test_demo_teardown_matching_sealed_ids_drops_protected_tables():
+    from checks import drop_sealed_tables
+    tables, live, ids, workspace = _sealed_drop_fixture()
+    dropped = []
+    decisions = drop_sealed_tables(tables, ids, workspace, dropped.append)
+    assert dropped == tables
+    assert {action for _, action, _ in decisions} == {"drop"}
+
+
+def test_demo_teardown_replaced_protected_table_is_kept_for_manual_review():
+    from checks import drop_sealed_tables
+    tables, live, ids, workspace = _sealed_drop_fixture()
+    live[tables[2]] = "replacement-id"
+    dropped = []
+    decisions = drop_sealed_tables(tables, ids, workspace, dropped.append)
+    assert not dropped                                                        # all-or-none: every protected table kept
+    assert [(table, why) for table, action, why in decisions if action == "manual"] == [
+        (tables[2], "table ID replacement-id differs from the sealed id-2 (replaced since the run)")]
+
+
+def test_demo_teardown_missing_sealed_ids_drops_no_protected_tables():
+    from checks import drop_sealed_tables
+    tables, live, ids, workspace = _sealed_drop_fixture()
+    dropped = []
+    decisions = drop_sealed_tables(tables, {}, workspace, dropped.append)
+    assert not dropped
+    assert all(action == "manual" and "no sealed table ID" in why for _, action, why in decisions)
+
+
+class _IdSpark:
+    """Fake Spark that allows in-place writes but rejects replacement of existing tables."""
+
+    def __init__(self):
+        import itertools
+        self.t, self.sql_log, self._n = {}, [], itertools.count(1)
+
+    def _name(self, sql):
+        import re as _re
+        return _re.search(r"(`[^`]+`\.`[^`]+`\.\w+)", sql).group(1)
+
+    @staticmethod
+    def _fields(columns):
+        from types import SimpleNamespace as NS
+
+        class _Type:
+            def __init__(self, value):
+                self.value = value.upper()
+
+            def simpleString(self):
+                return self.value.lower()
+
+        return [NS(name=c.strip().split()[0].strip("`"), dataType=_Type(c.strip().split()[1]))
+                for c in columns.split(",")]
+
+    def sql(self, text, args=None):
+        self.sql_log.append(" ".join(text.split()))
+        if text.startswith("CREATE TABLE"):
+            full = self._name(text)
+            cols = text[text.index("(") + 1:text.rindex(")")]
+            if full in self.t and "IF NOT EXISTS" not in text:
+                raise RuntimeError("TABLE_ALREADY_EXISTS")
+            self.t.setdefault(full, {"id": f"tid-{next(self._n)}", "fields": self._fields(cols), "rows": []})
+        elif text.startswith("ALTER TABLE"):
+            full = self._name(text)
+            cols = text[text.index("(") + 1:text.rindex(")")]
+            self.t[full]["fields"].extend(self._fields(cols))
+        elif text.lstrip().startswith("MERGE INTO"):
+            assert self._name(text) in self.t
+        else:
+            raise AssertionError(f"unexpected statement: {text[:60]}")
+
+    def table(self, full):
+        from types import SimpleNamespace as NS
+        return NS(schema=NS(fields=self.t[full]["fields"]))
+
+    def createDataFrame(self, rows, schema):
+        spark = self
+        fields = self._fields(schema)
+
+        class _W:
+            def __init__(self, frame):
+                self.frame = frame
+
+            def insertInto(self, full, overwrite=False):
+                assert overwrite and full in spark.t
+                live = [f.name for f in spark.t[full]["fields"]]
+                assert self.frame.selected == live
+                source = [f.name for f in fields]
+                spark.t[full]["rows"] = [tuple(dict(zip(source, row))[name] for name in live) for row in rows]
+
+            def __getattr__(self, attr):                  # saveAsTable / mode(...) would replace the table
+                raise AssertionError(f"write.{attr} would replace the table")
+
+        class _DF:
+            schema = NS(fields=fields)
+
+            def __init__(self):
+                self.selected = None
+                self.write = _W(self)
+
+            def select(self, *cols):
+                self.selected = list(cols)
+                return self
+        return _DF()
+
+
+class _IdNotFound(Exception):
+    error_code = "TABLE_DOES_NOT_EXIST"
+
+
+def _id_workspace(spark):
+    from types import SimpleNamespace as NS
+
+    def get(full):
+        parts = full.split(".")
+        key = f"`{parts[0]}`.`{parts[1]}`.{parts[2]}"
+        if key not in spark.t:
+            raise _IdNotFound(full)
+        return NS(table_id=spark.t[key]["id"])
+
+    return NS(tables=NS(get=get))
+
+
+def test_catalogue_refresh_keeps_the_table_id_across_runs():
+    from checks import register_suite, catalogue_rows, load_catalogue
+    spark = _IdSpark()
+    runs, catalogue = "`cat`.`lab_s`.suite_runs", "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE {runs} (run_id STRING, mode STRING, started_at TIMESTAMP)")
+    spark.sql(f"CREATE TABLE {catalogue} (test_id STRING, persona STRING, layer INT, title STRING, expected STRING, "
+              "modes STRING, source STRING)")
+    ids = {"suite_runs": spark.t[runs]["id"], "test_catalogue": spark.t[catalogue]["id"]}
+    workspace = _id_workspace(spark)
+    register_suite(spark, "cat", "lab_s", "run-1", "audit", ids, workspace)
+    ids = {k: v["id"] for k, v in spark.t.items()}
+    assert set(ids) == {"`cat`.`lab_s`.suite_runs", "`cat`.`lab_s`.test_catalogue"}
+    sealed = {k.rsplit(".", 1)[-1]: v for k, v in ids.items()}
+    register_suite(spark, "cat", "lab_s", "run-2", "audit", sealed, workspace)  # second run, same generation
+    assert {k: v["id"] for k, v in spark.t.items()} == ids
+    assert spark.t["`cat`.`lab_s`.test_catalogue"]["rows"] == catalogue_rows(load_catalogue())   # refreshed, not doubled
+    assert not [s for s in spark.sql_log if "REPLACE" in s.upper() or "DROP" in s.upper()]
+
+
+def test_refresh_rows_adds_new_columns_in_place_without_changing_id():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    tid = spark.t[table]["id"]
+    ids = {"test_catalogue": tid}
+    refresh_rows(spark, table, "test_id STRING, title STRING, layer INT", [("T-01", "A title", 3)],
+                 ids, _id_workspace(spark))
+    assert spark.t[table]["id"] == tid
+    assert [(f.name, f.dataType.simpleString()) for f in spark.t[table]["fields"]] == [
+        ("test_id", "string"), ("title", "string"), ("layer", "int")]
+    assert spark.t[table]["rows"] == [("T-01", "A title", 3)]
+    assert any(s.startswith(f"ALTER TABLE {table} ADD COLUMNS (`layer` int)") for s in spark.sql_log)
+
+
+def test_refresh_rows_writes_reordered_columns_by_name():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (title STRING, test_id STRING) USING DELTA")
+    ids = {"test_catalogue": spark.t[table]["id"]}
+    refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")], ids,
+                 _id_workspace(spark))
+    assert spark.t[table]["rows"] == [("A title", "T-01")]
+
+
+def test_refresh_rows_matching_sealed_id_writes_without_create():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    ids = {"test_catalogue": spark.t[table]["id"]}
+    spark.sql_log.clear()
+    refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")], ids, _id_workspace(spark))
+    assert spark.t[table]["rows"] == [("T-01", "A title")]
+    assert not any(s.startswith("CREATE TABLE") for s in spark.sql_log)
+
+
+def test_refresh_rows_without_sealed_id_stops_before_create_or_write():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    try:
+        refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")])
+        raise AssertionError("expected a stop")
+    except RuntimeError as e:
+        assert "has no sealed table ID for this generation" in str(e) and "write blocked" in str(e)
+    assert table not in spark.t and not spark.sql_log
+
+
+def test_refresh_rows_missing_sealed_table_stops_without_recreate():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    ids = {"test_catalogue": spark.t[table]["id"]}
+    spark.t.pop(table)                                     # dropped after the runner launched the job
+    spark.sql_log.clear()
+    try:
+        refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")], ids,
+                     _id_workspace(spark))
+        raise AssertionError("expected a stop")
+    except RuntimeError as e:
+        assert "table is missing" in str(e) and "write blocked" in str(e)
+    assert table not in spark.t and not spark.sql_log       # especially no CREATE TABLE IF NOT EXISTS
+
+
+def test_refresh_rows_replaced_sealed_table_stops_before_write():
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    ids = {"test_catalogue": spark.t[table]["id"]}
+    spark.t.pop(table)
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    replacement = spark.t[table]
+    spark.sql_log.clear()
+    try:
+        refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")], ids,
+                     _id_workspace(spark))
+        raise AssertionError("expected a stop")
+    except RuntimeError as e:
+        assert "differs from sealed" in str(e) and "write blocked" in str(e)
+    assert spark.t[table] == replacement and not spark.sql_log
+
+
+def test_refresh_rows_unreadable_sealed_table_stops_before_write():
+    from checks import refresh_rows
+    from types import SimpleNamespace as NS
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.test_catalogue"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} (test_id STRING, title STRING) USING DELTA")
+    ids = {"test_catalogue": spark.t[table]["id"]}
+    before = dict(spark.t[table])
+    spark.sql_log.clear()
+
+    def denied(full):
+        raise RuntimeError("permission denied")
+
+    try:
+        refresh_rows(spark, table, "test_id STRING, title STRING", [("T-01", "A title")], ids,
+                     NS(tables=NS(get=denied)))
+        raise AssertionError("expected a stop")
+    except RuntimeError as e:
+        assert "couldn't verify sealed table ID" in str(e) and "write blocked" in str(e)
+    assert spark.t[table] == before and not spark.sql_log
+
+
+def _assert_refresh_stops(existing, expected, reason):
+    from checks import refresh_rows
+    spark = _IdSpark()
+    table = "`cat`.`lab_s`.lab_setup_status"
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {table} ({existing}) USING DELTA")
+    before = list(spark.t[table]["rows"])
+    ids = {"lab_setup_status": spark.t[table]["id"]}
+    try:
+        refresh_rows(spark, table, expected, [("a", "1")], ids, _id_workspace(spark))
+        raise AssertionError("expected a stop")
+    except RuntimeError as e:
+        assert reason in str(e), str(e)
+    assert spark.t[table]["rows"] == before
+    assert not any(s.startswith("ALTER TABLE") for s in spark.sql_log)
+
+
+def test_refresh_rows_stops_before_writing_on_type_change():
+    _assert_refresh_stops("key INT, value STRING", "key STRING, value STRING", "incompatible column types")
+
+
+def test_refresh_rows_stops_before_writing_on_renamed_column():
+    _assert_refresh_stops("renamed_key STRING, value STRING", "key STRING, value STRING", "removed or renamed")
+
+
 if __name__ == "__main__":
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

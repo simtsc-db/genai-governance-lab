@@ -11,6 +11,7 @@ resources:
         - {name: approved_builders, default: "${var.approved_builders}"}
         - {name: cleartext_groups, default: "${var.cleartext_groups}"}
         - {name: usage_lookback_days, default: "${var.usage_lookback_days}"}
+        - {name: sealed_table_ids, default: "{}"}
       tasks:
         - task_key: settings
           notebook_task:

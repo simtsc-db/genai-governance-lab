@@ -24,12 +24,14 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Manifest, PHONE_SQL, note_issue, q, qp, principal, suite_run_id, first_line
+from checks import Manifest, PHONE_SQL, note_issue, q, qp, principal, suite_run_id, first_line, \
+    sealed_table_ids, guarded_sql_write
 
 dbutils.widgets.text("catalog", "main")
 dbutils.widgets.text("schema", "genie_governance_lab")
 C, S = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 T = f"{q(C)}.{q(S)}"
+SEALED = sealed_table_ids(dbutils)
 man = Manifest(spark, C, S, "15_masked_notes", suite_run_id(dbutils))
 
 import uuid
@@ -101,8 +103,10 @@ elif spark.catalog.tableExists(f"{C}.{S}.clinical_notes_masked"):
 spark.sql(f"DROP TABLE IF EXISTS {CAND}")
 man.remove("table", f"{C}.{S}.{CAND_NAME}")
 
-spark.sql(f"DELETE FROM {T}.lab_setup_status WHERE key IN ('notes_masking', 'notes_masking_check')")
-spark.sql(f"INSERT INTO {T}.lab_setup_status VALUES ('notes_masking', :m), ('notes_masking_check', :c)",
-          args={"m": method, "c": check})
+guarded_sql_write(spark, f"{T}.lab_setup_status",
+                  f"DELETE FROM {T}.lab_setup_status WHERE key IN ('notes_masking', 'notes_masking_check')", SEALED)
+guarded_sql_write(spark, f"{T}.lab_setup_status",
+                  f"INSERT INTO {T}.lab_setup_status VALUES ('notes_masking', :m), ('notes_masking_check', :c)",
+                  SEALED, args={"m": method, "c": check})
 if check == "ok":
     display(spark.sql(f"SELECT note FROM {T}.clinical_notes_masked LIMIT 5"))

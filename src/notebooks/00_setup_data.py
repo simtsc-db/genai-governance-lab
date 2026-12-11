@@ -30,14 +30,16 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import RESULTS_DDL, PROBE_LOG_DDL, PERSONAS, Manifest, q, register_suite, suite_run_id
+from checks import RESULTS_DDL, PROBE_LOG_DDL, PERSONAS, Manifest, q, register_suite, suite_run_id, \
+    sealed_table_ids, ensure_table
 
 dbutils.widgets.text("catalog", "main")
 dbutils.widgets.text("schema", "genie_governance_lab")
 C, S = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
-register_suite(spark, C, S, RUN, "demo")
+SEALED = sealed_table_ids(dbutils)
+register_suite(spark, C, S, RUN, "demo", SEALED)
 man = Manifest(spark, C, S, "00_setup_data", RUN)
 print("suite run:", RUN)
 
@@ -73,7 +75,7 @@ WHERE v.visit_id <= 200
 """)
 
 # Results: admin table plus one staging table per persona (grants in 10_uc_policies).
-spark.sql(RESULTS_DDL.format(table=f"{T}.test_results"))
+ensure_table(f"{T}.test_results", SEALED)
 for p in PERSONAS:
     spark.sql(RESULTS_DDL.format(table=f"{T}.test_results_{p}"))
     spark.sql(PROBE_LOG_DDL.format(table=f"{T}.probe_log_{p}"))   # B-probe intent/creation log, per persona

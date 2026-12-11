@@ -319,10 +319,11 @@ def test_r4_acl_removed_only_if_still_exactly_the_recorded_entry():
 # ---------------------------------------------------------------------------------------------- 5. run / resume
 def _run_fixture(results):
     r, w, tables, *_ = make(action="run")
-    ran = []
+    ran, passed = [], []
 
     def run_job(key, params):
         ran.append(key)
+        passed.append((key, dict(params)))
         state, error = results.get(key, ("SUCCESS", ""))
         return {"run_id": len(ran), "state": state, "url": "u", "error": error}
     r.run_job = run_job
@@ -333,11 +334,11 @@ def _run_fixture(results):
     r.ensure_run_as = lambda jid, app, p: "bound"
     r.deployed_param_default = lambda key, param: ""
     R.persona_jobs, orig = (lambda w, dep: {p: i for i, p in enumerate(R.PERSONAS)}), R.persona_jobs
-    return r, tables, ran, orig
+    return r, tables, ran, passed, orig
 
 
 def test_r5_persona_failure_stops_before_collect_and_resume_reruns_dependents():
-    r, tables, ran, orig = _run_fixture({"lab_persona_pii_reader": ("FAILED", "boom")})
+    r, tables, ran, passed, orig = _run_fixture({"lab_persona_pii_reader": ("FAILED", "boom")})
     try:
         msg = raises(lambda: r.run())
         assert "lab_persona_pii_reader ended FAILED" in msg and "lab_collect" not in ran and "lab_audit" not in ran
@@ -355,11 +356,13 @@ def test_r5_persona_failure_stops_before_collect_and_resume_reruns_dependents():
 
 
 def test_r5_wrong_principal_fails_and_runner_records_skips():
-    r, tables, ran, orig = _run_fixture({"lab_persona_clinician": (
+    r, tables, ran, passed, orig = _run_fixture({"lab_persona_clinician": (
         "FAILED", "RuntimeError: LAB_IDENTITY_GUARD: running as someone else, not the expected clinician principal")})
     try:
         msg = raises(lambda: r.run())
         assert "refused to run as the wrong identity" in msg and ran == ["lab_setup", "lab_persona_clinician"]
+        assert set(json.loads(passed[0][1]["sealed_table_ids"])) == set(R.AUDIT_RESULT_TABLES)
+        assert set(json.loads(passed[1][1]["sealed_table_ids"])) == set(R.AUDIT_RESULT_TABLES)
         rows = tables.rows("cat.lab_s.test_results")
         assert rows and {x["status"] for x in rows} == {"SKIP"} and {x["persona"] for x in rows} == {"clinician"}
         steps = tables.rows("cat.lab_s.lab_runner_steps")
@@ -664,8 +667,47 @@ def test_f2_teardown_notebook_uses_the_shared_rule_and_keeps_tables_on_failure()
     # every table drop comes after a failures check, and an unreadable Genie space is a failure (not manual review)
     tail = src[src.index("RESULT_TABLES = "):]
     assert tail.index("if not DRY and failures") < tail.index("drop_tables(data_t)")
-    assert tail.index("drop_tables(data_t)") < tail.index("drop_tables(result_t)") < tail.index("lab_manifest\", lambda")
+    assert tail.index("drop_tables(data_t)") < tail.index("drop_tables(staging_result_t)") \
+        < tail.index("latest_protected = protected_table_decisions") < tail.index("lab_manifest\", lambda")
+    assert "drop_sealed_tables(protected_t, SEALED, w, drop)" in src
+    assert tail.index("initial_manual") < tail.index("# MAGIC %md ## Workspace objects")
     assert 'failures.append({"step": f"read Genie space {sid}"' in src
+
+
+def test_f2_demo_teardown_receives_the_generation_sealed_table_ids():
+    r, w, tables, fs, _ = make(action="teardown-plan")
+    st = r.store(create_generation=True)
+    st.open(create=True)
+    r.personas = lambda store: {"groups": {"clinicians": "g1", "pii_readers": "g2", "outsiders": "g3"}}
+    r.record_results_absence(r._dep)
+    sealed = json.loads(r.create_and_seal_results_tables(r._dep))
+    passed = []
+    r.run_job = lambda key, params: passed.append((key, dict(params))) or {
+        "state": "SUCCESS", "run_id": 1, "url": "u"}
+    r._notebook_result = lambda result: {"state": result["state"]}
+    r.teardown(apply=False)
+    assert passed and passed[0][0] == "lab_teardown"
+    assert json.loads(passed[0][1]["sealed_table_ids"]) == sealed
+
+
+def test_f2_demo_teardown_apply_receives_checkpointed_sealed_table_ids():
+    r, w, tables, fs, _ = make(action="teardown-apply")
+    st = r.store(create_generation=True)
+    st.open(create=True)
+    r.personas = lambda store: {"groups": {"clinicians": "g1", "pii_readers": "g2", "outsiders": "g3"}}
+    r.record_results_absence(r._dep)
+    sealed = json.loads(r.create_and_seal_results_tables(r._dep))
+    export = f"{HOME}/demo-teardown-sealed.csv"
+    fs.files[export] = "run_id\r\nrun-1\r\n"
+    r.export = lambda dep: {"path": export, "sha256": R.sha256(fs.files[export])}
+    passed = []
+    r.run_job = lambda key, params: passed.append((key, dict(params))) or {
+        "state": "SUCCESS", "run_id": 1, "url": "u"}
+    r._notebook_result = lambda result: {"state": result["state"]}
+    r._destroy = lambda kind, rid, cp, store: None
+    r.teardown(apply=True)
+    assert passed and passed[0][0] == "lab_teardown"
+    assert json.loads(passed[0][1]["sealed_table_ids"]) == sealed
 
 
 def test_f1_teardown_without_any_suite_has_nothing_to_export_but_results_tables_must_export():
@@ -747,6 +789,8 @@ def test_c2_ran_but_results_tables_gone_stops():
     rec = r.generation_record(r._dep)
     assert [a["action"] for a in rec["actions"]] == ["run"]
     assert tables.rows("cat.lab_s.lab_runner_steps")[0]["generation"] == rec["generation"]
+    for table in R.AUDIT_RESULT_TABLES:
+        tables.drop(f"cat.lab_s.{table}")
     msg = raises(lambda: r.teardown(apply=True))                 # results tables don't exist (gone)
     assert "results missing for a generation that ran" in msg and "run started" in msg and not destroyed
     assert not [p for p in fs.files if "teardown-checkpoint-" in p]               # nothing recorded or removed
@@ -800,16 +844,60 @@ def test_c3_every_notebook_of_the_actions_jobs_must_exist():
 
 
 # ---------------------------------------------------------------------------------------------- audit-only teardown
-def _audit_run(pre_existing=()):
-    """An audit deployment whose audit job creates the four results tables; pre_existing exist before the run."""
+def test_a0_first_run_creates_seals_then_writes_with_the_complete_id_set():
     r, w, tables, fs, destroyed = _audit()
-    for t in pre_existing:
-        tables.create(f"cat.lab_s.{t}", "x STRING", "", {})
+    seen = []
 
     def audit_job(key, params):
-        for t in R.AUDIT_RESULT_TABLES:
-            if f"cat.lab_s.{t}" not in tables.t:
-                tables.create(f"cat.lab_s.{t}", "x STRING", "", {})
+        ids = json.loads(params["sealed_table_ids"])
+        assert ids == {t: tables.t[f"cat.lab_s.{t}"]["id"] for t in R.AUDIT_RESULT_TABLES}
+        assert all((r.generation_record(r._dep)["results_tables"][t]["table_id"] == ids[t])
+                   for t in R.AUDIT_RESULT_TABLES)
+        tables.insert("cat.lab_s.test_results", {"run": 1})
+        seen.append(key)
+        return {"state": "SUCCESS", "run_id": 1, "url": "u"}
+
+    r.run_job = audit_job
+    r.base_params = lambda suite, groups: {}
+    r.run()
+    assert seen == ["lab_audit"] and tables.rows("cat.lab_s.test_results") == [{"run": 1}]
+
+
+def test_a0_table_appears_after_absence_check_stops_without_write_or_seal():
+    r, w, tables, fs, destroyed = _audit()
+    r.generation(r._dep, create=True)
+    r.record_results_absence(r._dep)
+    tables.create("cat.lab_s.suite_runs", "x STRING", "", {})                   # concurrent foreign create
+    tables.ops.clear()
+    msg = raises(lambda: r.create_and_seal_results_tables(r._dep))
+    assert "table appeared after the absence check; review manually" in msg
+    proofs = r.generation_record(r._dep)["results_tables"]
+    assert all(v["table_id"] is None for v in proofs.values())                    # foreign ID was never sealed
+    assert not tables.ops and not tables.rows("cat.lab_s.suite_runs")             # no insert and no recreate
+
+
+def test_a0_retry_with_incomplete_sealed_ids_stops_without_fallback_create():
+    r, w, tables, fs, destroyed = _audit()
+    r.generation(r._dep, create=True)
+    r.record_results_absence(r._dep)
+    tables.create("cat.lab_s.suite_runs", R.AUDIT_RESULT_COLUMNS["suite_runs"], "", {})
+    tid = tables.t["cat.lab_s.suite_runs"]["id"]
+    r.update_generation(r._dep, lambda rec: rec["results_tables"]["suite_runs"].update(table_id=tid))
+    tables.ops.clear()
+    r.run_job = lambda key, params: (_ for _ in ()).throw(AssertionError("no job may start"))
+    msg = raises(lambda: r.run(resume_id="suite-retry"))
+    assert "have no sealed ID" in msg and "write blocked" in msg
+    assert not tables.ops
+
+
+def _audit_run():
+    """An audit deployment whose runner creates and seals the four protected results tables before the audit job."""
+    r, w, tables, fs, destroyed = _audit()
+
+    def audit_job(key, params):
+        ids = json.loads(params["sealed_table_ids"])
+        assert ids == {t: tables.t[f"cat.lab_s.{t}"]["id"] for t in R.AUDIT_RESULT_TABLES}
+        tables.insert("cat.lab_s.test_results", {"run": 1})
         return {"state": "SUCCESS", "run_id": 1, "url": "u"}
     r.run_job = audit_job
     r.base_params = lambda suite, groups: {}
@@ -833,11 +921,13 @@ def test_a1_proven_audit_results_tables_are_dropped():
 
 
 def test_a2_pre_existing_table_is_manual_and_stops():
-    r, w, tables, fs, destroyed = _audit_run(pre_existing=("test_results",))
+    r, w, tables, fs, destroyed = _audit()
+    tables.create("cat.lab_s.test_results", "x STRING", "", {})
+    r.run_job = lambda key, params: (_ for _ in ()).throw(AssertionError("no job may start"))
+    msg = raises(r.run)
     assert r.generation_record(r._dep)["results_tables"]["test_results"]["absent_before"] is False
-    msg = raises(lambda: r.teardown(apply=True))
-    assert "manual review" in msg and "test_results: it existed before" in msg
-    assert not [o for o in tables.ops if o[0] == "drop"] and not destroyed          # nothing dropped or destroyed
+    assert "lack create-once absence proof" in msg and "review manually" in msg
+    assert not [o for o in tables.ops if o[0] == "insert"] and not destroyed
 
 
 def test_a3_replaced_table_is_manual_and_stops():
@@ -879,3 +969,127 @@ def test_a4_resume_after_a_partial_drop():
     out = r2.teardown(apply=True)
     assert out["phases"]["audit_results"] == "done" and destroyed[-1] == "bundle_folder"
     assert not any(f"cat.lab_s.{t}" in tables.t for t in R.AUDIT_RESULT_TABLES)
+
+
+def _refresh_in_place(tables, expected_ids):
+    """An audit job as the lab now writes it: tables created once, rows refreshed in place (UC table IDs unchanged)."""
+    ran, sealed = [], []
+
+    def audit_job(key, params):
+        ran.append(key)
+        got = json.loads(params["sealed_table_ids"])
+        assert got == expected_ids
+        sealed.append(got)
+        for t in R.AUDIT_RESULT_TABLES:
+            full = f"cat.lab_s.{t}"
+            if full not in tables.t:
+                tables.create(full, "x STRING", "", {})
+            tables.t[full]["rows"] = [{"run": len(ran)}]                            # INSERT OVERWRITE: same table
+        return {"state": "SUCCESS", "run_id": len(ran), "url": "u"}
+    return audit_job, ran, sealed
+
+
+def test_a5_second_audit_run_keeps_the_recorded_ids_and_teardown_still_drops_all():
+    r, w, tables, fs, destroyed = _audit_run()
+    first = {t: dict(v) for t, v in r.generation_record(r._dep)["results_tables"].items()}
+    live = {t: tables.t[f"cat.lab_s.{t}"]["id"] for t in R.AUDIT_RESULT_TABLES}
+    r.run_job, ran, sealed = _refresh_in_place(tables, live)
+    r.run()                                                                         # second run, same generation
+    assert ran == ["lab_audit"]
+    assert sealed == [live]                                                         # sourced from the sealed record
+    rec = r.generation_record(r._dep)
+    assert rec["results_tables"] == first                                           # write-once proofs untouched
+    assert {t: tables.t[f"cat.lab_s.{t}"]["id"] for t in R.AUDIT_RESULT_TABLES} == live
+    assert all(first[t]["table_id"] == live[t] for t in R.AUDIT_RESULT_TABLES)
+    assert [a["action"] for a in rec["actions"]] == ["run", "run"]
+    assert {a for _, a, _ in r.teardown(apply=False)["audit_results"]} == {"drop"}
+    out = r.teardown(apply=True)
+    assert out["phases"]["audit_results"] == "done" and destroyed[-1] == "bundle_folder"
+    assert not any(f"cat.lab_s.{t}" in tables.t for t in R.AUDIT_RESULT_TABLES)
+
+
+def test_a6_recorded_id_mismatch_stops_the_next_run_before_anything_is_written():
+    for table in R.AUDIT_RESULT_TABLES:
+        r, _, tables, fs, destroyed = _audit_run()
+        full = f"cat.lab_s.{table}"
+        tables.drop(full)
+        tables.create(full, "x STRING", "", {})             # same name, new UC table ID
+        msg = _audit_run_refused(r, tables, fs)
+        assert full in msg and "differs from the recorded" in msg
+        assert f"{table}: table ID" in raises(lambda: r.teardown(apply=True)) and not destroyed
+
+
+def _audit_run_refused(r, tables, fs):
+    tables.ops.clear()
+    before = dict(fs.files)
+
+    def unexpected_job(key, params):
+        raise AssertionError("no job may start")
+
+    r.run_job = unexpected_job
+    msg = raises(r.run)
+    assert "nothing was run or written" in msg, msg
+    assert fs.files == before and not tables.ops            # generation record, steps, and tables untouched
+    return msg
+
+
+def test_a7_missing_or_unverifiable_id_also_stops_the_next_run():
+    cases = {"gone": "the table is gone", "denied": "couldn't read the Unity Catalog table ID",
+             "no_id": "Unity Catalog returned no table ID"}
+    full = "cat.lab_s.test_catalogue"
+    for case, reason in cases.items():
+        r, w, tables, fs, destroyed = _audit_run()
+        if case == "gone":
+            tables.drop(full)
+        elif case == "no_id":
+            tables.t[full]["id"] = None
+        else:
+            def denied(name):
+                if name == full:
+                    raise PermissionDenied("denied")
+                return _uc_get(tables, name)
+            w.tables.get = denied
+        msg = _audit_run_refused(r, tables, fs)
+        assert full in msg and reason in msg, msg
+
+
+def _demo_sealed_results():
+    r, w, tables, fs, _ = make(action="run", mode="demo")
+    r.generation(r._dep, create=True)
+    r.record_results_absence(r._dep)
+    r.create_and_seal_results_tables(r._dep)
+    return r, w, tables, fs
+
+
+def test_a8_demo_record_guard_skips_refuses_replaced_sealed_results_table():
+    full = "cat.lab_s.test_results"
+    r, _, tables, _ = _demo_sealed_results()
+    tables.drop(full)
+    tables.create(full, "x STRING", "", {})
+    before = dict(tables.t[full])
+    tables.ops.clear()
+    msg = raises(lambda: r.record_guard_skips("clinician", "wrong identity", "suite-test"))
+    assert "differs from sealed" in msg and "write blocked" in msg
+    assert tables.t[full] == before and not tables.ops
+
+
+def test_a9_demo_record_guard_skips_matching_sealed_id_writes():
+    r, _, tables, _ = _demo_sealed_results()
+    full = "cat.lab_s.test_results"
+    tables.ops.clear()
+    n = r.record_guard_skips("clinician", "wrong identity", "suite-test")
+    assert n > 0 and len(tables.rows(full)) == n
+    assert tables.ops == [("insert", full)] * n
+
+
+def test_a10_demo_record_guard_skips_without_sealed_id_refuses():
+    r, _, tables, _ = _demo_sealed_results()
+    full = "cat.lab_s.test_results"
+    rec = r.generation_record(r._dep)
+    rec["results_tables"]["test_results"]["table_id"] = None
+    r.write_text(r.generation_path(r._dep), R.seal(rec))
+    before = dict(tables.t[full])
+    tables.ops.clear()
+    msg = raises(lambda: r.record_guard_skips("clinician", "wrong identity", "suite-test"))
+    assert "has no sealed table ID for this generation" in msg and "write blocked" in msg
+    assert tables.t[full] == before and not tables.ops

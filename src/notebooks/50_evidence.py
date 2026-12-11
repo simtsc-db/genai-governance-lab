@@ -34,7 +34,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Recorder, app_id, name, q, suite_run_id, first_line, table_not_available, PERSONAS, lab_names
+from checks import Recorder, app_id, name, q, suite_run_id, first_line, table_not_available, PERSONAS, lab_names, \
+    sealed_table_ids
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("genie_space_id", ""),
              ("persona_apps", ""), ("evidence_run_id", ""), ("gateway_endpoint", ""), ("log_latency_hours", "24"),
@@ -50,6 +51,7 @@ G01_PROMPT = "Reply with the single word OK."        # the request G-01 sends to
 SERVICE = dbutils.widgets.get("gateway_endpoint") or f"{C}.{S}.{lab_names(dbutils.widgets.get('resource_prefix'))['chat']}"
 from databricks.sdk import WorkspaceClient
 w = WorkspaceClient()
+SEALED = sealed_table_ids(dbutils)
 WS_ID = str(w.get_workspace_id())
 setup = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
@@ -62,7 +64,7 @@ target = dbutils.widgets.get("evidence_run_id").strip() or (spark.sql(f"""
     SELECT s.run_id FROM {T}.suite_runs s WHERE s.mode = 'demo'
       AND EXISTS (SELECT 1 FROM {T}.test_results r WHERE r.run_id = s.run_id AND r.persona <> 'admin')
     ORDER BY s.started_at DESC LIMIT 1""").collect() or [[None]])[0][0]
-rec = Recorder(spark, C, S, persona="admin", run_id=target or RUN)
+rec = Recorder(spark, C, S, persona="admin", run_id=target or RUN, ids=SEALED, workspace=w)
 EVID = ("O-01", "O-02", "O-03", "G-04")
 if not target or len(APPS) != 3:
     for t in EVID:

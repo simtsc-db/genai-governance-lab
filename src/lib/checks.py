@@ -41,10 +41,13 @@ PERSONAS = ("clinician", "pii_reader", "outsider")
 
 RESULTS_COLS = ["run_id", "test_id", "layer", "title", "persona", "status", "expected",
                 "observed", "evidence", "doc_url", "ts"]
-RESULTS_DDL = """CREATE TABLE IF NOT EXISTS {table} (
-    run_id STRING, test_id STRING, layer INT, title STRING, persona STRING,
-    status STRING, expected STRING, observed STRING, evidence STRING,
-    doc_url STRING, ts TIMESTAMP)"""
+RESULTS_TABLE_COLS = ("run_id STRING, test_id STRING, layer INT, title STRING, persona STRING, status STRING, "
+                      "expected STRING, observed STRING, evidence STRING, doc_url STRING, ts TIMESTAMP")
+RESULTS_DDL = "CREATE TABLE IF NOT EXISTS {table} (" + RESULTS_TABLE_COLS + ")"
+SUITE_RUNS_COLS = "run_id STRING, mode STRING, started_at TIMESTAMP"
+CATALOGUE_COLS = "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING"
+SETUP_STATUS_COLS = "key STRING, value STRING"
+SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status"))
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EXPECT = os.path.join(_HERE, "..", "..", "expectations", "controls.yml")
@@ -252,15 +255,138 @@ def catalogue_rows(cat: dict) -> list[tuple]:
     return out
 
 
-def register_suite(spark, catalog: str, schema: str, run_id: str, mode: str):
+def sealed_table_ids(dbutils) -> dict:
+    """The runner's write-once UC table IDs, passed to every job that can write a protected table."""
+    dbutils.widgets.text("sealed_table_ids", "")
+    raw = dbutils.widgets.get("sealed_table_ids").strip()
+    if not raw:
+        return {}
+    try:
+        ids = json.loads(raw)
+    except (TypeError, ValueError) as e:
+        raise RuntimeError(f"sealed_table_ids is not valid JSON: {first_line(e)}") from None
+    if not isinstance(ids, dict):
+        raise RuntimeError("sealed_table_ids must be a JSON object")
+    unknown = sorted(set(ids) - SEALED_TABLES)
+    invalid = sorted(k for k, v in ids.items() if not isinstance(v, str) or not v.strip())
+    if unknown or invalid:
+        raise RuntimeError(f"invalid sealed_table_ids (unknown tables={unknown}, empty/non-string IDs={invalid})")
+    return {k: v.strip() for k, v in ids.items()}
+
+
+def _sealed_id(table: str, ids: dict | None) -> str | None:
+    return (ids or {}).get(table.replace("`", "").rsplit(".", 1)[-1])
+
+
+def verify_sealed_table_id(table: str, ids: dict | None = None, workspace=None) -> bool:
+    """Verify a protected table immediately before a write; unprotected staging tables return False."""
+    expected = _sealed_id(table, ids)
+    if not expected:
+        short = table.replace("`", "").rsplit(".", 1)[-1]
+        if short in SEALED_TABLES:
+            raise RuntimeError(f"{table.replace('`', '')} has no sealed table ID for this generation: write blocked")
+        return False
+    full = table.replace("`", "")
+    if workspace is None:
+        from databricks.sdk import WorkspaceClient
+        workspace = WorkspaceClient()
+    try:
+        live = getattr(workspace.tables.get(full), "table_id", None)
+    except Exception as e:  # noqa: BLE001 - only a structured not-found is classified as missing
+        if is_not_found(e):
+            raise RuntimeError(f"{full} has sealed table ID {expected}, but the table is missing: write blocked") from None
+        raise RuntimeError(f"couldn't verify sealed table ID for {full} ({first_line(e, 150)}): write blocked") from None
+    if not live:
+        raise RuntimeError(f"Unity Catalog returned no table ID for {full}: write blocked")
+    if str(live) != str(expected):
+        raise RuntimeError(f"{full} live table ID {live} differs from sealed {expected}: write blocked")
+    return True
+
+
+def sealed_table_drop_decision(table: str, expected_id: str | None, workspace) -> tuple[str, str]:
+    """Return drop/gone/manual using the same exact-ID rule for audit and demo teardown."""
+    full = table.replace("`", "")
+    try:
+        live = getattr(workspace.tables.get(full), "table_id", None)
+    except Exception as e:  # noqa: BLE001 - only a structured not-found proves the table is gone
+        if is_not_found(e):
+            return "gone", "structured not-found"
+        return "manual", f"couldn't read the Unity Catalog table ID ({first_line(e, 150)})"
+    if not live:
+        return "manual", "Unity Catalog returned no table ID"
+    if not expected_id:
+        return "manual", f"live table ID {live}, but this generation has no sealed table ID"
+    if str(live) != str(expected_id):
+        return "manual", f"table ID {live} differs from the sealed {expected_id} (replaced since the run)"
+    return "drop", f"table ID {live} matches the sealed ID"
+
+
+def drop_sealed_tables(tables: list[str], ids: dict, workspace, drop) -> list[tuple[str, str, str]]:
+    """Decide every table first; if any needs manual review, invoke no drops (all-or-none safety)."""
+    decisions = [(table, *sealed_table_drop_decision(table, _sealed_id(table, ids), workspace))
+                 for table in tables]
+    if any(action == "manual" for _, action, _ in decisions):
+        return decisions
+    for table, action, _ in decisions:
+        if action == "drop":
+            drop(table)
+    return decisions
+
+
+def ensure_table(table: str, ids: dict | None = None, workspace=None):
+    """Require a protected table to have the generation's sealed live UC table ID."""
+    verify_sealed_table_id(table, ids, workspace)
+
+
+def guarded_sql_write(spark, table: str, sql: str, ids: dict | None = None, workspace=None, args=None):
+    """Run one table write after a just-in-time sealed-ID check."""
+    verify_sealed_table_id(table, ids, workspace)
+    return spark.sql(sql, args=args) if args is not None else spark.sql(sql)
+
+
+def register_suite(spark, catalog: str, schema: str, run_id: str, mode: str,
+                   ids: dict | None = None, workspace=None):
     """Record the suite (first writer wins) and refresh test_catalogue from expectations/controls.yml."""
     T = f"{q(catalog)}.{q(schema)}"
-    spark.sql(f"CREATE TABLE IF NOT EXISTS {T}.suite_runs (run_id STRING, mode STRING, started_at TIMESTAMP)")
-    spark.sql(f"""MERGE INTO {T}.suite_runs t USING (SELECT :rid AS run_id, :mode AS mode, current_timestamp() AS started_at) s
-                  ON t.run_id = s.run_id WHEN NOT MATCHED THEN INSERT *""", args={"rid": run_id, "mode": mode})
-    spark.createDataFrame(catalogue_rows(load_catalogue()),
-                          "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING") \
-         .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{T}.test_catalogue")
+    runs = f"{T}.suite_runs"
+    ensure_table(runs, ids, workspace)
+    guarded_sql_write(spark, runs,
+                      f"""MERGE INTO {runs} t USING (SELECT :rid AS run_id, :mode AS mode, current_timestamp() AS started_at) s
+                          ON t.run_id = s.run_id WHEN NOT MATCHED THEN INSERT *""",
+                      ids, workspace, {"rid": run_id, "mode": mode})
+    refresh_rows(spark, f"{T}.test_catalogue", CATALOGUE_COLS, catalogue_rows(load_catalogue()), ids, workspace)
+
+
+def refresh_rows(spark, table: str, columns: str, rows: list, ids: dict | None = None, workspace=None):
+    """Add compatible columns and replace rows in place, without changing the Unity Catalog table ID."""
+    ensure_table(table, ids, workspace)
+    incoming = spark.createDataFrame(rows, columns)
+    expected = {f.name: f for f in incoming.schema.fields}
+    live_fields = spark.table(table).schema.fields
+    live = {f.name: f for f in live_fields}
+
+    unexpected = [f.name for f in live_fields if f.name not in expected]
+    if unexpected:
+        raise RuntimeError(f"{table} has unexpected columns {unexpected}: not refreshed; a column was removed or "
+                           "renamed in the expected schema")
+    changed = [(name, live[name].dataType.simpleString(), field.dataType.simpleString())
+               for name, field in expected.items()
+               if name in live and live[name].dataType.simpleString() != field.dataType.simpleString()]
+    if changed:
+        detail = ", ".join(f"{name} is {actual}, expected {wanted}" for name, actual, wanted in changed)
+        raise RuntimeError(f"{table} has incompatible column types ({detail}): not refreshed")
+
+    missing = [f for f in incoming.schema.fields if f.name not in live]
+    if missing:
+        additions = ", ".join(f"{q(f.name)} {f.dataType.simpleString()}" for f in missing)
+        guarded_sql_write(spark, table, f"ALTER TABLE {table} ADD COLUMNS ({additions})", ids, workspace)
+        live_fields = spark.table(table).schema.fields
+
+    # insertInto is positional, so derive its projection from live column names after evolution.
+    live_names = [f.name for f in live_fields]
+    selected = incoming.select(*live_names)
+    verify_sealed_table_id(table, ids, workspace)
+    selected.write.insertInto(table, overwrite=True)
 
 
 def suite_run_id(dbutils) -> str:
@@ -291,7 +417,8 @@ def results_table(catalog: str, schema: str, persona: str) -> str:
 class Recorder:
     """Collects results and writes them at the end (admin -> test_results, persona -> own staging table)."""
 
-    def __init__(self, spark, catalog: str, schema: str, persona: str, run_id: str):
+    def __init__(self, spark, catalog: str, schema: str, persona: str, run_id: str,
+                 ids: dict | None = None, workspace=None):
         self.spark = spark
         self.persona = persona_ok(persona)
         self.table = results_table(catalog, schema, persona)
@@ -299,7 +426,10 @@ class Recorder:
         self.job_run_id = os.environ.get("DATABRICKS_JOB_RUN_ID", "")
         self.cat = load_catalogue()
         self.rows: list[dict] = []
-        if not spark.catalog.tableExists(self.table.replace("`", "")):
+        self.ids, self.workspace = ids or {}, workspace
+        if self.persona == "admin":
+            verify_sealed_table_id(self.table, self.ids, self.workspace)
+        elif not spark.catalog.tableExists(self.table.replace("`", "")):
             spark.sql(RESULTS_DDL.format(table=self.table))   # works for the deployer only; personas get theirs from setup
 
     def expected(self, test_id: str) -> str:
@@ -353,7 +483,9 @@ class Recorder:
     def flush(self):
         if not self.rows:
             return
-        self.spark.createDataFrame(self.rows).select(*RESULTS_COLS).write.mode("append").saveAsTable(self.table)
+        frame = self.spark.createDataFrame(self.rows).select(*RESULTS_COLS)
+        verify_sealed_table_id(self.table, self.ids, self.workspace)
+        frame.write.mode("append").saveAsTable(self.table)
         print(f"Wrote {len(self.rows)} results to {self.table} (run_id={self.run_id})")
 
 
