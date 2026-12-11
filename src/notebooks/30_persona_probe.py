@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 30 · Persona probe (DEMO mode)
+# MAGIC # 30 · Persona probe (lab target)
 # MAGIC This notebook runs **as a persona service principal** (the job's `run_as`). Every query,
 # MAGIC Genie question and model call below is evaluated with that identity's permissions, so the
 # MAGIC same code gives different, expected results per persona.
@@ -82,12 +82,12 @@ if human and dbutils.widgets.get("allow_human") == "true":
 wrong = None
 if human and P != "facilitator":
     wrong = (f"not running as a persona service principal (running as {me.user_name}); create the personas "
-             "(00_run_lab action=personas, or scripts/bootstrap_personas.sh) and bind run_as")
+             "(./lab run or the RUN notebook creates them and binds run_as)")
 elif EXPECTED_PRINCIPAL and P != "facilitator" and (me.user_name or "") != EXPECTED_PRINCIPAL:
     wrong = f"running as {me.user_name}, not the expected {P} principal {EXPECTED_PRINCIPAL[:8]}…; run_as is bound to another identity"
 if wrong:
     # Fail the job (non-success) and write nothing: an identity that isn't the persona must not write the persona's
-    # results. The trusted runner (00_run_lab) records the SKIPs and keeps the step retryable; on the CLI path the
+    # results. The trusted runner (./lab run / RUN notebook) records the SKIPs and keeps the step retryable; the
     # failed job shows the reason.
     raise RuntimeError(f"LAB_IDENTITY_GUARD: {wrong}")
 rec = Recorder(spark, C, S, persona=P, run_id=RUN)   # only after the identity guard

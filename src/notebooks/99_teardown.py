@@ -7,11 +7,11 @@
 # MAGIC rest of each ACL is kept as it is now). Probe objects from B-01 … B-05 and B-04b are deleted by their recorded,
 # MAGIC pattern-checked names.
 # MAGIC
-# MAGIC * `dry_run=true` (default for `scripts/teardown.sh --dry-run`) lists what would be deleted and changes nothing.
-# MAGIC * If any deletion fails the task **fails**, so `scripts/teardown.sh` stops before `bundle destroy`.
+# MAGIC * `dry_run=true` (default; `uninstall-plan`) lists what would be deleted and changes nothing.
+# MAGIC * If any deletion fails the task **fails**, so uninstall stops before it removes anything else.
 # MAGIC
-# MAGIC `databricks bundle destroy` then removes the schemas, jobs, model service and dashboard;
-# MAGIC `scripts/teardown.sh` removes the persona identities that bootstrap recorded as created by it.
+# MAGIC Started only by the runner's uninstall (`./lab uninstall` or the RUN notebook), which then removes the persona
+# MAGIC identities it holds creation receipts for, the dashboard, the jobs, the model service and the schemas.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).

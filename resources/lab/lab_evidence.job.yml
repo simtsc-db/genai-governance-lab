@@ -1,16 +1,18 @@
-# DEMO mode only.
+# Lab target only. The runner schedules one run of this job about 24 hours after a suite finished (audit logs and
+# gateway usage arrive late) and sets its parameter defaults for that suite; uninstall deletes the job and with it
+# the schedule.
 targets:
-  demo:
-    resources: &lab_evidence
+  lab:
+    resources:
       jobs:
         lab_evidence:
-          name: ${var.resource_prefix}_evidence
-          description: "Run the day after the persona jobs. Correlates the latest demo suite (or evidence_run_id) with system.access.audit, system.ai_gateway.usage and the model service's inference table; PENDING while logs haven't arrived."
+          name: ${var.prefix}_evidence
+          description: "Scheduled by the runner for the day after a suite. Correlates the suite (evidence_run_id) with system.access.audit, system.ai_gateway.usage and the model service's inference table; PENDING while logs haven't arrived."
           parameters:
             - {name: suite_run_id, default: ""}
             - {name: evidence_run_id, default: ""}
-            - {name: persona_apps, default: "${var.clinician_sp},${var.pii_reader_sp},${var.outsider_sp}"}
-            - {name: gateway_endpoint, default: "${var.gateway_endpoint}"}
+            - {name: persona_apps, default: ""}
+            - {name: gateway_endpoint, default: ""}
             - {name: sealed_table_ids, default: "{}"}
           tasks:
             - task_key: collect
@@ -19,7 +21,7 @@ targets:
                 base_parameters:
                   catalog: ${var.catalog}
                   schema: ${resources.schemas.lab.name}
-                  resource_prefix: ${var.resource_prefix}
+                  resource_prefix: ${var.prefix}
             - task_key: evidence
               depends_on: [{task_key: collect}]
               notebook_task:
@@ -27,8 +29,4 @@ targets:
                 base_parameters:
                   catalog: ${var.catalog}
                   schema: ${resources.schemas.lab.name}
-                  resource_prefix: ${var.resource_prefix}
-  customer:
-    resources: *lab_evidence
-  workspace:
-    resources: *lab_evidence
+                  resource_prefix: ${var.prefix}

@@ -1,0 +1,64 @@
+# Lab target only. Each persona job runs AS a persona service principal, so every query, Genie question and model call
+# uses that identity's permissions. Each persona writes only its own staging results table; lab_collect (runs as the
+# deployer) merges them into test_results.
+#
+# run_as is NOT set at deploy time (the personas don't exist yet). The runner sets run_as on these deployed jobs
+# (jobs update) after it created or bound the personas, and re-asserts it before every run, because a redeploy resets
+# it. The deployer needs the Service Principal User role on each persona; the runner grants it. Run any other way, the
+# jobs run as the deployer and the probe's identity guard records SKIP: personas never silently run as the deployer.
+x-probe-params: &probe_params {persona: clinician, catalog: "${var.catalog}", schema: "${resources.schemas.lab.name}", fm_endpoint: "${var.fm_endpoint}", chat_model: "${var.chat_model}", resource_prefix: "${var.prefix}"}
+x-probe-job-params: &probe_job_params
+  - {name: suite_run_id, default: ""}
+  - {name: warehouse_id, default: ""}
+  - {name: expected_policy, default: "${var.expected_policy}"}
+  - {name: gateway_endpoint, default: ""}
+  - {name: expected_principal, default: ""}   # the persona's application ID; set by the runner, checked by the probe
+x-clinician: &clinician
+  name: ${var.prefix}_persona_clinician
+  description: "Data, Genie and gateway probes as the clinician persona. Started by the runner."
+  parameters: *probe_job_params
+  tasks:
+    - task_key: probe
+      notebook_task:
+        notebook_path: ../../src/notebooks/30_persona_probe.py
+        base_parameters: *probe_params
+x-pii-reader: &pii_reader
+  name: ${var.prefix}_persona_pii_reader
+  description: "Data, Genie and gateway probes as the PII reader persona. Started by the runner."
+  parameters: *probe_job_params
+  tasks:
+    - task_key: probe
+      notebook_task:
+        notebook_path: ../../src/notebooks/30_persona_probe.py
+        base_parameters: {<<: *probe_params, persona: pii_reader}
+x-outsider: &outsider
+  name: ${var.prefix}_persona_outsider
+  description: "Data, Genie and gateway probes as the outsider persona. Started by the runner."
+  parameters: *probe_job_params
+  tasks:
+    - task_key: probe
+      notebook_task:
+        notebook_path: ../../src/notebooks/30_persona_probe.py
+        base_parameters: {<<: *probe_params, persona: outsider}
+
+targets:
+  lab:
+    resources:
+      jobs:
+        lab_persona_clinician: *clinician
+        lab_persona_pii_reader: *pii_reader
+        lab_persona_outsider: *outsider
+        lab_collect:
+          name: ${var.prefix}_collect
+          description: "Trusted collector: merges each persona's staging results into test_results. Started by the runner after the persona jobs."
+          parameters:
+            - {name: suite_run_id, default: ""}
+            - {name: sealed_table_ids, default: "{}"}
+          tasks:
+            - task_key: collect
+              notebook_task:
+                notebook_path: ../../src/notebooks/40_collect.py
+                base_parameters:
+                  catalog: ${var.catalog}
+                  schema: ${resources.schemas.lab.name}
+                  resource_prefix: ${var.prefix}

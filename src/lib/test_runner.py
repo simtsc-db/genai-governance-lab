@@ -85,10 +85,27 @@ def _uc_get(tables, full):
     return NS(table_id=tables.t[full]["id"], owner=tables.t[full]["owner"])
 
 
+class _Cfg(R.Config):
+    """Test config: the schema is pinned to lab_s (production derives <prefix>_genai_<target>)."""
+
+    @property
+    def schema(self):
+        return "lab_s"
+
+
+ACTION = {"teardown-apply": "uninstall", "teardown-plan": "uninstall-plan", "resume": "run", "personas": "run",
+          "evidence": "run"}
+
+
+def cfg_of(action="uninstall", mode="demo", **kw):
+    c = R.parse_config({"action": ACTION.get(action, action), "target": {"demo": "lab"}.get(mode, mode),
+                        "catalog": "cat", "prefix": "labtest", "warehouse_id": "w1", "account_id": ACCOUNT,
+                        "confirm": "yes", **kw})
+    return _Cfg(**{f: getattr(c, f) for f in R.Config.__dataclass_fields__})
+
+
 def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, jobs_offset=0, **kw):
-    cfg = R.parse_config({"action": action, "mode": mode, "catalog": "cat", "schema": "lab_s",
-                          "resource_prefix": "labtest", "persona_prefix": "labtest", "warehouse_id": "w1",
-                          "account_id": ACCOUNT, **kw})
+    cfg = cfg_of(action, mode, **kw)
     tables = tables or FakeTables()
     calls = []
 
@@ -106,7 +123,14 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
     fs = fs or FakeFS()
     r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=fs.read, write_text=fs.write,
                  sleep=lambda s: None, tables=tables, list_dir=fs.list)
-    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="workspace",
+    # run-time discovery and the parts of `run` that talk to other services (tested separately)
+    r._wh, r._endpoints = ("w1", "test warehouse"), {}
+    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": []}
+    r.ensure_dashboard = lambda dep, notes: None
+    r.schedule_evidence = lambda *a, **k: None
+    if cfg.action != "results":                 # the results tests use the real one
+        r.results = lambda dep=None: {}
+    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="lab",
                           jobs={k: str(i + jobs_offset) for k, i in (
                               ("lab_setup", 1), ("lab_audit", 2), ("lab_teardown", 3), ("lab_collect", 4),
                               ("lab_persona_clinician", 5), ("lab_persona_pii_reader", 6),
@@ -135,7 +159,7 @@ def receipt(kind, role, name, scim_id, app="", proof=None):
 def test_r1_schema_dropped_only_when_empty_and_never_cascade():
     r, w, *_ = make()
     sqls = []
-    r.spark = NS(sql=lambda s, args=None: sqls.append(s))
+    r.sql = NS(run=lambda s, **k: sqls.append(s))
     w.schemas = NS(get=lambda full: (_ for _ in ()).throw(NotFound("gone")))
     r.schema_inventory = lambda full: {"table": ["someone_elses_table"], "function": ["f"]}
     msg = raises(lambda: r._destroy("schema", "cat.lab_s", {}, None))
@@ -184,7 +208,7 @@ def _store(r):
 def test_r2_binding_includes_account_workspace_target_root():
     r, *_ = make()
     b = r.binding()
-    assert b.split("|")[:4] == [ACCOUNT, "42", "workspace", ROOT] and "cat.lab_s" in b
+    assert b.split("|")[:4] == [ACCOUNT, "42", "lab", ROOT] and "cat.lab_s" in b
     assert "unknown" in raises(lambda: R.make_binding("", "42", "t", ROOT, r.cfg))
 
 
@@ -342,15 +366,17 @@ def test_r5_persona_failure_stops_before_collect_and_resume_reruns_dependents():
     try:
         msg = raises(lambda: r.run())
         assert "lab_persona_pii_reader ended FAILED" in msg and "lab_collect" not in ran and "lab_audit" not in ran
-        suite = msg.split("run_id=")[1].split(" ")[0]
-        r.cfg = R.parse_config({**{k: getattr(r.cfg, k) for k in ("mode", "catalog", "schema", "resource_prefix",
-                                                                    "persona_prefix", "warehouse_id", "account_id")},
-                                "action": "resume", "run_id": suite})
+        suite = msg.split("resumes suite ")[1].split(" ")[0]
         ran.clear()
-        r.run_job = lambda key, params, _ran=ran: (_ran.append(key), {"run_id": 9, "state": "SUCCESS", "url": "u",
-                                                                       "error": ""})[1]
-        r.run(resume_id=suite)
+        seen = []
+        r.run_job = lambda key, params, _ran=ran: (_ran.append(key), seen.append(params["suite_run_id"]),
+                                                   {"run_id": 9, "state": "SUCCESS", "url": "u", "error": ""})[2]
+        r.run()                               # no run ID given: the unfinished suite is resumed automatically
         assert ran == ["lab_persona_pii_reader", "lab_persona_outsider", "lab_collect", "lab_audit"]
+        assert set(seen) == {suite}
+        ran.clear()
+        r.run()                               # finished: the next run is a new suite, from the first step
+        assert ran[0] == "lab_setup" and len(ran) == 6
     finally:
         R.persona_jobs = orig
 
@@ -440,22 +466,27 @@ def test_r7_legacy_genie_ids_without_provenance_are_never_owned():
 
 
 # ---------------------------------------------------------------------------------------------- 8. mode binding
-def test_r8_mode_must_match_the_deployment():
-    dep = R.Deployment(root=ROOT, state_dir="s", target="t", jobs={"lab_setup": "1", "lab_audit": "2"},
+def test_r8_target_must_match_the_deployment():
+    lab = R.Deployment(root=ROOT, state_dir="s", target="lab", jobs={"lab_setup": "1", "lab_audit": "2"},
                        audit_mode="demo")
-    assert "demo-mode deployment" in raises(lambda: R.check_mode("run", "audit", dep))
-    R.check_mode("run", "demo", dep)
-    R.check_mode("teardown-apply", "audit", dep)                    # teardown follows the deployment's mode
-    audit_only = R.Deployment(root=ROOT, state_dir="s", target="t", jobs={"lab_audit": "2"}, audit_mode="audit")
-    assert "audit-mode deployment" in raises(lambda: R.check_mode("results", "demo", audit_only))
-    broken = R.Deployment(root=ROOT, state_dir="s", target="t", jobs={"lab_audit": "2"}, audit_mode="demo")
-    assert "inconsistent" in raises(lambda: R.check_mode("teardown-plan", "audit", broken))
+    assert "is the lab target" in raises(lambda: R.check_target(cfg_of("run", "audit"), lab))
+    R.check_target(cfg_of("run", "demo"), lab)
+    R.check_target(cfg_of("uninstall", "audit"), lab)                # uninstall follows the deployment's content
+    audit = R.Deployment(root=ROOT, state_dir="s", target="audit", jobs={"lab_audit": "2"}, audit_mode="audit")
+    assert "is the audit target" in raises(lambda: R.check_target(cfg_of("results", "demo"), audit))
+    broken = R.Deployment(root=ROOT, state_dir="s", target="audit", jobs={"lab_audit": "2"}, audit_mode="demo")
+    assert "inconsistent" in raises(lambda: R.check_target(cfg_of("uninstall-plan", "audit"), broken))
+    # a deployment whose jobs are the lab's but that was deployed as the audit target is refused too
+    odd = R.Deployment(root=ROOT, state_dir="s", target="audit", jobs={"lab_setup": "1", "lab_audit": "2"},
+                       audit_mode="demo")
+    assert "is the audit target" in raises(lambda: R.check_target(cfg_of("run", "demo"), odd))
+    assert R.suite_mode_of("lab") == "demo" and R.suite_mode_of("audit") == "audit"
 
 
 def test_r8_results_checks_mode_before_reading_anything():
     r, w, tables, *_ = make(action="results", mode="audit")
     r.result_rows = lambda: (_ for _ in ()).throw(AssertionError("read results before the mode check"))
-    assert "demo-mode deployment" in raises(lambda: r.results())
+    assert "is the lab target" in raises(lambda: r.results())
 
 
 # ---------------------------------------------------------------------------------------------- 9. allowlists
@@ -747,7 +778,7 @@ AUDIT_JOBS = {"lab_audit": "2", "lab_evidence": "8", "lab_collect": "4"}
 
 def _audit(**kw):
     r, w, tables, fs, calls = make(mode="audit", account_id="", **kw)
-    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="customer_audit", jobs=dict(AUDIT_JOBS),
+    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="audit", jobs=dict(AUDIT_JOBS),
                           schemas={"lab": "cat.lab_s"}, source_root=ROOT + "/files", audit_mode="audit")
     destroyed = []
     r._destroy = lambda kind, rid, cp, st: destroyed.append(kind)
@@ -756,14 +787,17 @@ def _audit(**kw):
 
 def test_c1_audit_teardown_needs_no_account_id_but_demo_does():
     r, w, tables, fs, destroyed = _audit()
-    assert r.binding().startswith("audit-only|42|customer_audit|" + ROOT)
+    assert r.binding().startswith("audit-only|42|audit|" + ROOT)
     r.run_job = lambda key, params: (_ for _ in ()).throw(AssertionError("audit teardown runs no lab_teardown job"))
     out = r.teardown(apply=True)
     assert out["export"]["nothing_to_export"] and destroyed[-1] == "bundle_folder" and out["phases"]["export"] == "done"
     cp = [R.unseal(t, "cp") for p, t in fs.files.items() if "teardown-checkpoint-" in p][0]
     assert cp["complete"] and cp["binding"].startswith("audit-only|")
-    # demo: account_id is still required (config) and a demo binding without it is refused
-    assert "account_id" in raises(lambda: make(account_id=""), R.ConfigError)
+    # lab: the account ID comes from the setting or the CLI profile; a lab binding without it is refused
+    r3, w3, *_ = make(account_id="")
+    assert "account_id is unknown" in raises(lambda: r3.binding())
+    w3.config.account_id = ACCOUNT                                  # from the CLI profile
+    assert r3.binding().startswith(ACCOUNT + "|")
     r2, *_ = make()
     assert "account_id is unknown" in raises(lambda: R.make_binding("", "42", "t", ROOT, r2.cfg, "demo"))
     assert R.make_binding("", "42", "t", ROOT, r2.cfg, "audit") == R.make_binding(ACCOUNT, "42", "t", ROOT, r2.cfg,

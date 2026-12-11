@@ -1,5 +1,4 @@
 .databricks/
-.lab.env
 local/
 evidence/
 __pycache__/

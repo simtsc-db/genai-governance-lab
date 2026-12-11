@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 17 · GenAI surfaces beyond Genie (DEMO mode)
+# MAGIC # 17 · GenAI surfaces beyond Genie (lab target)
 # MAGIC Sets up the objects the persona probes use to show that **every** GenAI surface follows the
 # MAGIC same identities and Unity Catalog permissions:
 # MAGIC

@@ -1,0 +1,23 @@
+#!/bin/sh
+# GenAI governance lab from a shell: ./lab install audit|lab, ./lab run, ./lab results, ./lab uninstall
+# (also ./lab preflight; ./lab --help). Needs the Databricks CLI and Python 3.9+. The first call installs the pinned
+# Python dependencies (src/constraints.txt) into .databricks/lab/venv if they aren't importable already.
+set -eu
+ROOT=$(cd "$(dirname "$0")" && pwd)
+VENV="$ROOT/.databricks/lab/venv"
+pick() {
+  for p in "$VENV/bin/python" python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
+    if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+      echo "$p"; return 0
+    fi
+  done
+  return 1
+}
+PY=$(pick) || { echo "lab: Python 3.9 or newer is needed" >&2; exit 2; }
+if ! "$PY" -c 'import databricks.sdk, yaml' 2>/dev/null; then
+  echo "lab: installing the pinned Python dependencies into .databricks/lab/venv (first run only)" >&2
+  "$PY" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q --disable-pip-version-check -c "$ROOT/src/constraints.txt" databricks-sdk pyyaml \
+    || { echo "lab: dependency install failed (see above)" >&2; exit 2; }
+  PY="$VENV/bin/python"
+fi
+exec "$PY" "$ROOT/src/lib/lab_cli.py" "$@"

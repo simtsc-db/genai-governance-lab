@@ -619,7 +619,7 @@ def first_line(e, n: int = 300) -> str:
 
 
 # --------------------------------------------------------------------------------------------
-# "Gone": one rule for the runner (00_run_lab) and the teardown notebook (99_teardown)
+# "Gone": one rule for the runner (runner.py) and the teardown notebook (99_teardown)
 # --------------------------------------------------------------------------------------------
 NOT_FOUND_CODES = {"SCIM_404", "NOT_FOUND", "RESOURCE_DOES_NOT_EXIST", "SCHEMA_DOES_NOT_EXIST", "TABLE_DOES_NOT_EXIST",
                    "TABLE_OR_VIEW_NOT_FOUND", "RESOURCE_NOT_FOUND"}
