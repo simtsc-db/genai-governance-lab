@@ -1078,6 +1078,20 @@ def source_mismatches(objects: dict, source_dir: str | None) -> list:
     return bad
 
 
+def deployed_by_this_install(before: dict | None, after: dict | None) -> str | None:
+    """None if `after` (read right after a deploy) can only be the record that deploy wrote, else why not."""
+    if after is None:
+        return "no bundle deployment record after the deploy"
+    if before is not None:
+        if after["deployment_id"] != before["deployment_id"]:
+            return (f"the deployment ID changed across the deploy ({before['deployment_id']} -> "
+                    f"{after['deployment_id']})")
+        if not isinstance(after.get("seq"), int) or not isinstance(before.get("seq"), int) or \
+                after["seq"] <= before["seq"]:
+            return f"the deployment record's seq didn't advance with this deploy ({before.get('seq')} -> {after.get('seq')})"
+    return None
+
+
 def delete_order(item: tuple) -> tuple:
     """Files first; the bundle's state files after them (deployment.json last of those); the runner's own records
     after that (generation.json last); then folders deepest first, the root last."""
@@ -1648,15 +1662,10 @@ class Runner:
         if not create:
             return None
         gen = new_generation_id()
-        inventory = inventory_from(self.deployment_record(dep.root))
-        refused = source_mismatches(inventory["objects"], self.check_source(dep)) if inventory else []
-        if refused:
-            self.log("bundle inventory NOT sealed: entries without a counterpart in the bundle source:\n  "
-                     + "\n  ".join(refused))
+        # Nothing is sealed here: the first seal is bound to the inventory a confirmed preflight / uninstall plan
+        # showed, or to what ./lab install itself just deployed (reseal_inventory).
         self.write_text(p, seal({"generation": gen, "deployment_key": key, "audit_job": dep.jobs.get("lab_audit"),
-                                 "bundle_inventory": None if refused else inventory, "inventory_refused": refused,
-                                 "inventory_history": [{"sealed": (inventory or {}).get("sha256"), "why": "generation start",
-                                                        "at": str(now())}],
+                                 "bundle_inventory": None, "inventory_history": [],
                                  "created_by": self.me.user_name, "created_at": str(now()), "actions": []}))
         back = self._read_optional(p, "generation record")
         if back is None or unseal(back, f"generation record {p}").get("generation") != gen:
@@ -1942,7 +1951,7 @@ class Runner:
                 add(ST_STOP if why else ST_RUN, "warehouse access",
                     f"{why}: pick a warehouse you manage (warehouse_id), or ask its owner" if why else
                     f"CAN_USE on {self._wh[0]} for the persona groups (added only where absent; removed by uninstall)")
-        if dep is not None and gen:
+        if dep is not None:                    # also on a fresh install: the first seal needs a confirmed preview
             try:
                 prop = self.proposed_inventory(dep)
             except Stop as e:
@@ -1952,12 +1961,18 @@ class Runner:
             rep["proposed_inventory_sha"] = prop["sha256"]
             if ist == "tampered":
                 add(ST_STOP, "bundle inventory", f"{idetail}: an unexplained change; inspect the deployment folder")
-            elif ist == "seq_only":
+            elif ist == "seq_only" and not prop["refused"]:
                 add(ST_RUN, "bundle inventory", f"{idetail}: re-sealed without asking")
+            elif ist == "seq_only":
+                add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never sealed, "
+                    "manual review): " + "; ".join(prop["refused"]))
             elif ist in ("redeploy", "unsealed"):
                 if prop["refused"]:
                     add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never "
                         "re-sealed, manual review): " + "; ".join(prop["refused"]))
+                elif ist == "unsealed":
+                    add(ST_RUN, "bundle inventory", f"seal the initial inventory {prop['sha256'][:12]} after "
+                        f"confirmation: {idetail} (every entry listed below)")
                 else:
                     add(ST_RUN, "bundle inventory", f"re-seal inventory {prop['sha256'][:12]} after confirmation: "
                         f"{idetail}")
@@ -2509,6 +2524,15 @@ class Runner:
         dep = self.deployment()
         mode = dep.mode
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
+        # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
+        # that changed after the preview stops the run here, with nothing sealed and nothing else done.
+        if pf.get("inventory") in ("redeploy", "unsealed", "seq_only"):
+            self.generation(dep)
+            self.generation(dep, create=True)
+            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] == "unsealed" else
+                                  "redeploy confirmed with run" if pf["inventory"] == "redeploy" else
+                                  "deployed again with identical content",
+                                  confirmed_sha=pf.get("proposed_inventory_sha"))
         st = ident = None
         if mode == "demo":
             if pf.get("personas") != "bound":
@@ -2517,10 +2541,6 @@ class Runner:
             ident = self.personas(st)
         self.generation(dep)              # verify an existing record is bound to this deployment
         self.generation(dep, create=True)
-        if pf.get("inventory") in ("redeploy", "unsealed"):
-            self.reseal_inventory(dep, "redeploy confirmed with run", confirmed_sha=pf.get("proposed_inventory_sha"))
-        elif pf.get("inventory") == "seq_only":
-            self.reseal_inventory(dep, "deployed again with identical content")
         before = self.generation_record(dep) or {}
         if not resume_id:
             resume_id = self.resume_point(dep)[0] or ""
@@ -2629,7 +2649,7 @@ class Runner:
         state, detail, live = self.inventory_status(dep)
         delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
         refused = source_mismatches(live["objects"], self.check_source(dep)) if live and state in (
-            "redeploy", "unsealed") else []
+            "redeploy", "unsealed", "seq_only") else []
         return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
                 "sha256": (live or {}).get("sha256")}
 
@@ -2647,32 +2667,49 @@ class Runner:
         if state == "tampered":
             raise Stop(f"bundle inventory: {detail}. Not re-sealed: inspect the deployment folder")
         if state in ("ok", "missing"):
+            # ok: nothing to seal. The sealed inventory was source-checked when it was sealed; it is not checked
+            # against today's source, which may have moved on (a pulled update) without changing what is deployed.
             return live
-        if state != "seq_only":
-            if not by_install:
-                if not confirmed_sha:
-                    raise Stop("bundle inventory: a content change needs a confirmed preflight; nothing re-sealed")
-                if live["sha256"] != confirmed_sha:
-                    raise Stop("bundle inventory changed after preflight (confirmed "
-                               f"{confirmed_sha[:12]}, now {live['sha256'][:12]}): nothing re-sealed. Run preflight "
-                               "again, review the complete list, and confirm again")
-            if prop["refused"]:
-                raise Stop("bundle inventory not re-sealed: entries without a counterpart in the bundle source "
-                           "(manual review):\n  " + "\n  ".join(prop["refused"]))
+        if state != "seq_only":                    # the first seal (unsealed) and every content change
+            src = "the inventory ./lab install read right after its deploy" if by_install else "preflight"
+            if not confirmed_sha:
+                raise Stop(f"bundle inventory: sealing needs the checksum {src} showed; nothing sealed")
+            if live["sha256"] != confirmed_sha:
+                raise Stop(f"bundle inventory changed after {src} (expected {confirmed_sha[:12]}, now "
+                           f"{live['sha256'][:12]}): nothing sealed. Run preflight again, review the complete list, "
+                           "and confirm again")
+        # every seal decision, seq-only included, re-checks the source counterparts
+        refused = source_mismatches(live["objects"], self.check_source(dep))
+        if refused:
+            raise Stop("bundle inventory not sealed: entries without a counterpart in the bundle source "
+                       "(manual review):\n  " + "\n  ".join(refused))
         self.update_generation(dep, lambda r: (r.__setitem__("bundle_inventory", live), r.setdefault(
             "inventory_history", []).append({"sealed": live["sha256"], "why": why, "change": detail,
                                              "confirmed": confirmed_sha, "by": self.me.user_name, "at": str(now())})))
         self.log(f"bundle inventory re-sealed ({why}): {detail}")
         return live
 
-    def reseal_after_install(self) -> str:
-        """Called by ./lab install after a successful deploy: re-seal this deployment's inventory if a generation
-        exists (the first runner action seals it otherwise). The source-counterpart check applies."""
-        dep = self.deployment()
-        if not self.generation(dep):
-            return "no generation yet: the first ./lab run seals the inventory"
-        live = self.reseal_inventory(dep, "./lab install", by_install=True)
-        return f"inventory sealed ({len((live or {}).get('objects') or {})} objects)"
+    def installed_inventory(self) -> dict | None:
+        """The live inventory of this target's deployment (None if not deployed yet or no record), read fresh."""
+        self._dep, self._gen = None, {}
+        try:
+            dep = self.deployment()
+        except NoDeployment:
+            return None
+        return self.live_inventory(dep.root)
+
+    def reseal_after_install(self, deployed: dict | None, before: dict | None = None) -> str:
+        """Called by ./lab install right after a successful deploy. Seals (first seal: creates the generation) or
+        re-seals only the inventory THIS deploy produced: `deployed` is the deployment record read immediately after
+        the deploy, `before` the one read before it. It must be the same deployment (ID) with an advanced seq, and the
+        live record must still have exactly that checksum; the source-counterpart check applies."""
+        why = deployed_by_this_install(before, deployed)
+        if why:
+            raise Stop(f"{why}: not sealed")
+        dep = self.deployment()                     # found fresh by installed_inventory() right before
+        self.generation(dep, create=True)
+        live = self.reseal_inventory(dep, "./lab install", confirmed_sha=deployed["sha256"], by_install=True)
+        return f"inventory {deployed['sha256'][:12]} sealed ({len((live or {}).get('objects') or {})} objects)"
 
     def recorded_dashboards(self, cp_dashboard: dict | None, gen_rec: dict | None, bundle_dashboards) -> dict:
         dash = {str(x): None for x in (bundle_dashboards or [])}
@@ -3110,6 +3147,18 @@ class Runner:
             try:
                 sealed = gen_rec.get("bundle_inventory") or {}
                 ist, idetail, _ = self.inventory_status(dep, gen_rec)
+                if ist == "unsealed":
+                    prop = self.proposed_inventory(dep)
+                    if not prop["refused"] and prop["live"]:
+                        # never ran: the confirmed uninstall seals exactly this inventory first (every entry shown)
+                        report["proposed_inventory_sha"] = prop["sha256"]
+                        self.log(f"Bundle inventory, sealed when you confirm the uninstall ({prop['sha256']}), "
+                                 f"every entry ({len(prop['delta'])}):")
+                        self.display([{"change": c, "path": p_, "sealed": a_ or "-", "live": b_ or "-"}
+                                      for c, p_, a_, b_ in prop["delta"]])
+                        sealed, ist = prop["live"], "ok"
+                    else:
+                        idetail = "; ".join(prop["refused"]) or idetail
                 dash = self.recorded_dashboards(None, gen_rec, (dep.dashboards or {}).values())
                 _, keep = folder_decisions(self._walk(dep.root), dep.root, sealed.get("objects") or {}, dash,
                                            sealed.get("dirs"))
@@ -3209,9 +3258,16 @@ class Runner:
                 "identities_unresolved": cp.get("identities_unresolved", [])}
 
     def uninstall(self) -> dict:
-        """The plan first (changes nothing), then confirmation, then the removal."""
-        self.teardown(apply=False)
-        self.require_confirmation("uninstall")
+        """The plan first (changes nothing), then confirmation, then the removal. A deployment that never ran has
+        no sealed inventory yet: the plan shows the initial one and its checksum, and the confirmed uninstall seals
+        exactly that one (else STOP) before anything is removed."""
+        plan = self.teardown(apply=False)
+        sha = plan.get("proposed_inventory_sha")
+        self.require_confirmation("uninstall" + (f" (and seal bundle inventory {sha})" if sha else ""))
+        if sha:
+            dep = self.deployment()
+            self.generation(dep, create=True)
+            self.reseal_inventory(dep, "initial inventory confirmed with uninstall", confirmed_sha=sha)
         return self.teardown(apply=True)
 
     def suite_may_have_run(self, dep: Deployment, gen: str | None) -> str | None:

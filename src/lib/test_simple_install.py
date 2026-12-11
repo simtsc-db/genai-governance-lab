@@ -666,12 +666,20 @@ class _Folder:
         self.fs.files.pop("/Workspace" + p, None)                             # the file itself is gone too
 
 
+def first_seal(r):
+    """The confirmed first seal: the checksum preflight showed, then the seal bound to it."""
+    return r.reseal_inventory(r._dep, "first seal confirmed with run",
+                              confirmed_sha=r.proposed_inventory(r._dep)["sha256"])
+
+
 def _folder_runner(extra=(), live_doc=DEPLOY_DOC, sealed_doc=DEPLOY_DOC, fail_after=None):
     """A runner whose generation sealed `sealed_doc`'s inventory; the live state/deployment.json is `live_doc`."""
     r, w, tables, fs, _ = make()
     if sealed_doc is not None:
         fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(sealed_doc)
     gen = r.generation(r._dep, create=True)
+    if sealed_doc is not None:
+        first_seal(r)
     if live_doc is None:
         fs.files.pop(f"{ROOT}/state/deployment.json", None)
     else:
@@ -758,6 +766,7 @@ def _sealed_runner(action="run", confirm="yes", source=None):
     r.source_dir = source or _source()
     fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
     r.generation(r._dep, create=True)
+    first_seal(r)
     return r, w, tables, fs
 
 
@@ -786,9 +795,12 @@ def test_si_generation_seals_the_inventory_and_an_authorized_redeploy_reseals():
     assert inv["deployment_id"] == "dep-1" and inv["objects"] == RECORDED and inv["sha256"] == R.inventory_sha(inv)
     assert "files/src/notebooks" in inv["dirs"] and "artifacts/.internal" in inv["dirs"]
     assert r.inventory_status(r._dep)[0] == "ok"
+    before = r.live_inventory(r._dep.root)
     _redeploy(fs, files=["docs/new.md"])
     assert r.inventory_status(r._dep)[0] == "redeploy"
-    assert r.reseal_after_install().startswith("inventory sealed")              # the authorized path: ./lab install
+    r.installed_inventory = lambda: r.live_inventory(r._dep.root)
+    deployed = r.live_inventory(r._dep.root)                                    # read right after the deploy
+    assert "sealed" in r.reseal_after_install(deployed, before)                 # the authorized path: ./lab install
     rec = r.generation_record(r._dep)
     assert "files/docs/new.md" in rec["bundle_inventory"]["objects"]
     assert rec["inventory_history"][-1]["why"] == "./lab install" and r.inventory_status(r._dep)[0] == "ok"
@@ -796,14 +808,17 @@ def test_si_generation_seals_the_inventory_and_an_authorized_redeploy_reseals():
 
 def test_si_install_reseal_refuses_entries_without_a_source_counterpart():
     r, w, tables, fs = _sealed_runner()
+    before = r.live_inventory(r._dep.root)
     _redeploy(fs, notebooks=["src/notebooks/foreign.py"])                       # no such notebook in the source
-    msg = raises(lambda: r.reseal_after_install())
+    msg = raises(lambda: r.reseal_after_install(r.live_inventory(r._dep.root), before))
     assert "files/src/notebooks/foreign (NOTEBOOK): not in the bundle source" in msg
     assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3          # not re-sealed
     # a source file of the other type doesn't count either (notebook entry, plain file in the source)
     r2, w2, t2, fs2 = _sealed_runner(source=_source(extra_files=["src/notebooks/plain.py"]))
+    before2 = r2.live_inventory(r2._dep.root)
     _redeploy(fs2, notebooks=["src/notebooks/plain.py"])
-    assert "the source has it as a FILE" in raises(lambda: r2.reseal_after_install())
+    assert "the source has it as a FILE" in raises(lambda: r2.reseal_after_install(r2.live_inventory(r2._dep.root),
+                                                                                    before2))
     # the CLI reports it and leaves the deploy alone
     with tempfile.TemporaryDirectory() as d:
         ran = []
@@ -811,13 +826,27 @@ def test_si_install_reseal_refuses_entries_without_a_source_counterpart():
                 current_user=NS(me=lambda: NS(user_name="someone")))
         orig = (CLI.workspace_client, CLI.shutil.which, CLI.Runner)
         CLI.workspace_client, CLI.shutil.which = (lambda p: w3), (lambda x: "/bin/databricks")
+        r.installed_inventory = lambda: r.live_inventory(r._dep.root)
         CLI.Runner = lambda *a, **k: r
+        fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)        # what was deployed before
+
+        def deploy(cmd, cwd=None):                                                # this deploy writes seq 4 + foreign
+            ran.append(cmd)
+            if cmd[2] == "deploy":
+                _redeploy(fs, notebooks=["src/notebooks/foreign.py"], seq=4)
+            return NS(returncode=0)
         try:
             out = io.StringIO()
             with redirect_stdout(out):
-                assert CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d,
-                                   run=lambda c, cwd=None: ran.append(c) or NS(returncode=0)) == 0
-            assert "bundle inventory: not re-sealed" in out.getvalue() and "foreign" in out.getvalue()
+                assert CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d, run=deploy) == 0
+            assert "bundle inventory: not sealed" in out.getvalue() and "foreign" in out.getvalue()
+            assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3                # nothing sealed
+            # a deploy whose record didn't advance can't be bound to it either
+            out = io.StringIO()
+            with redirect_stdout(out):
+                CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d,
+                            run=lambda c, cwd=None: NS(returncode=0))
+            assert "seq didn't advance" in out.getvalue()
         finally:
             CLI.workspace_client, CLI.shutil.which, CLI.Runner = orig
 
@@ -832,7 +861,7 @@ def test_si_reseal_is_bound_to_the_confirmed_checksum():
     msg = raises(lambda: r.reseal_inventory(r._dep, "run", confirmed_sha=shown))
     assert "changed after preflight" in msg and "Run preflight again" in msg
     assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3          # nothing re-sealed
-    assert "needs a confirmed preflight" in raises(lambda: r.reseal_inventory(r._dep, "run"))
+    assert "needs the checksum preflight showed" in raises(lambda: r.reseal_inventory(r._dep, "run"))
     now_sha = r.proposed_inventory(r._dep)["sha256"]
     r.reseal_inventory(r._dep, "run", confirmed_sha=now_sha)                    # confirmed for exactly this one
     rec = r.generation_record(r._dep)
@@ -868,6 +897,7 @@ def test_si_preflight_shows_every_entry_of_the_change():
     r.source_dir = _source(extra_files=names)
     fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
     r.generation(r._dep, create=True)
+    first_seal(r)
     _redeploy(fs, files=names)
     shown, logs = [], []
     r.display, r.log = shown.extend, logs.append
@@ -1150,3 +1180,143 @@ def test_si_endpoint_acl_entries_are_tied_to_group_ids():
     loop = td[td.index("acl = {}"):td.index("for (obj_type, obj_id), entries in acl.items():")]
     assert "group_identity_verdict(" in loop and 'get("group_id")' in loop and "not revoked" in loop
     assert td.index("group_identity_verdict(gid") < td.index("remove_acl_entries(t, i, e)")   # checked first
+
+
+# ---------------------------------------------------------------------------------------------- first seal
+def _fresh_runner(source=None, confirm="yes"):
+    """A fresh installation: deployed, no generation yet, nothing sealed."""
+    r, w, tables, fs, _ = make(action="run", confirm=confirm)
+    r.source_dir = source or _source()
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    return r, w, tables, fs
+
+
+def test_si_fresh_install_preflight_shows_the_full_initial_inventory():
+    r, w, tables, fs = _preflight_runner("audit")
+    r.source_dir = _source()
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    assert r.generation(r._dep) is None                                        # fresh: no generation yet
+    shown, logs = [], []
+    r.display, r.log = shown.extend, logs.append
+    rep = r.preflight()
+    want = R.inventory_from(DEPLOY_DOC)
+    assert rep["inventory"] == "unsealed" and rep["proposed_inventory_sha"] == want["sha256"]
+    assert sorted(x["path"] for x in shown) == sorted(want["objects"])          # every entry of the initial inventory
+    assert {x["change"] for x in shown} == {"added"}
+    assert any("seal the initial inventory" in d for _, i, d in rep["rows"] if i == "bundle inventory")
+    assert not fs.files.get(f"{ROOT}/runner/generation.json")                   # preflight wrote nothing
+
+
+def test_si_first_run_seals_only_the_confirmed_inventory():
+    r, w, tables, fs = _fresh_runner()
+    sha = r.proposed_inventory(r._dep)["sha256"]
+    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": [], "inventory": "unsealed",
+                           "proposed_inventory_sha": sha}
+    made = []
+    r.setup_personas = lambda: made.append("personas")
+    # the reviewer's race: an entry is added while the user confirms
+    asked = []
+
+    def confirm(text):
+        asked.append(text)
+        _redeploy(fs, notebooks=["src/notebooks/foreign.py"], seq=3)           # same seq: written during the prompt
+        return True
+    r.confirm = confirm
+    msg = raises(lambda: r.run())
+    assert sha in asked[0] and "changed after preflight" in msg and "Run preflight again" in msg
+    assert (r.generation_record(r._dep) or {}).get("bundle_inventory") is None   # nothing sealed
+    assert not made                                                             # nothing else done
+    # and nothing in the folder is deletable: no sealed inventory
+    _, manual = R.folder_decisions(_folder([(f"{WS_ROOT}/files/src/notebooks/foreign", "NOTEBOOK", None)]), ROOT,
+                                   ((r.generation_record(r._dep) or {}).get("bundle_inventory") or {}).get("objects")
+                                   or {}, DASH)
+    assert any("foreign" in m for m in manual) and any("20_audit_settings" in m for m in manual)
+    # the legitimate path: preflight again, confirm exactly that inventory
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    r.confirm = lambda text: True
+    first_seal(r)
+    assert r.generation_record(r._dep)["bundle_inventory"]["sha256"] == sha
+
+
+def test_si_first_seal_refuses_entries_without_a_source_counterpart():
+    r, w, tables, fs = _fresh_runner()
+    _redeploy(fs, notebooks=["src/notebooks/foreign.py"], seq=3)
+    r.generation(r._dep, create=True)
+    sha = r.proposed_inventory(r._dep)["sha256"]
+    assert "foreign" in raises(lambda: r.reseal_inventory(r._dep, "first seal", confirmed_sha=sha))
+    assert r.generation_record(r._dep)["bundle_inventory"] is None
+
+
+def test_si_install_first_seal_is_bound_to_what_this_deploy_wrote():
+    assert R.deployed_by_this_install(None, None) == "no bundle deployment record after the deploy"
+    a = R.inventory_from(DEPLOY_DOC)
+    assert R.deployed_by_this_install(None, a) is None                          # the first deploy
+    assert "seq didn't advance" in R.deployed_by_this_install(a, a)
+    assert "ID changed" in R.deployed_by_this_install(a, R.inventory_from({**DEPLOY_DOC, "id": "x", "seq": 4}))
+    assert R.deployed_by_this_install(a, R.inventory_from({**DEPLOY_DOC, "seq": 4})) is None
+    # no generation yet: the install creates it and seals exactly the record its deploy wrote
+    r, w, tables, fs = _fresh_runner()
+    deployed = r.live_inventory(r._dep.root)
+    assert "sealed" in r.reseal_after_install(deployed, None)
+    assert r.generation_record(r._dep)["bundle_inventory"]["sha256"] == deployed["sha256"]
+    assert r.generation_record(r._dep)["inventory_history"][-1]["confirmed"] == deployed["sha256"]
+    # changed between the post-deploy read and the seal: STOP, nothing sealed
+    r2, w2, t2, fs2 = _fresh_runner()
+    deployed2 = r2.live_inventory(r2._dep.root)
+    _redeploy(fs2, notebooks=["src/notebooks/foreign.py"], seq=3)
+    assert "changed after the inventory ./lab install read" in raises(lambda: r2.reseal_after_install(deployed2, None))
+    assert (r2.generation_record(r2._dep) or {}).get("bundle_inventory") is None
+
+
+def test_si_preflight_shows_removals_and_type_changes():
+    r, w, tables, fs = _preflight_runner("audit")
+    base = {**DEPLOY_DOC, "files": DEPLOY_DOC["files"] + [{"local_path": "docs/kept.md", "is_notebook": False},
+                                                          {"local_path": "docs/gone.md", "is_notebook": False}]}
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(base)
+    r.source_dir = _source(extra_files=["docs/kept.md", "docs/gone.md"])
+    r.generation(r._dep, create=True)
+    first_seal(r)
+    # redeploy: docs/gone.md removed, docs/kept.md now a notebook (type change)
+    new = {**DEPLOY_DOC, "seq": 4, "files": DEPLOY_DOC["files"] + [{"local_path": "docs/kept.md", "is_notebook": True}]}
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(new)
+    shown = []
+    r.display, r.log = shown.extend, (lambda *a: None)
+    r._endpoints = None
+    rep = r.preflight()
+    rows = {(x["change"], x["path"], x["sealed"], x["live"]) for x in shown}
+    assert ("removed", "files/docs/gone.md", "FILE", "-") in rows
+    assert ("changed", "files/docs/kept.md", "FILE", "NOTEBOOK") in rows        # the type change at the same path
+    assert len(shown) == len(R.inventory_delta(r.generation_record(r._dep)["bundle_inventory"],
+                                               R.inventory_from(new)))
+    # a notebook synced without its extension moves path: shown as one removal plus one addition
+    d = R.inventory_delta({"objects": {"files/x.py": "FILE"}}, {"objects": {"files/x": "NOTEBOOK"}})
+    assert d == [("added", "files/x", "", "NOTEBOOK"), ("removed", "files/x.py", "FILE", "")]
+    # docs/kept.md is no notebook in the source: the new inventory is refused (STOP)
+    assert any(i == "bundle inventory" for _, i, _ in rep["blockers"])
+
+
+def test_si_seq_only_reseal_revalidates_the_source():
+    r, w, tables, fs = _sealed_runner()
+    _redeploy(fs, seq=8)
+    r.source_dir = _source()
+    os.remove(os.path.join(r.source_dir, "databricks.yml"))                     # the source no longer matches
+    assert "isn't available" in raises(lambda: r.reseal_inventory(r._dep, "seq only"))
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3
+    r.source_dir = _source()
+    r.reseal_inventory(r._dep, "seq only")
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 8
+
+
+def test_si_uninstall_of_a_never_run_install_seals_the_planned_inventory():
+    r, w, tables, fs = _fresh_runner(confirm="no")
+    plan_sha = r.proposed_inventory(r._dep)["sha256"]
+    seen = []
+    r.teardown = lambda apply: seen.append(apply) or ({"proposed_inventory_sha": plan_sha} if not apply else {})
+    assert isinstance(_exc(lambda: r.uninstall()), R.NotConfirmed)
+    assert (r.generation_record(r._dep) or {}).get("bundle_inventory") is None and seen == [False]
+    r.confirm = lambda text: (_redeploy(fs, notebooks=["src/notebooks/foreign.py"], seq=3), True)[1]
+    assert "changed after preflight" in raises(lambda: r.uninstall()) and seen == [False, False]   # race: STOP
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    r.confirm = lambda text: True
+    r.uninstall()
+    assert seen[-1] is True and r.generation_record(r._dep)["bundle_inventory"]["sha256"] == plan_sha

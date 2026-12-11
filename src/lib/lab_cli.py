@@ -225,16 +225,24 @@ def install(args, root: str, run=subprocess.run) -> int:
     stale = os.path.join(root, ".databricks", "bundle", target)
     if was_uninstalled and os.path.isdir(stale):
         shutil.rmtree(stale)                         # the cache of a removed deployment: force a full file sync
+    lab = Runner(w, None, config_for("preflight", target, s))
+    try:
+        before = lab.installed_inventory()            # the deployment record before this deploy (None: first one)
+    except Exception:  # noqa: BLE001 - then the seal below can't be bound to this deploy and is skipped
+        before = False
     for cmd in bundle_commands(target, s["profile"] or None, {"catalog": cfg.catalog, "prefix": cfg.prefix}):
         print("$ " + " ".join(cmd))
         if run(cmd, cwd=root).returncode != 0:
             raise Stop(f"`{' '.join(cmd[:3])}` failed (output above); nothing else was done")
-    # An authorized redeploy: re-seal the deployment's inventory (only if a generation exists; same ID and seq with
-    # other content is refused). A failure here never undoes the deploy: run's preflight shows the state.
+    # Seal exactly what this deploy wrote: the deployment record read right after it (same deployment ID, seq
+    # advanced, same checksum when sealed, every entry in this checkout). A failure never undoes the deploy:
+    # ./lab run's preflight then shows the inventory and asks before sealing.
     try:
-        print("bundle inventory: " + Runner(w, None, config_for("preflight", target, s)).reseal_after_install())
-    except Exception as e:  # noqa: BLE001 - the deploy itself succeeded; run's preflight reports the inventory
-        print(f"bundle inventory: not re-sealed; ./lab run shows the change and asks before re-sealing:\n  {e}")
+        if before is False:
+            raise Stop("the deployment record before the deploy wasn't readable")
+        print("bundle inventory: " + lab.reseal_after_install(lab.installed_inventory(), before))
+    except Exception as e:  # noqa: BLE001 - the deploy itself succeeded
+        print(f"bundle inventory: not sealed; ./lab run shows the inventory and asks before sealing:\n  {e}")
     print("installed. Next: ./lab run   (it shows what it will do and asks before changing anything)")
     return 0
 

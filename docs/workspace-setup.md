@@ -250,15 +250,19 @@ uninstall still removes those. You still need the Service Principal User role on
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
      and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively, and where an
      object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
-     When a deployment generation starts, the runner seals the bundle's inventory into the sealed generation record:
-     every file the bundle deployed (exact path and type, from its `state/deployment.json`), its deployment ID and seq,
-     the expected folders and a checksum. An authorized redeploy re-seals it: `./lab install`, or a `run` you confirmed
+     The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), its
+     deployment ID and seq, the expected folders and a checksum, kept in the sealed generation record. It is never
+     sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
+     and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
+     only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals
+     only the record its own deploy wrote (read right after the deploy: same deployment ID, advanced seq, same
+     checksum when sealed). An authorized redeploy re-seals it: `./lab install`, or a `run` you confirmed
      after preflight showed *re-seal*. Preflight lists **every** added, removed and changed entry (a full table, never
      cut short) and the checksum of exactly that inventory; the confirmation is bound to that checksum, and if
      `deployment.json` changed in between, the re-seal stops and asks you to run preflight again. Every synced entry
      must also exist in the bundle source the runner runs from (your checkout or Git folder: same path, same notebook
      or file type); an entry without one is refused even when confirmed, for `./lab install` too. A redeploy whose
-     content is identical (only the bundle's seq moved) is re-sealed without asking. A changed `deployment.json` with the same ID
+     content is identical (only the bundle's seq moved) is re-sealed without asking, after the same source check. A changed `deployment.json` with the same ID
      and seq is an unexplained change: preflight shows STOP and uninstall deletes nothing. Uninstall uses only the
      sealed inventory; the live `deployment.json` is just a consistency check (any difference: manual review, nothing
      deleted). Before the first deletion the inventory is copied into the uninstall checkpoint (deployment folder and
