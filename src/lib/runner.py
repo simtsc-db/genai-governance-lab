@@ -821,14 +821,21 @@ KA_NAME_RE = re.compile(r"^ka-[0-9a-f]{8}-endpoint$")     # Agent Bricks Knowled
 
 
 def _tags(ep) -> dict:
-    return {getattr(t, "key", None): getattr(t, "value", None) for t in (getattr(ep, "tags", None) or [])}
+    """Serving endpoints have `tags`, vector search endpoints `custom_tags`: {key: value} of either."""
+    tags = list(getattr(ep, "tags", None) or []) + list(getattr(ep, "custom_tags", None) or [])
+    return {getattr(t, "key", None): getattr(t, "value", None) for t in tags}
+
+
+# Endpoints Agent Bricks creates and manages for a Knowledge Assistant or a multi-agent supervisor: never used.
+MANAGED_ENDPOINT_RE = re.compile(r"^(ka|mas)-[0-9a-f]{8}-")
 
 
 def pick_endpoints(target: str, vs_endpoints: list | None, serving: list | None) -> dict:
     """Optional endpoints: {'vs_endpoint' | 'agent_endpoint' | 'ka_endpoint': (name or '', reason)}. None for a list
     means it couldn't be read (-> SKIP with that reason).
-    * vs_endpoint (lab: V-01, V-02): the first ONLINE vector search endpoint (the lab adds only its own index and
-      CAN_USE for its groups, recorded and removed by uninstall).
+    * vs_endpoint (lab: V-01, V-02): only an ONLINE vector search endpoint tagged lab_synthetic=true, because the lab
+      creates its index there and adds CAN_USE for its groups (both recorded and removed by uninstall); an untagged
+      or Agent Bricks-managed endpoint is never touched.
     * agent_endpoint (lab: S-01): only a READY serving endpoint tagged lab_synthetic=true, because the lab adds a
       CAN_QUERY entry on it; an untagged endpoint is never touched.
     * ka_endpoint (R-01, both targets): the first Knowledge Assistant endpoint; a read-only configuration check."""
@@ -838,14 +845,17 @@ def pick_endpoints(target: str, vs_endpoints: list | None, serving: list | None)
             out["vs_endpoint"] = ("", "couldn't list vector search endpoints")
         else:
             online = sorted(str(e.name) for e in vs_endpoints
-                            if "ONLINE" in str(_v(getattr(getattr(e, "endpoint_status", None), "state", "")) or ""))
-            out["vs_endpoint"] = (online[0], "first ONLINE vector search endpoint") if online else \
-                ("", "no ONLINE vector search endpoint in this workspace")
+                            if "ONLINE" in str(_v(getattr(getattr(e, "endpoint_status", None), "state", "")) or "")
+                            and _tags(e).get("lab_synthetic") == "true"
+                            and not MANAGED_ENDPOINT_RE.match(str(e.name)))
+            out["vs_endpoint"] = (online[0], "ONLINE vector search endpoint tagged lab_synthetic=true") if online else \
+                ("", "no ONLINE vector search endpoint tagged lab_synthetic=true (tag one to include V-01, V-02; "
+                     "Agent Bricks-managed endpoints are never used)")
         if serving is None:
             out["agent_endpoint"] = ("", "couldn't list serving endpoints")
         else:
             tagged = sorted(str(e.name) for e in serving if _tags(e).get("lab_synthetic") == "true"
-                            and not KA_NAME_RE.fullmatch(str(e.name))
+                            and not KA_NAME_RE.fullmatch(str(e.name)) and not MANAGED_ENDPOINT_RE.match(str(e.name))
                             and str(_v(getattr(getattr(e, "state", None), "ready", "")) or "") == "READY")
             out["agent_endpoint"] = (tagged[0], "READY serving endpoint tagged lab_synthetic=true") if tagged else \
                 ("", "no READY serving endpoint tagged lab_synthetic=true (tag a synthetic agent to include S-01)")

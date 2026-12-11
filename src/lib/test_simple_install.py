@@ -92,12 +92,16 @@ def test_si_endpoint_discovery_touches_only_tagged_agents():
     ka = NS(name="ka-" + "0a1b2c3d" + "-endpoint", tags=[], state=ready)    # built at run time (share check)
     prod = NS(name="prod-agent", tags=[NS(key="team", value="x")], state=ready)
     synth = NS(name="synthetic-agent", tags=[NS(key="lab_synthetic", value="true")], state=ready)
-    vs = [NS(name="vs2", endpoint_status=NS(state=NS(value="ONLINE"))),
-          NS(name="vs1", endpoint_status=NS(state=NS(value="PROVISIONING")))]
+    lab_tag = [NS(key="lab_synthetic", value="true")]
+    vs = [NS(name="vs2", endpoint_status=NS(state=NS(value="ONLINE")), custom_tags=lab_tag),
+          NS(name="vs1", endpoint_status=NS(state=NS(value="PROVISIONING")), custom_tags=lab_tag),
+          NS(name="shared", endpoint_status=NS(state=NS(value="ONLINE")), custom_tags=[]),          # untagged
+          NS(name="ka-" + "0a1b2c3d" + "-vs-endpoint", endpoint_status=NS(state=NS(value="ONLINE")),
+             custom_tags=lab_tag)]                                                                  # Agent Bricks
     e = R.pick_endpoints("lab", vs, [prod, ka, synth])
     assert e["vs_endpoint"][0] == "vs2" and e["agent_endpoint"][0] == "synthetic-agent" and e["ka_endpoint"][0] == ka.name
-    e = R.pick_endpoints("lab", [], [prod])
-    assert e["vs_endpoint"] == ("", "no ONLINE vector search endpoint in this workspace")
+    e = R.pick_endpoints("lab", vs[2:], [prod])                       # live finding: a shared / managed endpoint only
+    assert e["vs_endpoint"][0] == "" and "lab_synthetic=true" in e["vs_endpoint"][1]
     assert e["agent_endpoint"][0] == "" and "lab_synthetic=true" in e["agent_endpoint"][1]   # never the prod agent
     assert e["ka_endpoint"][0] == ""
     a = R.pick_endpoints("audit", None, None)

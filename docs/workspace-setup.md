@@ -43,8 +43,9 @@ Advanced variables (`expected_region`, `approved_builders`, `cleartext_groups`, 
 are in `databricks.yml` with working defaults.
 
 **Optional endpoints are discovered**; preflight shows what it found, or the SKIP reason:
-* V-01, V-02: the first ONLINE vector search endpoint (the lab adds only its own index and `CAN_USE` for its groups,
-  both recorded and removed by uninstall);
+* V-01, V-02: only an ONLINE vector search endpoint tagged `lab_synthetic=true` (the lab creates its own index there
+  and adds `CAN_USE` for its groups, both recorded and removed by uninstall); an untagged endpoint, or one Agent Bricks
+  manages for a Knowledge Assistant or supervisor, is never touched;
 * S-01: only a READY serving endpoint tagged `lab_synthetic=true` (the lab adds a `CAN_QUERY` entry on it; an
   untagged endpoint is never touched);
 * R-01: the first Knowledge Assistant endpoint (configuration read only).

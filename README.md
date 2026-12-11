@@ -33,8 +33,8 @@ shows the latest run and marks missing tests.
 ## Quickstart
 Settings: **catalog** (existing), **prefix** (names everything the lab creates; default `lab`), **warehouse**
 (blank = the first available serverless SQL warehouse) and, for `lab`, your **account ID** (Account console > your
-profile menu). Optional endpoints (vector search, a synthetic agent tagged `lab_synthetic=true`, a Knowledge
-Assistant) are discovered, or their tests SKIP with the reason.
+profile menu). Optional endpoints (a vector search endpoint and a synthetic agent, each tagged `lab_synthetic=true`, and a
+Knowledge Assistant) are discovered, or their tests SKIP with the reason.
 
 ### From a shell
 Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and Python 3.10+.
