@@ -85,7 +85,7 @@ roles. Example demo outcomes follow from the lab's sandbox configuration. See th
 
 ## M-09 · Playground
 * **Where:** AI/ML > Playground, signed in as test users with and without `EXECUTE` on the sandbox model service, directly or through an inherited grant.
-* **Check:** record who can see and query `genie_governance_lab...lab_chat` (G-01 exercises the API route). Prompts go through any service policies attached to that model service.
+* **Check:** record who can see and query `<catalog>.<prefix>_genai_lab.<prefix>_chat` (G-01 exercises the API route). Prompts go through any service policies attached to that model service.
 
 ## M-10 · Genie Code
 * **Where:** a notebook on the lab schema, Genie Code panel.
@@ -111,7 +111,7 @@ roles. Example demo outcomes follow from the lab's sandbox configuration. See th
 
 ## M-14 · Enforce Unity Gateway
 * **Where:** workspace **Settings > Advanced > Enforce Unity Gateway** (workspace admin), not the Previews page. The setting is offered where legacy AI Gateway endpoints exist. B-08 uses the undocumented settings metadata key `enforce_ai_gateway_v3_only` on a best-effort basis. If the key changes or can't be read, B-08 is MANUAL and the UI is the source.
-* **Inventory first:** run audit mode and review B-09 before changing the setting. Record which endpoints are external-model, provisioned-throughput or other AI endpoints. An incomplete classification or a non-admin inventory can't establish the absence of a route; a workspace admin can review any unclassified endpoints in the serving endpoint list. Record whether enforcement is on, off or not offered with B-08.
+* **Inventory first:** run the audit (`./lab run -t audit`, or the sandbox run) and review B-09 before changing the setting. Record which endpoints are external-model, provisioned-throughput or other AI endpoints. An incomplete classification or a non-admin inventory can't establish the absence of a route; a workspace admin can review any unclassified endpoints in the serving endpoint list. Record whether enforcement is on, off or not offered with B-08.
 * **Review usage separately:** the migration guide calls for account-admin access to `system.serving.endpoint_usage` and `system.serving.served_entities`. Usage records typically arrive within about an hour, sometimes longer for new workspaces. [Usage tracking](https://docs.databricks.com/aws/en/ai-gateway/configure-ai-gateway-endpoints) limits coverage; no rows is not evidence that an untracked endpoint is unused.
 * **Migration option:** for a workspace moving to enforcement, use the inventory and usage history to identify dependencies. Move each workload to a model service or external model provider as applicable, validate that requests reach the new route, then check that legacy request counts have dropped to zero and that the last legacy request pre-dates the migration. Enabling enforcement is the final step in that rollout. The account team can confirm availability if the setting is not offered after migration.
 * **Check:** with enforcement on, B-05 looks for `Creating external model endpoint '<name>' is disabled for this workspace. Please use Unity Gateway.` with the probe's endpoint name. A query to a disabled `databricks-*` pay-per-token endpoint receives `PERMISSION_DENIED`. With enforcement off, the classic creation probe can succeed. Existing external-model and provisioned-throughput endpoints stay queryable with either setting. Compare these observations with your targets.
