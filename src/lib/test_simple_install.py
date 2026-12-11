@@ -696,18 +696,6 @@ def test_si_folder_destroy_deletes_nothing_when_anything_is_unproven():
     assert "no inventory sealed" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not wsf.deleted
 
 
-def test_si_folder_tampered_deployment_record_with_the_same_id_deletes_nothing():
-    """Reviewer reproduction: a same-ID deployment.json with an added foreign notebook entry (and the notebook)."""
-    tampered = {**DEPLOY_DOC, "files": DEPLOY_DOC["files"] + [{"local_path": "src/notebooks/foreign.py",
-                                                               "is_notebook": True}]}
-    r, cp, wsf, _ = _folder_runner([(f"{WS_ROOT}/files/src/notebooks/foreign", "NOTEBOOK", None)], live_doc=tampered)
-    msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
-    assert "same deployment ID and seq" in msg and "foreign" in msg and not wsf.deleted
-    assert "folder_inventory" not in cp                                       # nothing persisted, nothing deleted
-    assert "Not re-sealed" in raises(lambda: r.reseal_inventory(r._dep, "test"))      # never re-sealed
-    assert r.inventory_status(r._dep)[0] == "tampered"                                # preflight: STOP
-
-
 def test_si_folder_resume_after_a_transient_failure_uses_the_checkpoint_copy():
     """Reviewer reproduction: a failure after state/deployment.json was deleted; the retry must still finish with only
     recorded content (the live record is gone, the checkpoint copy is used)."""
@@ -749,34 +737,168 @@ def test_si_folder_destroy_positive_case_is_never_recursive():
     assert {p for p, _ in wsf.deleted} == {ws for ws, _, _ in _folder()} | {WS_ROOT}
 
 
-def test_si_generation_seals_the_inventory_and_an_authorized_redeploy_reseals():
-    r, w, tables, fs, _ = make(action="run")
+def _source(extra_files=(), extra_notebooks=()):
+    """A temporary bundle source (checkout / Git folder) holding the DEPLOY_DOC files plus extras."""
+    d = tempfile.mkdtemp()
+    def put(rel, text):
+        p = os.path.join(d, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(text)
+    put("databricks.yml", "bundle: {name: x}\n")
+    put("src/notebooks/20_audit_settings.py", "# Databricks notebook source\nprint(1)\n")
+    for f in extra_files:
+        put(f, "text\n")
+    for nb in extra_notebooks:
+        put(nb, "# Databricks notebook source\nprint(2)\n")
+    return d
+
+
+def _sealed_runner(action="run", confirm="yes", source=None):
+    r, w, tables, fs, _ = make(action=action, confirm=confirm)
+    r.source_dir = source or _source()
     fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
     r.generation(r._dep, create=True)
+    return r, w, tables, fs
+
+
+def _redeploy(fs, files=(), notebooks=(), seq=4, base=DEPLOY_DOC):
+    doc = {**base, "seq": seq, "files": base["files"] + [{"local_path": f, "is_notebook": False} for f in files]
+           + [{"local_path": n, "is_notebook": True} for n in notebooks]}
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(doc)
+    return doc
+
+
+def test_si_folder_tampered_deployment_record_with_the_same_id_deletes_nothing():
+    """Reviewer reproduction: a same-ID deployment.json with an added foreign notebook entry (and the notebook)."""
+    tampered = {**DEPLOY_DOC, "files": DEPLOY_DOC["files"] + [{"local_path": "src/notebooks/foreign.py",
+                                                               "is_notebook": True}]}
+    r, cp, wsf, _ = _folder_runner([(f"{WS_ROOT}/files/src/notebooks/foreign", "NOTEBOOK", None)], live_doc=tampered)
+    msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
+    assert "same deployment ID and seq" in msg and "added files/src/notebooks/foreign" in msg and not wsf.deleted
+    assert "folder_inventory" not in cp                                       # nothing persisted, nothing deleted
+    assert "Not re-sealed" in raises(lambda: r.reseal_inventory(r._dep, "test", confirmed_sha="x"))
+    assert r.inventory_status(r._dep)[0] == "tampered"                                # preflight: STOP
+
+
+def test_si_generation_seals_the_inventory_and_an_authorized_redeploy_reseals():
+    r, w, tables, fs = _sealed_runner(source=_source(extra_files=["docs/new.md"]))
     inv = r.generation_record(r._dep)["bundle_inventory"]
     assert inv["deployment_id"] == "dep-1" and inv["objects"] == RECORDED and inv["sha256"] == R.inventory_sha(inv)
     assert "files/src/notebooks" in inv["dirs"] and "artifacts/.internal" in inv["dirs"]
     assert r.inventory_status(r._dep)[0] == "ok"
-    redeploy = {**DEPLOY_DOC, "seq": 4, "files": DEPLOY_DOC["files"] + [{"local_path": "docs/new.md",
-                                                                         "is_notebook": False}]}
-    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(redeploy)
-    st, detail, _ = r.inventory_status(r._dep)
-    assert st == "redeploy" and "docs/new.md" in detail
+    _redeploy(fs, files=["docs/new.md"])
+    assert r.inventory_status(r._dep)[0] == "redeploy"
     assert r.reseal_after_install().startswith("inventory sealed")              # the authorized path: ./lab install
     rec = r.generation_record(r._dep)
     assert "files/docs/new.md" in rec["bundle_inventory"]["objects"]
     assert rec["inventory_history"][-1]["why"] == "./lab install" and r.inventory_status(r._dep)[0] == "ok"
 
 
-def test_si_run_reseals_a_redeploy_only_after_confirmation():
-    r, w, tables, fs, _ = make(action="run", confirm="no")
+def test_si_install_reseal_refuses_entries_without_a_source_counterpart():
+    r, w, tables, fs = _sealed_runner()
+    _redeploy(fs, notebooks=["src/notebooks/foreign.py"])                       # no such notebook in the source
+    msg = raises(lambda: r.reseal_after_install())
+    assert "files/src/notebooks/foreign (NOTEBOOK): not in the bundle source" in msg
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3          # not re-sealed
+    # a source file of the other type doesn't count either (notebook entry, plain file in the source)
+    r2, w2, t2, fs2 = _sealed_runner(source=_source(extra_files=["src/notebooks/plain.py"]))
+    _redeploy(fs2, notebooks=["src/notebooks/plain.py"])
+    assert "the source has it as a FILE" in raises(lambda: r2.reseal_after_install())
+    # the CLI reports it and leaves the deploy alone
+    with tempfile.TemporaryDirectory() as d:
+        ran = []
+        w3 = NS(warehouses=NS(list=lambda: [_wh("w5", "serverless")]), config=NS(account_id=ACCOUNT, host="https://x"),
+                current_user=NS(me=lambda: NS(user_name="someone")))
+        orig = (CLI.workspace_client, CLI.shutil.which, CLI.Runner)
+        CLI.workspace_client, CLI.shutil.which = (lambda p: w3), (lambda x: "/bin/databricks")
+        CLI.Runner = lambda *a, **k: r
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                assert CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d,
+                                   run=lambda c, cwd=None: ran.append(c) or NS(returncode=0)) == 0
+            assert "bundle inventory: not re-sealed" in out.getvalue() and "foreign" in out.getvalue()
+        finally:
+            CLI.workspace_client, CLI.shutil.which, CLI.Runner = orig
+
+
+def test_si_reseal_is_bound_to_the_confirmed_checksum():
+    """Reviewer race: the deployment record changes between the preflight the user confirmed and the re-seal."""
+    src = _source(extra_files=["docs/a.md"], extra_notebooks=["src/notebooks/b.py"])
+    r, w, tables, fs = _sealed_runner(source=src)
+    _redeploy(fs, files=["docs/a.md"])
+    shown = r.proposed_inventory(r._dep)["sha256"]                              # what preflight showed
+    _redeploy(fs, files=["docs/a.md"], notebooks=["src/notebooks/b.py"], seq=5)   # changed after the preview
+    msg = raises(lambda: r.reseal_inventory(r._dep, "run", confirmed_sha=shown))
+    assert "changed after preflight" in msg and "Run preflight again" in msg
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3          # nothing re-sealed
+    assert "needs a confirmed preflight" in raises(lambda: r.reseal_inventory(r._dep, "run"))
+    now_sha = r.proposed_inventory(r._dep)["sha256"]
+    r.reseal_inventory(r._dep, "run", confirmed_sha=now_sha)                    # confirmed for exactly this one
+    rec = r.generation_record(r._dep)
+    assert rec["bundle_inventory"]["seq"] == 5 and rec["inventory_history"][-1]["confirmed"] == now_sha
+
+
+def test_si_foreign_entry_is_refused_even_when_confirmed():
+    r, w, tables, fs = _sealed_runner()
+    _redeploy(fs, notebooks=["src/notebooks/foreign.py"])
+    sha = r.proposed_inventory(r._dep)["sha256"]
+    msg = raises(lambda: r.reseal_inventory(r._dep, "run", confirmed_sha=sha))
+    assert "without a counterpart in the bundle source" in msg and "foreign" in msg
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3
+    # running from inside the deployment folder (its synced copy) proves nothing
+    r.source_dir = ROOT + "/files"
+    assert "isn't available" in R.source_mismatches({"files/x": "FILE"}, r.check_source(r._dep))[0]
+
+
+def test_si_seq_only_change_is_resealed_without_confirmation():
+    r, w, tables, fs = _sealed_runner()
+    _redeploy(fs, seq=8)                                                        # same content, seq moved
+    assert r.inventory_status(r._dep)[0] == "seq_only"
+    r.reseal_inventory(r._dep, "deployed again with identical content")         # no checksum needed
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 8
+    # and uninstall's consistency check accepts it as unchanged content
+    assert R.inventory_change(r.generation_record(r._dep)["bundle_inventory"],
+                              R.inventory_from({**DEPLOY_DOC, "seq": 9}))[0] == "seq_only"
+
+
+def test_si_preflight_shows_every_entry_of_the_change():
+    names = [f"docs/n{i}.md" for i in range(8)]                                 # more than five
+    r, w, tables, fs = _preflight_runner("audit")
+    r.source_dir = _source(extra_files=names)
     fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
     r.generation(r._dep, create=True)
-    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps({**DEPLOY_DOC, "seq": 9})
-    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": [], "inventory": "redeploy"}
+    _redeploy(fs, files=names)
+    shown, logs = [], []
+    r.display, r.log = shown.extend, logs.append
+    rep = r.preflight()
+    assert rep["inventory"] == "redeploy" and not rep["blockers"]
+    assert sorted(x["path"] for x in shown) == sorted(f"files/{n}" for n in names)         # all 8, nothing cut
+    assert all(x["change"] == "added" for x in shown)
+    assert rep["proposed_inventory_sha"] == R.inventory_from(json.loads(fs.files[f"{ROOT}/state/deployment.json"]))[
+        "sha256"]
+    assert any(rep["proposed_inventory_sha"] in x for x in logs)
+    # the shell renders the same complete table
+    text = R.render_dicts([{"change": "added", "path": f"files/{n}", "sealed": "-", "live": "FILE"} for n in names])
+    assert all(f"files/{n}" in text for n in names)
+    # a foreign entry is shown as STOP in preflight, before anything can be confirmed
+    _redeploy(fs, files=names, notebooks=["src/notebooks/foreign.py"], seq=6)
+    r._endpoints = None
+    rep = r.preflight()
+    assert any(i == "bundle inventory" and "foreign" in d for _, i, d in rep["blockers"])
+
+
+def test_si_run_reseals_a_redeploy_only_after_confirmation():
+    """A legitimate Git-folder redeploy (a new notebook that is in the Git folder): re-sealed by a confirmed run."""
+    r, w, tables, fs = _sealed_runner(confirm="no", source=_source(extra_notebooks=["src/notebooks/new_step.py"]))
+    _redeploy(fs, notebooks=["src/notebooks/new_step.py"], seq=9)
+    sha = r.proposed_inventory(r._dep)["sha256"]
+    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": [], "inventory": "redeploy",
+                           "proposed_inventory_sha": sha}
+    asked = []
     assert isinstance(_exc(lambda: r.run()), R.NotConfirmed)
     assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3                  # not re-sealed
-    r.confirm = lambda text: True
+    r.confirm = lambda text: asked.append(text) or True
     r.run_job = lambda key, params: {"state": "SUCCESS", "run_id": 1, "url": "u", "error": ""}
     r.store = lambda dep=None: None
     r.personas = lambda st=None: {**IDENT, "groups": {}}
@@ -789,7 +911,9 @@ def test_si_run_reseals_a_redeploy_only_after_confirmation():
         r.run()
     finally:
         R.persona_jobs = orig
-    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 9
+    rec = r.generation_record(r._dep)
+    assert rec["bundle_inventory"]["seq"] == 9 and "files/src/notebooks/new_step" in rec["bundle_inventory"]["objects"]
+    assert sha in asked[0]                                                              # the confirmation names it
 
 
 def test_si_results_report_the_live_evidence_state():

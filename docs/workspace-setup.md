@@ -253,7 +253,12 @@ uninstall still removes those. You still need the Service Principal User role on
      When a deployment generation starts, the runner seals the bundle's inventory into the sealed generation record:
      every file the bundle deployed (exact path and type, from its `state/deployment.json`), its deployment ID and seq,
      the expected folders and a checksum. An authorized redeploy re-seals it: `./lab install`, or a `run` you confirmed
-     after preflight showed *re-seal* with the added and removed entries. A changed `deployment.json` with the same ID
+     after preflight showed *re-seal*. Preflight lists **every** added, removed and changed entry (a full table, never
+     cut short) and the checksum of exactly that inventory; the confirmation is bound to that checksum, and if
+     `deployment.json` changed in between, the re-seal stops and asks you to run preflight again. Every synced entry
+     must also exist in the bundle source the runner runs from (your checkout or Git folder: same path, same notebook
+     or file type); an entry without one is refused even when confirmed, for `./lab install` too. A redeploy whose
+     content is identical (only the bundle's seq moved) is re-sealed without asking. A changed `deployment.json` with the same ID
      and seq is an unexplained change: preflight shows STOP and uninstall deletes nothing. Uninstall uses only the
      sealed inventory; the live `deployment.json` is just a consistency check (any difference: manual review, nothing
      deleted). Before the first deletion the inventory is copied into the uninstall checkpoint (deployment folder and
