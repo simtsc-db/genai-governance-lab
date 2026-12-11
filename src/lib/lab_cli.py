@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 
-from checks import lab_names  # noqa: E402
+from checks import first_line, lab_names  # noqa: E402
 from runner import (TARGETS, ConfigError, NotConfirmed, Runner, Stop, dashboard_title, parse_config,  # noqa: E402
                     pick_warehouse, render_table, rows_csv)
 
@@ -229,6 +229,12 @@ def install(args, root: str, run=subprocess.run) -> int:
         print("$ " + " ".join(cmd))
         if run(cmd, cwd=root).returncode != 0:
             raise Stop(f"`{' '.join(cmd[:3])}` failed (output above); nothing else was done")
+    # An authorized redeploy: re-seal the deployment's inventory (only if a generation exists; same ID and seq with
+    # other content is refused). A failure here never undoes the deploy: run's preflight shows the state.
+    try:
+        print("bundle inventory: " + Runner(w, None, config_for("preflight", target, s)).reseal_after_install())
+    except Exception as e:  # noqa: BLE001 - the deploy itself succeeded; run's preflight reports the inventory
+        print(f"bundle inventory: not re-sealed ({first_line(e, 200)}); ./lab run will ask before re-sealing")
     print("installed. Next: ./lab run   (it shows what it will do and asks before changing anything)")
     return 0
 

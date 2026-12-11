@@ -108,7 +108,9 @@ or exclude the lab's `prefix` from the sync.
 one, prints a preview of what the deploy creates (target, workspace, user, catalog and schemas, every job, the model
 service, the files) and asks for confirmation (non-interactive: `--yes` is required). Only then does it save the
 settings and run `databricks bundle validate --strict` and `databricks bundle deploy` for that target. Run it again to
-redeploy (for example after pulling a new version).
+redeploy (for example after pulling a new version); a redeploy through `./lab install` re-seals the deployment's
+inventory (see [Uninstall](#uninstall)). After a Git-folder redeploy, the next `run` shows *re-seal* in its preflight
+and re-seals only once you confirm.
 
 **Git folder.** Workspace > your user folder > **Create > Git folder**, paste the repository URL, check out the branch
 (your Git credentials need read access: Settings > Linked accounts). Optionally edit the `catalog` / `prefix` defaults
@@ -247,11 +249,18 @@ uninstall still removes those. You still need the Service Principal User role on
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
      and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively, and where an
-     object sits is never taken as proof of ownership. An object is deleted only if a record names it: the files the
-     bundle deployed (exact path and type from the bundle's own `state/deployment.json`, and only if that record is the
-     one this deployment generation saw when it started), the bundle's state files by name, the runner's own records,
-     and the dashboards the bundle state or the runner recorded (ID and path). Folders are removed only if they are on
-     the expected path list and empty by then. Anything else (a file under `state/` or `artifacts/` the bundle didn't
+     object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
+     When a deployment generation starts, the runner seals the bundle's inventory into the sealed generation record:
+     every file the bundle deployed (exact path and type, from its `state/deployment.json`), its deployment ID and seq,
+     the expected folders and a checksum. An authorized redeploy re-seals it: `./lab install`, or a `run` you confirmed
+     after preflight showed *re-seal* with the added and removed entries. A changed `deployment.json` with the same ID
+     and seq is an unexplained change: preflight shows STOP and uninstall deletes nothing. Uninstall uses only the
+     sealed inventory; the live `deployment.json` is just a consistency check (any difference: manual review, nothing
+     deleted). Before the first deletion the inventory is copied into the uninstall checkpoint (deployment folder and
+     home folder), and a resumed uninstall uses that copy, so it can still finish after `deployment.json` itself was
+     deleted. The bundle's and the runner's own record files are deleted last. Besides the inventory, only the
+     runner's own records and the recorded dashboards (ID and path) are deleted; folders only if they are on the
+     sealed folder list and empty by then. Anything else (a file under `state/` or `artifacts/` the bundle didn't
      record, an extra folder, a same-name dashboard the lab has no record of, a file of an earlier lab version) is
      listed for manual review: nothing in the folder is deleted and uninstall stops; run it again once you removed or
      moved those items. The Git folder is not touched.

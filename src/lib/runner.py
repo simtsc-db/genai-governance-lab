@@ -966,7 +966,65 @@ def deployed_objects(doc) -> dict:
     return out
 
 
-def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict) -> tuple:
+def inventory_from(doc) -> dict | None:
+    """The validated inventory of a bundle deployment record: deployment ID, seq, {path: type}, the expected folders and
+    a sha256 over all of it. None if doc isn't a readable deployment record."""
+    objects = deployed_objects(doc)
+    if not objects:
+        return None
+    dirs = set(EXPECTED_DIRS)
+    for rel in list(objects) + [f"runner/{n}" for n in RUNNER_FILES]:
+        parts = rel.split("/")[:-1]
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    inv = {"deployment_id": str(doc.get("id")), "seq": doc.get("seq"), "objects": objects, "dirs": sorted(dirs)}
+    inv["sha256"] = inventory_sha(inv)
+    return inv
+
+
+def inventory_sha(inv: dict) -> str:
+    body = {k: inv.get(k) for k in ("deployment_id", "seq", "objects", "dirs")}
+    return sha256(json.dumps(body, sort_keys=True, default=str))
+
+
+def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
+    """Compare the sealed inventory with the live deployment record.
+    -> ('ok' | 'unsealed' | 'missing' | 'redeploy' | 'tampered', detail)
+    redeploy  the bundle deployed again (deployment ID or seq moved): re-sealed only by an authorized install or a
+              confirmed run; tampered: same ID and seq but other content (an unexplained change: fail closed)."""
+    if sealed and inventory_sha(sealed) != sealed.get("sha256"):
+        return "tampered", "the sealed inventory doesn't match its own checksum"
+    if live is None:
+        return ("missing", "the bundle's deployment record (state/deployment.json) is missing or unreadable")
+    if not sealed:
+        return "unsealed", f"no inventory sealed yet ({len(live['objects'])} recorded objects)"
+    if live["sha256"] == sealed["sha256"]:
+        return "ok", f"matches the sealed inventory ({len(sealed['objects'])} objects)"
+    added = sorted(set(live["objects"]) - set(sealed["objects"]))
+    removed = sorted(set(sealed["objects"]) - set(live["objects"]))
+    changed = sorted(k for k in set(live["objects"]) & set(sealed["objects"])
+                     if live["objects"][k] != sealed["objects"][k])
+    diff = (f"+{len(added)} {added[:5]}, -{len(removed)} {removed[:5]}, changed {changed[:5]}")
+    if (live["deployment_id"], live.get("seq")) == (sealed["deployment_id"], sealed.get("seq")):
+        return "tampered", f"same deployment ID and seq as the sealed inventory, but other content: {diff}"
+    return "redeploy", (f"deployed again (ID {sealed['deployment_id']} seq {sealed.get('seq')} -> "
+                        f"{live['deployment_id']} seq {live.get('seq')}): {diff}")
+
+
+def delete_order(item: tuple) -> tuple:
+    """Files first; the bundle's state files after them (deployment.json last of those); the runner's own records
+    after that (generation.json last); then folders deepest first, the root last."""
+    path, otype = item
+    if otype == "DIRECTORY":
+        return (9, -path.count("/"), path)
+    base = posixpath.basename(path)
+    if "/state/" in path:
+        return (5 if base == "deployment.json" else 4, 0, path)
+    if "/runner/" in path:
+        return (7 if base == "generation.json" else 6, 0, path)
+    return (1, 0, path)
+
+
+def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict, dirs=None) -> tuple:
     """Decide every object in a deployment folder BEFORE anything is deleted. Location is never ownership: an object
     is deleted only if a record names it.
     objs        [(workspace path, object type, resource_id)] of everything under root, recursively
@@ -979,11 +1037,12 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict) ->
     root = ws_path(root).rstrip("/")
     owned = dict(recorded)
     owned.update({f"runner/{n}": "FILE" for n in RUNNER_FILES})
-    want_dirs = set(EXPECTED_DIRS)
+    want_dirs = set(EXPECTED_DIRS) if dirs is None else set(dirs)
     for rel in list(owned) + [r for r in dashboards.values() if r]:
         parts = rel.split("/")[:-1]
-        want_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-    files, dirs, manual = [], [], []
+        if dirs is None or rel.startswith("runner/"):
+            want_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    files, dirs_, manual = [], [], []
     for path, otype, rid in objs:
         path = ws_path(str(path)).rstrip("/")
         otype = str(otype or "")
@@ -993,7 +1052,7 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict) ->
         rel = path[len(root) + 1:]
         if otype == "DIRECTORY":
             if rel in want_dirs:
-                dirs.append(path)
+                dirs_.append(path)
             else:
                 manual.append(f"{path} (folder): not on the lab's expected paths")
         elif otype == "DASHBOARD":
@@ -1007,8 +1066,8 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict) ->
         else:
             manual.append(f"{path} ({otype or 'unknown type'}): not recorded as deployed by the lab"
                           + (f" (recorded as {owned[rel]})" if rel in owned else ""))
-    dirs = sorted(set(dirs), key=lambda d: (-d.count("/"), d))
-    return files + [(d, "DIRECTORY") for d in dirs] + [(root, "DIRECTORY")], manual
+    out = sorted(files, key=delete_order) + sorted(((d, "DIRECTORY") for d in set(dirs_)), key=delete_order)
+    return out + [(root, "DIRECTORY")], manual
 
 
 def dashboard_title(prefix: str, target: str) -> str:
@@ -1518,9 +1577,11 @@ class Runner:
         if not create:
             return None
         gen = new_generation_id()
-        bundle_doc = self.deployment_record(dep.root) or {}
+        inventory = inventory_from(self.deployment_record(dep.root))
         self.write_text(p, seal({"generation": gen, "deployment_key": key, "audit_job": dep.jobs.get("lab_audit"),
-                                 "bundle_deployment_id": str(bundle_doc.get("id") or "") or None,
+                                 "bundle_inventory": inventory,
+                                 "inventory_history": [{"sealed": (inventory or {}).get("sha256"), "why": "generation start",
+                                                        "at": str(now())}],
                                  "created_by": self.me.user_name, "created_at": str(now()), "actions": []}))
         back = self._read_optional(p, "generation record")
         if back is None or unseal(back, f"generation record {p}").get("generation") != gen:
@@ -1806,6 +1867,18 @@ class Runner:
                 add(ST_STOP if why else ST_RUN, "warehouse access",
                     f"{why}: pick a warehouse you manage (warehouse_id), or ask its owner" if why else
                     f"CAN_USE on {self._wh[0]} for the persona groups (added only where absent; removed by uninstall)")
+        if dep is not None and gen:
+            try:
+                ist, idetail, _ = self.inventory_status(dep)
+            except Stop as e:
+                ist, idetail = "missing", str(e)
+            rep["inventory"] = ist
+            if ist == "tampered":
+                add(ST_STOP, "bundle inventory", f"{idetail}: an unexplained change; inspect the deployment folder")
+            elif ist in ("redeploy", "unsealed"):
+                add(ST_RUN, "bundle inventory", f"re-seal after confirmation: {idetail}")
+            elif ist == "missing":
+                add(ST_MANUAL, "bundle inventory", f"{idetail}: uninstall will leave the deployment folder for review")
         if dep is not None:
             try:
                 act, x = self.dashboard_state(dep, gen)
@@ -2353,6 +2426,8 @@ class Runner:
             ident = self.personas(st)
         self.generation(dep)              # verify an existing record is bound to this deployment
         self.generation(dep, create=True)
+        if pf.get("inventory") in ("redeploy", "unsealed"):
+            self.reseal_inventory(dep, "redeploy confirmed with run")
         before = self.generation_record(dep) or {}
         if not resume_id:
             resume_id = self.resume_point(dep)[0] or ""
@@ -2439,17 +2514,45 @@ class Runner:
         except ValueError:
             return None
 
-    def folder_records(self, root: str, gen_rec: dict, cp_dashboard: dict | None, bundle_dashboards) -> tuple:
-        """(recorded objects, recorded dashboards) for folder_decisions. The bundle's deployment record counts only
-        if it is the one this generation recorded when it started (same deployment ID)."""
-        doc = self.deployment_record(root)
-        want = (gen_rec or {}).get("bundle_deployment_id")
-        recorded = deployed_objects(doc) if doc and want and str(doc.get("id")) == str(want) else {}
+    def live_inventory(self, root: str) -> dict | None:
+        return inventory_from(self.deployment_record(root))
+
+    def inventory_status(self, dep: Deployment, gen_rec: dict | None = None) -> tuple:
+        """(state, detail, live inventory): the sealed inventory of this generation vs the live deployment record."""
+        rec = gen_rec if gen_rec is not None else (self.generation_record(dep) or {})
+        live = self.live_inventory(dep.root)
+        state, detail = inventory_change(rec.get("bundle_inventory"), live)
+        return state, detail, live
+
+    def reseal_inventory(self, dep: Deployment, why: str) -> dict | None:
+        """Seal the live deployment record's inventory into the generation record (an authorized redeploy: through
+        ./lab install, or confirmed by `run`). Same ID and seq with other content is never re-sealed."""
+        state, detail, live = self.inventory_status(dep)
+        if state == "tampered":
+            raise Stop(f"bundle inventory: {detail}. Not re-sealed: inspect the deployment folder")
+        if state in ("ok", "missing"):
+            return live
+        self.update_generation(dep, lambda r: (r.__setitem__("bundle_inventory", live), r.setdefault(
+            "inventory_history", []).append({"sealed": live["sha256"], "why": why, "change": detail,
+                                             "by": self.me.user_name, "at": str(now())})))
+        self.log(f"bundle inventory re-sealed ({why}): {detail}")
+        return live
+
+    def reseal_after_install(self) -> str:
+        """Called by ./lab install after a successful deploy: re-seal this deployment's inventory if a generation
+        exists (the first runner action seals it otherwise)."""
+        dep = self.deployment()
+        if not self.generation(dep):
+            return "no generation yet: the first ./lab run seals the inventory"
+        live = self.reseal_inventory(dep, "./lab install")
+        return f"inventory sealed ({len((live or {}).get('objects') or {})} objects)"
+
+    def recorded_dashboards(self, cp_dashboard: dict | None, gen_rec: dict | None, bundle_dashboards) -> dict:
         dash = {str(x): None for x in (bundle_dashboards or [])}
         d = cp_dashboard or (gen_rec or {}).get("dashboard") or {}
         if d.get("id"):
             dash[str(d["id"])] = f"{d.get('title')}.lvdash.json" if d.get("title") else None
-        return recorded, dash
+        return dash
 
     def _ls(self, folder: str) -> list:
         try:
@@ -2663,9 +2766,13 @@ class Runner:
         idx = self.manual_steps_index()
         if idx:
             self.log("Manual steps (docs/manual-steps.md): " + "; ".join(f"{m} {c}" for m, c, _ in idx))
-        sched = (self.generation_record(dep) or {}).get("evidence_schedule")
-        if sched:
-            self.log(f"evidence run scheduled for {sched.get('at')} UTC (suite {sched.get('suite')})")
+        sched = (self.generation_record(dep) or {}).get("evidence_schedule") or {}
+        if dep.mode == "demo" and dep.jobs.get("lab_evidence"):
+            # What the job will actually do, read now: the recorded suite alone can be stale (for example when a
+            # later suite set the parameters but its schedule was rejected).
+            s["evidence"] = self.live_evidence_state(int(dep.jobs["lab_evidence"]), sched)
+            self.log(f"evidence (live): {s['evidence']}" + (f"; last verified schedule: {sched.get('at')} UTC for "
+                                                            f"suite {sched.get('suite')}" if sched else ""))
         s["dashboard"] = self.dashboard_url(dep)
         if s["dashboard"]:
             self.log(f"dashboard: {s['dashboard']}")
@@ -2874,8 +2981,13 @@ class Runner:
             if gen_rec.get("evidence_schedule"):
                 report["evidence_schedule"] = f"removed first: {gen_rec['evidence_schedule'].get('at')} UTC"
             try:
-                recorded, dash = self.folder_records(dep.root, gen_rec, None, (dep.dashboards or {}).values())
-                _, keep = folder_decisions(self._walk(dep.root), dep.root, recorded, dash)
+                sealed = gen_rec.get("bundle_inventory") or {}
+                ist, idetail, _ = self.inventory_status(dep, gen_rec)
+                dash = self.recorded_dashboards(None, gen_rec, (dep.dashboards or {}).values())
+                _, keep = folder_decisions(self._walk(dep.root), dep.root, sealed.get("objects") or {}, dash,
+                                           sealed.get("dirs"))
+                if ist != "ok":
+                    keep = [f"bundle inventory: {idetail}"] + keep
                 report["deployment_folder"] = ("everything in it is the lab's: removed last" if not keep else
                                                {"kept for manual review (uninstall stops before the folder)": keep})
             except Stop as e:
@@ -2887,7 +2999,7 @@ class Runner:
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": self.bundle_resources(dep, gen_rec),
-                    "dashboard": gen_rec.get("dashboard"), "bundle_deployment_id": gen_rec.get("bundle_deployment_id")}
+                    "dashboard": gen_rec.get("dashboard"), "bundle_inventory": gen_rec.get("bundle_inventory")}
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -3263,13 +3375,13 @@ class Runner:
                 raise
             if getattr(info.object_type, "value", str(info.object_type)) != "DIRECTORY":
                 raise Stop(f"refusing to delete {rid}: it is a {info.object_type}, not the bundle's own folder")
-            # Never a recursive delete: every object in the folder must be provably the lab's first; then each is
-            # deleted on its own and the folders bottom-up (a folder delete fails if anything appeared meanwhile).
-            gen_rec = {"bundle_deployment_id": cp.get("bundle_deployment_id")}
-            recorded, dashboards = self.folder_records(rid, gen_rec, cp.get("dashboard"),
-                                                       ((cp.get("deployment") or {}).get("dashboards") or {}).values())
+            # Never a recursive delete, and only the SEALED inventory proves ownership: every object must be in it;
+            # each is deleted on its own (the bundle's and runner's record files last), then the folders bottom-up.
+            fi = self.folder_inventory(rid, cp)
+            dashboards = self.recorded_dashboards(cp.get("dashboard"), None,
+                                                  ((cp.get("deployment") or {}).get("dashboards") or {}).values())
             objs = self._walk(root)
-            delete, manual = folder_decisions(objs, root, recorded, dashboards)
+            delete, manual = folder_decisions(objs, root, fi["objects"], dashboards, fi["dirs"])
             if manual:
                 raise Stop(f"the deployment folder {rid} holds content the lab can't prove it created; nothing in it "
                            "was deleted and it is kept (manual review). Remove or move these by hand, then run "
@@ -3281,6 +3393,40 @@ class Runner:
                     if not (is_not_found(e) or self._absent(lambda p=path: self.w.workspace.get_status(p))):
                         raise Stop(f"couldn't delete {path} ({first_line(e, 150)}): uninstall again to resume")
             self._gone(lambda: self.w.workspace.get_status(root), f"folder {rid}")
+
+    def folder_inventory(self, rid: str, cp: dict) -> dict:
+        """The inventory the folder cleanup may use. First time: the generation's SEALED inventory (copied into the
+        checkpoint when uninstall started), only if the live deployment record still matches it exactly; it is then
+        persisted in the checkpoint BEFORE anything is deleted. On resume: that checkpoint copy (sealed checkpoint),
+        checked against the generation record while it still exists and against the live deployment record if it is
+        still there; never re-derived from a possibly half-deleted folder."""
+        dep = Deployment(**cp["deployment"])
+        fi = cp.get("folder_inventory")
+        if fi:
+            if inventory_sha(fi) != fi.get("sha256"):
+                raise Stop("the folder inventory in the uninstall checkpoint doesn't match its checksum: manual review")
+            rec = None
+            try:
+                rec = self.generation_record(dep)
+            except Stop:
+                rec = None
+            if rec and rec.get("generation") == cp.get("generation") and \
+                    (rec.get("bundle_inventory") or {}).get("sha256") != fi["sha256"]:
+                raise Stop("the generation record's sealed inventory changed during uninstall: manual review")
+            live = self.live_inventory(rid)
+            if live is not None and live["sha256"] != fi["sha256"]:
+                raise Stop("the bundle's deployment record changed during uninstall "
+                           f"({inventory_change(fi, live)[1]}): manual review, nothing more deleted")
+            return fi
+        sealed = cp.get("bundle_inventory")
+        state, detail = inventory_change(sealed, self.live_inventory(rid))
+        if state != "ok":
+            raise Stop(f"bundle inventory: {detail}. The deployment folder {rid} is kept and nothing in it was deleted "
+                       "(manual review; a redeploy is re-sealed by ./lab install or a confirmed run)")
+        cp["folder_inventory"] = {**sealed, "verified_against": "sealed generation record and live deployment record",
+                                  "at": str(now())}
+        self.save_checkpoint(cp, dep)               # persisted (home folder too) before the first deletion
+        return cp["folder_inventory"]
 
 
 def _fuse(path: str, root: str = "/Workspace") -> str:

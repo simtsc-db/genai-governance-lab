@@ -639,53 +639,175 @@ def test_si_folder_reviewer_reproductions_are_kept_for_manual_review():
     assert len(manual) == 7 and all("state/" in m or "files/" in m for m in manual)       # files and their folders
 
 
-def _folder_runner(extra=(), deploy_doc=DEPLOY_DOC, gen_dep_id="dep-1"):
-    r, w, tables, fs, _ = make()
-    if deploy_doc is not None:
-        fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(deploy_doc)
-    listing = {}
-    for path, t, rid in _folder(extra):
-        listing.setdefault(path.rsplit("/", 1)[0], []).append(NS(path=path, object_type=NS(value=t),
-                                                                  resource_id=rid))
-    gone, deleted = set(), []
+class _Folder:
+    """Workspace fake for one deployment folder: list / get_status / delete, with an optional transient failure."""
 
-    def delete(p, **kw):
-        deleted.append((p, kw))
-        gone.add(p)
-    w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)) if p in gone
-                     else NS(object_type=NS(value="DIRECTORY")),
-                     list=lambda p: [] if p in gone else listing.get(p, []), delete=delete)
-    cp = {"dashboard": {"id": "d1", "title": TITLE}, "deployment": {"dashboards": {}},
-          "bundle_deployment_id": gen_dep_id}
-    return r, cp, deleted
+    def __init__(self, objs, fs, fail_after=None):
+        self.listing, self.gone, self.deleted, self.fs, self.fail_after = {}, set(), [], fs, fail_after
+        for path, t, rid in objs:
+            self.listing.setdefault(path.rsplit("/", 1)[0], []).append(NS(path=path, object_type=NS(value=t),
+                                                                           resource_id=rid))
+
+    def list(self, p):
+        p = R.ws_path(p)
+        return [] if p in self.gone else [o for o in self.listing.get(p, []) if o.path not in self.gone]
+
+    def get_status(self, p):
+        if R.ws_path(p) in self.gone:
+            raise NotFound(p)
+        return NS(object_type=NS(value="DIRECTORY"))
+
+    def delete(self, p, **kw):
+        if self.fail_after is not None and len(self.deleted) == self.fail_after:
+            self.fail_after = None
+            raise RuntimeError("TEMPORARILY_UNAVAILABLE")                     # a transient failure, once
+        self.deleted.append((p, kw))
+        self.gone.add(p)
+        self.fs.files.pop("/Workspace" + p, None)                             # the file itself is gone too
+
+
+def _folder_runner(extra=(), live_doc=DEPLOY_DOC, sealed_doc=DEPLOY_DOC, fail_after=None):
+    """A runner whose generation sealed `sealed_doc`'s inventory; the live state/deployment.json is `live_doc`."""
+    r, w, tables, fs, _ = make()
+    if sealed_doc is not None:
+        fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(sealed_doc)
+    gen = r.generation(r._dep, create=True)
+    if live_doc is None:
+        fs.files.pop(f"{ROOT}/state/deployment.json", None)
+    else:
+        fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(live_doc)
+    wsf = _Folder(_folder(extra), fs, fail_after)
+    w.workspace = wsf
+    rec = r.generation_record(r._dep)
+    cp = {"dashboard": {"id": "d1", "title": TITLE}, "deployment": r._dep.as_dict(), "generation": gen,
+          "binding": r.binding(), "phases": {}, "bundle_inventory": rec["bundle_inventory"]}
+    return r, cp, wsf, fs
 
 
 def test_si_folder_destroy_deletes_nothing_when_anything_is_unproven():
     for extra in ([(f"{WS_ROOT}/state/unowned.txt", "FILE", None)],
                   [(f"{WS_ROOT}/artifacts/private-notebook", "NOTEBOOK", None)],
                   [(f"{WS_ROOT}/files/unowned-empty-folder", "DIRECTORY", None)]):
-        r, cp, deleted = _folder_runner(extra)
+        r, cp, wsf, _ = _folder_runner(extra)
         msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
-        assert extra[0][0] in msg and "kept" in msg and not deleted, (extra, deleted)
-    # the bundle record belongs to another deployment (not this generation's): nothing synced is provable
-    r, cp, deleted = _folder_runner(gen_dep_id="dep-OTHER")
-    assert "not recorded" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not deleted
-    r, cp, deleted = _folder_runner(deploy_doc=None)
-    assert "not recorded" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not deleted
+        assert extra[0][0] in msg and "kept" in msg and not wsf.deleted, (extra, wsf.deleted)
+    # nothing sealed (the generation started without a readable deployment record): nothing provable
+    r, cp, wsf, _ = _folder_runner(sealed_doc=None)
+    assert "no inventory sealed" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None)) and not wsf.deleted
+
+
+def test_si_folder_tampered_deployment_record_with_the_same_id_deletes_nothing():
+    """Reviewer reproduction: a same-ID deployment.json with an added foreign notebook entry (and the notebook)."""
+    tampered = {**DEPLOY_DOC, "files": DEPLOY_DOC["files"] + [{"local_path": "src/notebooks/foreign.py",
+                                                               "is_notebook": True}]}
+    r, cp, wsf, _ = _folder_runner([(f"{WS_ROOT}/files/src/notebooks/foreign", "NOTEBOOK", None)], live_doc=tampered)
+    msg = raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
+    assert "same deployment ID and seq" in msg and "foreign" in msg and not wsf.deleted
+    assert "folder_inventory" not in cp                                       # nothing persisted, nothing deleted
+    assert "Not re-sealed" in raises(lambda: r.reseal_inventory(r._dep, "test"))      # never re-sealed
+    assert r.inventory_status(r._dep)[0] == "tampered"                                # preflight: STOP
+
+
+def test_si_folder_resume_after_a_transient_failure_uses_the_checkpoint_copy():
+    """Reviewer reproduction: a failure after state/deployment.json was deleted; the retry must still finish with only
+    recorded content (the live record is gone, the checkpoint copy is used)."""
+    order = [p for p, _ in R.folder_decisions(_folder(), ROOT, RECORDED, DASH)[0]]
+    i_doc = order.index(f"{WS_ROOT}/state/deployment.json")
+    r, cp, wsf, fs = _folder_runner(fail_after=i_doc + 1)                    # fails right after deployment.json
+    assert "uninstall again to resume" in raises(lambda: r._destroy("bundle_folder", ROOT, cp, None))
+    assert (f"{WS_ROOT}/state/deployment.json", {}) in wsf.deleted and f"{ROOT}/state/deployment.json" not in fs.files
+    assert cp["folder_inventory"]["sha256"] == cp["bundle_inventory"]["sha256"]        # persisted before deleting
+    home = [p for p in fs.files if "teardown-checkpoint-" in p]
+    assert home and R.unseal(fs.files[home[0]], "cp")["folder_inventory"]["sha256"] == cp["bundle_inventory"]["sha256"]
+    cp2 = R.unseal(fs.files[home[0]], "cp")                                  # the resume uses the home-folder copy
+    bad = {**cp2, "folder_inventory": {**cp2["folder_inventory"], "objects": {"files/x": "FILE"}}}
+    assert "checksum" in raises(lambda: r._destroy("bundle_folder", ROOT, bad, None))   # a tampered copy: refused
+    r._destroy("bundle_folder", ROOT, cp2, None)
+    assert all(not kw for _, kw in wsf.deleted) and wsf.deleted[-1][0] == WS_ROOT
+    assert {p for p, _ in wsf.deleted} == {ws for ws, _, _ in _folder()} | {WS_ROOT}
+    # a foreign object that appeared before the resume is still refused, and nothing more is deleted
+    r3, cp3, wsf3, fs3 = _folder_runner(fail_after=i_doc + 1)
+    raises(lambda: r3._destroy("bundle_folder", ROOT, cp3, None))
+    wsf3.listing[WS_ROOT].append(NS(path=f"{WS_ROOT}/added.txt", object_type=NS(value="FILE"), resource_id=None))
+    n = len(wsf3.deleted)
+    assert "added.txt" in raises(lambda: r3._destroy("bundle_folder", ROOT, cp3, None)) and len(wsf3.deleted) == n
+
+
+def test_si_record_files_are_deleted_last():
+    order = R.folder_decisions(_folder(), ROOT, RECORDED, DASH)[0]
+    files = [p for p, t in order if t != "DIRECTORY"]
+    assert files[-1].endswith("runner/generation.json")
+    assert files.index(f"{WS_ROOT}/state/deployment.json") > files.index(f"{WS_ROOT}/state/terraform.tfstate")
+    assert files.index(f"{WS_ROOT}/state/deployment.json") > files.index(f"{WS_ROOT}/files/databricks.yml")
+    assert files.index(f"{WS_ROOT}/runner/generation.json") > files.index(f"{WS_ROOT}/state/deployment.json")
 
 
 def test_si_folder_destroy_positive_case_is_never_recursive():
-    r, cp, deleted = _folder_runner()
+    r, cp, wsf, _ = _folder_runner()
     r._destroy("bundle_folder", ROOT, cp, None)
-    assert deleted and all(not kw for _, kw in deleted) and deleted[-1][0] == WS_ROOT
-    assert {p for p, _ in deleted} == {ws for ws, _, _ in _folder()} | {WS_ROOT}
+    assert wsf.deleted and all(not kw for _, kw in wsf.deleted) and wsf.deleted[-1][0] == WS_ROOT
+    assert {p for p, _ in wsf.deleted} == {ws for ws, _, _ in _folder()} | {WS_ROOT}
 
 
-def test_si_generation_records_the_bundle_deployment_id():
+def test_si_generation_seals_the_inventory_and_an_authorized_redeploy_reseals():
     r, w, tables, fs, _ = make(action="run")
     fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
     r.generation(r._dep, create=True)
-    assert r.generation_record(r._dep)["bundle_deployment_id"] == "dep-1"
+    inv = r.generation_record(r._dep)["bundle_inventory"]
+    assert inv["deployment_id"] == "dep-1" and inv["objects"] == RECORDED and inv["sha256"] == R.inventory_sha(inv)
+    assert "files/src/notebooks" in inv["dirs"] and "artifacts/.internal" in inv["dirs"]
+    assert r.inventory_status(r._dep)[0] == "ok"
+    redeploy = {**DEPLOY_DOC, "seq": 4, "files": DEPLOY_DOC["files"] + [{"local_path": "docs/new.md",
+                                                                         "is_notebook": False}]}
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(redeploy)
+    st, detail, _ = r.inventory_status(r._dep)
+    assert st == "redeploy" and "docs/new.md" in detail
+    assert r.reseal_after_install().startswith("inventory sealed")              # the authorized path: ./lab install
+    rec = r.generation_record(r._dep)
+    assert "files/docs/new.md" in rec["bundle_inventory"]["objects"]
+    assert rec["inventory_history"][-1]["why"] == "./lab install" and r.inventory_status(r._dep)[0] == "ok"
+
+
+def test_si_run_reseals_a_redeploy_only_after_confirmation():
+    r, w, tables, fs, _ = make(action="run", confirm="no")
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(DEPLOY_DOC)
+    r.generation(r._dep, create=True)
+    fs.files[f"{ROOT}/state/deployment.json"] = json.dumps({**DEPLOY_DOC, "seq": 9})
+    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": [], "inventory": "redeploy"}
+    assert isinstance(_exc(lambda: r.run()), R.NotConfirmed)
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3                  # not re-sealed
+    r.confirm = lambda text: True
+    r.run_job = lambda key, params: {"state": "SUCCESS", "run_id": 1, "url": "u", "error": ""}
+    r.store = lambda dep=None: None
+    r.personas = lambda st=None: {**IDENT, "groups": {}}
+    r.grant_source_read = lambda apps, st: []
+    r.grant_warehouse_use = lambda groups, st: []
+    r.ensure_run_as = lambda jid, app, p: "bound"
+    r.deployed_param_default = lambda key, param: ""
+    R.persona_jobs, orig = (lambda w_, dep: {p: i for i, p in enumerate(R.PERSONAS)}), R.persona_jobs
+    try:
+        r.run()
+    finally:
+        R.persona_jobs = orig
+    assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 9
+
+
+def test_si_results_report_the_live_evidence_state():
+    r, w, tables, fs, _ = make(action="results")
+    r._dep.jobs["lab_evidence"] = "8"
+    r.generation(r._dep, create=True)
+    r.update_generation(r._dep, lambda rec: rec.__setitem__("evidence_schedule", {
+        "suite": "suite-a", "at": "2026-12-12T07:00:00+00:00", "cron": "0 0 7 12 12 ? 2026"}))
+    # suite-b set the parameters, its schedule was rejected: the live job still has suite-a's schedule
+    w.jobs = NS(get=lambda jid: NS(settings=NS(
+        schedule=NS(quartz_cron_expression="0 0 7 12 12 ? 2026"),
+        parameters=[NS(name="evidence_run_id", default="suite-b")])))
+    r.result_rows = lambda: [{"test_id": "O-01", "persona": "admin", "status": "PENDING", "suite_run_id": "suite-b"}]
+    logs = []
+    r.log = logs.append
+    out = r.results()
+    assert "collects evidence for suite-b" in out["evidence"]
+    assert any("evidence (live)" in x and "suite-b" in x and "suite-a" in x for x in logs)
 
 
 def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
