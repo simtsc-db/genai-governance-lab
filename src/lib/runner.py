@@ -1087,6 +1087,23 @@ def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
 NOTEBOOK_HEADERS = ("# Databricks notebook source", "-- Databricks notebook source", "// Databricks notebook source")
 
 
+def workspace_kind(w, source_dir: str, rel: str) -> str | None:
+    """'NOTEBOOK' | 'FILE' for an object of a bundle source inside the workspace (a Git folder), from the Workspace
+    API's object type, None if there is none. Through the /Workspace FUSE view a Git folder lists a notebook without
+    its extension, and reading it fails (Errno 95, seen live), so the file-based check can't classify it. A synced
+    .lvdash.json is listed as a DASHBOARD there; the bundle records it as a file."""
+    path = ws_path(posixpath.join(source_dir.rstrip("/"), rel))
+    try:
+        t = str(_v(getattr(w.workspace.get_status(path), "object_type", "")) or "")
+    except Exception:  # noqa: BLE001 - not found or unreadable: no counterpart (fail closed)
+        return None
+    if t == "NOTEBOOK":
+        return "NOTEBOOK"
+    if t == "FILE" or (t == "DASHBOARD" and rel.endswith(".lvdash.json")):
+        return "FILE"
+    return None
+
+
 def source_kind(source_dir: str, rel: str) -> str | None:
     """'NOTEBOOK' | 'FILE' for a file of the bundle source (the checkout or Git folder the runner runs from), None if
     there is none. A notebook is an .ipynb, or a source file whose first line is a Databricks notebook header."""
@@ -1103,11 +1120,12 @@ def source_kind(source_dir: str, rel: str) -> str | None:
     return "NOTEBOOK" if first in NOTEBOOK_HEADERS else "FILE"
 
 
-def source_mismatches(objects: dict, source_dir: str | None) -> list:
+def source_mismatches(objects: dict, source_dir: str | None, kind_of=None) -> list:
     """Every synced entry (files/...) of an inventory without a counterpart in the bundle source: same relative path,
     same notebook / file type. A notebook is synced without its extension, so its source is <path>.<ext> (or <path>
     itself where the Workspace shows notebooks without one). The bundle's own state files have no source."""
-    if not source_dir or not os.path.isfile(os.path.join(source_dir, "databricks.yml")):
+    kind_of = kind_of or (lambda rel: source_kind(source_dir, rel))
+    if not source_dir or kind_of("databricks.yml") != "FILE":
         return [f"the bundle source isn't available here ({source_dir}): no entry can be checked"]
     bad = []
     for rel, t in sorted(objects.items()):
@@ -1115,13 +1133,13 @@ def source_mismatches(objects: dict, source_dir: str | None) -> list:
             continue
         lp = rel[len("files/"):]
         if t == "NOTEBOOK":
-            ok = any(source_kind(source_dir, lp + ext) == "NOTEBOOK" for ext in NOTEBOOK_EXTS) or \
-                source_kind(source_dir, lp) == "NOTEBOOK"
+            ok = any(kind_of(lp + ext) == "NOTEBOOK" for ext in NOTEBOOK_EXTS) or \
+                kind_of(lp) == "NOTEBOOK"
         else:
-            ok = source_kind(source_dir, lp) == "FILE"
+            ok = kind_of(lp) == "FILE"
         if not ok:
-            have = source_kind(source_dir, lp) or next((source_kind(source_dir, lp + e) for e in NOTEBOOK_EXTS
-                                                        if source_kind(source_dir, lp + e)), None)
+            have = kind_of(lp) or next((kind_of(lp + e) for e in NOTEBOOK_EXTS
+                                                        if kind_of(lp + e)), None)
             bad.append(f"{rel} ({t}): " + (f"the source has it as a {have}" if have else "not in the bundle source"))
     return bad
 
@@ -2738,6 +2756,13 @@ class Runner:
         state, detail = inventory_change(rec.get("bundle_inventory"), live)
         return state, detail, live
 
+    def source_kind_of(self, source_dir: str | None):
+        """How the source-counterpart check classifies a path: the Workspace API for a source in the workspace
+        (Git folder), the file system for a local checkout."""
+        if source_dir and (source_dir.startswith("/Workspace/") or source_dir.startswith("/Users/")):
+            return lambda rel: workspace_kind(self.w, source_dir, rel)
+        return None
+
     def check_source(self, dep: Deployment) -> str | None:
         """The bundle source the runner runs from (Git folder or local checkout), for the source-counterpart check;
         None if the runner runs from inside the deployment folder (its synced copy proves nothing)."""
@@ -2749,7 +2774,7 @@ class Runner:
         """What a re-seal would seal now: {state, detail, live, delta (complete), refused (no source counterpart)}."""
         state, detail, live = self.inventory_status(dep)
         delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
-        refused = source_mismatches(live["objects"], self.check_source(dep)) if live and state in (
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep))) if live and state in (
             "redeploy", "unsealed", "seq_only") else []
         return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
                 "sha256": (live or {}).get("sha256")}
@@ -2780,7 +2805,7 @@ class Runner:
                            f"{live['sha256'][:12]}): nothing sealed. Run preflight again, review the complete list, "
                            "and confirm again")
         # every seal decision, seq-only included, re-checks the source counterparts
-        refused = source_mismatches(live["objects"], self.check_source(dep))
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)))
         if refused:
             raise Stop("bundle inventory not sealed: entries without a counterpart in the bundle source "
                        "(manual review):\n  " + "\n  ".join(refused))

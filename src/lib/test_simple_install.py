@@ -1478,7 +1478,7 @@ def test_si_live_evidence_state_wording():
 def _pending_setup(deny=True):
     """A lab deployment with one receipted service principal and one receipted group; the account refuses deleting
     service principals (deny=True), as a workspace admin sees it in some accounts (seen live)."""
-    from test_runner import PermissionDenied, _generation_lifecycle  # noqa: F401
+    from test_runner import PermissionDenied
     r, w, tables, fs, calls = make()
     live = {"501": {"id": "501", "displayName": "labtest-outsider", "applicationId": "app-501"},
             "601": {"id": "601", "displayName": "labtest_outsiders"}}
@@ -1582,3 +1582,40 @@ def test_si_unassign_refuses_a_workspace_identity_that_no_longer_matches():
     ws_sps["501"] = NS(id="501", display_name="renamed", application_id="app-501")
     msg = raises(lambda: r.teardown(apply=True))
     assert "no longer matches the receipt" in msg and "501" in ws_sps and not destroyed
+
+
+def _git_folder(objects):
+    """Workspace API fake for a Git folder: {repo-relative path: object type}; anything else is not found."""
+    root = "/Users/someone/labtestgf-genai-governance-lab"
+
+    def get_status(path):
+        rel = R.ws_path(path)[len(root) + 1:]
+        if rel not in objects:
+            raise NotFound(path)
+        return NS(object_type=NS(value=objects[rel]))
+    return NS(workspace=NS(get_status=get_status)), "/Workspace" + root
+
+
+def test_si_git_folder_notebooks_are_classified_through_the_workspace_api():
+    """Live finding: in a Git folder the /Workspace FUSE view lists a notebook without its extension and refuses to
+    read it (Errno 95), so every synced notebook was refused as 'not in the bundle source'."""
+    w, src = _git_folder({"databricks.yml": "FILE", "src/notebooks/20_audit_settings": "NOTEBOOK",
+                          "src/lib/checks.py": "FILE", "src/dashboards/results.lvdash.json": "DASHBOARD"})
+    kind_of = lambda rel: R.workspace_kind(w, src, rel)  # noqa: E731
+    objects = {"files/databricks.yml": "FILE", "files/src/notebooks/20_audit_settings": "NOTEBOOK",
+               "files/src/lib/checks.py": "FILE", "files/src/dashboards/results.lvdash.json": "FILE",
+               "state/deployment.json": "FILE"}
+    assert R.source_mismatches(objects, src, kind_of) == []
+    # fail closed: a foreign notebook, a type mismatch, a missing source
+    bad = R.source_mismatches({**objects, "files/src/notebooks/foreign": "NOTEBOOK",
+                               "files/src/lib/checks.py": "NOTEBOOK"}, src, kind_of)
+    assert any("foreign" in b and "not in the bundle source" in b for b in bad)
+    assert any("checks.py" in b and "as a FILE" in b for b in bad)
+    w2, src2 = _git_folder({"src/notebooks/20_audit_settings": "NOTEBOOK"})            # no databricks.yml
+    assert "isn't available" in R.source_mismatches(objects, src2, lambda rel: R.workspace_kind(w2, src2, rel))[0]
+    # the runner picks the Workspace API for a source in the workspace, the file system for a local checkout
+    r, *_ = make()
+    assert r.source_kind_of("/Workspace/Users/someone/repo") is not None and r.source_kind_of("/home/x/repo") is None
+    # a DASHBOARD that isn't a .lvdash.json, or any other object type, is no counterpart
+    w3, src3 = _git_folder({"databricks.yml": "FILE", "x": "DASHBOARD", "y": "DIRECTORY"})
+    assert R.workspace_kind(w3, src3, "x") is None and R.workspace_kind(w3, src3, "y") is None
