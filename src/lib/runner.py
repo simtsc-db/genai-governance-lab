@@ -526,6 +526,34 @@ def unseal(text: str, what: str) -> dict:
     return d
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def owner_identity_kind(w, owner: str) -> str | None:
+    """'user' | 'service_principal' | 'group' | None (unknown) for a Unity Catalog owner name, from workspace SCIM.
+    UC names a service principal by its application ID, a user by userName, a group by displayName. Only an exact,
+    single match counts; anything else is unknown (and then not trusted)."""
+    try:
+        principal(owner, "catalog owner")          # validated before it goes into a SCIM filter
+    except ValueError:
+        return None
+
+    def found(kind, flt, key):
+        try:
+            r = w.api_client.do("GET", f"/api/2.0/preview/scim/v2/{kind}", query={"filter": flt}) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        return [x for x in (r.get("Resources") or []) if str(x.get(key) or "").lower() == owner.lower()]
+    if _UUID_RE.fullmatch(owner.lower()):
+        sp = found("ServicePrincipals", f'applicationId eq "{owner}"', "applicationId")
+        return "service_principal" if sp and len(sp) == 1 else None
+    if "@" in owner:
+        u = found("Users", f'userName eq "{owner}"', "userName")
+        return "user" if u and len(u) == 1 else None
+    g = found("Groups", f'displayName eq "{owner}"', "displayName")
+    return "group" if g else None
+
+
 def unexpected_writers(effective: dict, allowed: set) -> list:
     """Principals other than `allowed` with an effective (direct or inherited) write privilege, from the UC
     effective-permissions response."""
@@ -1457,7 +1485,7 @@ class IdentityStore:
                 eff = self.r.api("GET", f"{UC}/effective-permissions/table/{f}")
             except Exception as e:  # noqa: BLE001
                 raise Stop(f"can't read the effective permissions of {f} ({first_line(e, 120)}): protection unproven")
-            problems += [f"{f}: {x}" for x in unexpected_writers(eff, {me})]
+            problems += [f"{f}: {x}" for x in unexpected_writers(eff, self.r.trusted_writers())]
             owner = self.r.table_owner(f)
             if owner != me:
                 problems.append(f"{f}: owned by {owner}, not {me}")
@@ -2097,6 +2125,23 @@ class Runner:
         add(ST_RUN, "personas", "; ".join(f"{k} {', '.join(v)}" for k, v in sorted(acts.items())))
         return "create"
 
+    def trusted_writers(self) -> set:
+        """Who may hold write privileges where the lab keeps its records: you, and the catalog's owner if it is a
+        single identity (a user or a service principal). A catalog owner can always write in its catalog whatever the
+        grants say (like a metastore admin), so refusing it would only rule out every catalog you don't own. A group
+        owner is not trusted: every other member of it could write. Cached per run."""
+        if getattr(self, "_trusted", None) is None:
+            trusted = {self.me.user_name}
+            try:
+                owner = str(self.w.catalogs.get(self.cfg.catalog).owner or "")
+            except Exception:  # noqa: BLE001 - unknown owner: trust nobody else
+                owner = ""
+            kind = owner_identity_kind(self.w, owner) if owner and owner != self.me.user_name else None
+            if kind in ("user", "service_principal"):
+                trusted.add(owner)
+            self._trusted, self._owner_kind = trusted, kind
+        return self._trusted
+
     def catalog_writers_check(self) -> str | None:
         """lab target: None if only the caller can write in the catalog (directly or inherited), else why not. The lab's
         manifest (what uninstall may delete) and its identity receipts live in the lab schema, so nobody else may be
@@ -2105,14 +2150,16 @@ class Runner:
             eff = self.api("GET", f"{UC}/effective-permissions/catalog/{self.cfg.catalog}")
         except Exception as e:  # noqa: BLE001
             return f"can't read the effective permissions of {self.cfg.catalog} ({first_line(e, 120)})"
-        others = unexpected_writers(eff, {self.me.user_name})
+        others = unexpected_writers(eff, self.trusted_writers())
         if not others:
             return None
         who = sorted({o.split(":")[0] for o in others})
+        owner_note = {"group": " (its owner is a group: every member of it could write)",
+                      None: ""}.get(getattr(self, "_owner_kind", None), "")
         return (f"{len(who)} other principal(s) can write in {self.cfg.catalog} (MODIFY / MANAGE / ALL PRIVILEGES, directly "
-                f"or inherited), e.g. {', '.join(who[:3])}. The lab's manifest and identity receipts must be writable "
-                "only by you: use a catalog nobody else can write (a metastore admin can create one for the lab). "
-                "The audit target has no such records and works here")
+                f"or inherited), e.g. {', '.join(who[:3])}{owner_note}. The lab's manifest and identity receipts must be "
+                "writable only by you and the catalog's owner: use a catalog nobody else can write (a metastore admin "
+                "can create one for the lab). The audit target has no such records and works here")
 
     def manual_steps_index(self) -> list:
         try:

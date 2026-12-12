@@ -1384,3 +1384,69 @@ def test_si_uninstall_never_trusts_an_identity_store_others_can_write():
     st2 = r.store()
     assert st2.open(create=False, verify_protection=False) and st2.untrusted
     assert isinstance(_exc(lambda: r.store().open(create=False)), R.Unprotected)
+
+
+def _owner_runner(owner, owner_kind, extra_writers=()):
+    """A lab preflight runner whose catalog is owned by `owner` (an identity of `owner_kind`), with write grants for
+    the caller, the owner and `extra_writers`."""
+    sp_app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
+    eff = {"privilege_assignments": [
+        {"principal": "someone", "privileges": [{"privilege": "ALL_PRIVILEGES"}, {"privilege": "MANAGE"}]},
+        {"principal": owner, "privileges": [{"privilege": "ALL_PRIVILEGES"}, {"privilege": "MANAGE"}]},
+        {"principal": "account users", "privileges": [{"privilege": "READ_METADATA", "inherited_from_type": "METASTORE"}]}]
+        + [{"principal": x, "privileges": [{"privilege": "MODIFY"}]} for x in extra_writers]}
+    scim = {"service_principal": ("ServicePrincipals", "applicationId"), "user": ("Users", "userName"),
+            "group": ("Groups", "displayName")}
+
+    def api(m, p, query=None, body=None):
+        if "effective-permissions/" in p:
+            return eff
+        for kind, (path, key) in scim.items():
+            if p.endswith("/scim/v2/" + path):
+                return {"Resources": [{key: owner, "id": "1"}] if owner_kind == kind else []}
+        return {"Resources": []}
+    r, w, tables, fs = _preflight_runner("lab")
+    w.api_client = NS(do=api)
+    w.catalogs = NS(get=lambda c: NS(name=c, owner=owner))
+    return r, w, tables, fs, sp_app
+
+
+def test_si_catalog_owned_by_a_service_principal_is_trusted():
+    """Live case: a dedicated catalog owned by a provisioning service principal, which also holds ALL PRIVILEGES +
+    MANAGE. The owner can always write in its own catalog, so it is trusted; nobody else is."""
+    app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
+    r, w, tables, fs, _ = _owner_runner(app, "service_principal")
+    assert r.trusted_writers() == {"someone", app}
+    assert not [1 for _, i, _ in r.preflight()["blockers"] if i == "catalog write access"]
+    # anyone else with write access is still refused
+    r2, *_ = _owner_runner(app, "service_principal", extra_writers=["account users"])
+    stop = [d for _, i, d in r2.preflight()["blockers"] if i == "catalog write access"]
+    assert stop and "account users" in stop[0] and app not in stop[0]
+    # a user owner is trusted the same way
+    r3, *_ = _owner_runner("owner@example.invalid", "user")
+    assert "owner@example.invalid" in r3.trusted_writers()
+
+
+def test_si_catalog_owned_by_a_group_or_unknown_is_not_trusted():
+    r, w, tables, fs, _ = _owner_runner("lab_owners", "group")
+    assert r.trusted_writers() == {"someone"}
+    stop = [d for _, i, d in r.preflight()["blockers"] if i == "catalog write access"]
+    assert stop and "lab_owners" in stop[0] and "its owner is a group" in stop[0]
+    # an owner that doesn't resolve to exactly one identity, or isn't a valid name, is not trusted
+    app = "b" * 8 + "-0000-0000-0000-" + "b" * 12
+    r2, *_ = _owner_runner(app, None)
+    assert r2.trusted_writers() == {"someone"}
+    assert R.owner_identity_kind(NS(api_client=NS(do=lambda *a, **k: {"Resources": [{}]})), 'x" or "1') is None
+
+
+def test_si_identity_store_trusts_the_same_single_identity_owner():
+    app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
+    r, w, tables, fs, _ = make()
+    r._trusted = {"someone", app}
+    eff = {"privilege_assignments": [{"principal": app, "privileges": [
+        {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "cat"}]}]}
+    r.api = lambda m, p, query=None, body=None: eff
+    st = r.store(create_generation=True)
+    assert st.open(create=True)                                                 # protected: owner only
+    eff["privilege_assignments"].append({"principal": "account users", "privileges": [{"privilege": "MODIFY"}]})
+    assert isinstance(_exc(lambda: r.store().open(create=False)), R.Unprotected)

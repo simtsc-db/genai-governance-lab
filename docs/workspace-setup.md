@@ -78,6 +78,10 @@ preflight checks items 4 and 5 and lists the rest as a *manual step*.
 * Shell path: the Databricks CLI, signed in (`databricks auth login -p <profile>`), and Python 3.10+. If the Python
   found doesn't have exactly the versions pinned in `src/constraints.txt`, `./lab` installs them into
   `.databricks/lab/venv` (once) and uses that.
+* `lab` only: a catalog in which **only you and the catalog's owner** can write (MODIFY / MANAGE / ALL PRIVILEGES,
+  directly or inherited); the owner counts only if it is a single user or service principal, not a group. The lab
+  keeps its manifest and identity receipts in its schema, so preflight stops in a catalog others can write. The
+  `audit` target has no such records and works in any catalog.
 * `lab` only: you can manage the permissions of the warehouse (workspace admin, or `CAN_MANAGE` on it), because the
   personas need `CAN_USE` on it. Preflight stops otherwise.
 
