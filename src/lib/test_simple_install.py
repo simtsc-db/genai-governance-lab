@@ -225,7 +225,7 @@ def test_si_evidence_schedule_recorded_only_when_verified():
     assert "point at" not in n4[0]
     # the earlier verified schedule was never removed: its record stays, and the note says it is what is live
     assert r4.generation_record(r4._dep)["evidence_schedule"]["suite"] == "suite-a"
-    assert "Active now: the earlier verified schedule" in n4[0] and "collects evidence for suite-a" in n4[0]
+    assert "Active now: the verified schedule" in n4[0] and "collects evidence for suite-a" in n4[0]
     # parameters moved to suite-c but its schedule is rejected: still the earlier schedule, now for suite-c's params
     j4.reject_params, j4.reject_schedule = False, True
     n6 = []
@@ -1450,3 +1450,26 @@ def test_si_identity_store_trusts_the_same_single_identity_owner():
     assert st.open(create=True)                                                 # protected: owner only
     eff["privilege_assignments"].append({"principal": "account users", "privileges": [{"privilege": "MODIFY"}]})
     assert isinstance(_exc(lambda: r.store().open(create=False)), R.Unprotected)
+
+
+def test_si_model_service_denial_names_the_service_and_execute():
+    """Live finding: Unity Gateway denies an outsider with "User does not have permission to use model service
+    '<c.s.svc>'". That names the exact service (and implies EXECUTE), so G-01/G-02/G-03 record 'denied', not SKIP."""
+    from checks import classify, denial_clause
+    svc = "ai_lab_test.labtest_genai_lab.labtest_chat"
+    body = ('{"error_code":"PERMISSION_DENIED","message":"User does not have permission to use model service '
+            f"'{svc}'\"}}")
+    assert denial_clause(body) == ("EXECUTE", svc)
+    assert classify(body, targets=[svc], privileges=["EXECUTE"], status_code=403) == "denied"
+    assert classify(body.replace("labtest_chat", "other"), targets=[svc], privileges=["EXECUTE"], status_code=403) \
+        == "unrelated"                                                          # another service: not this control
+    assert classify(body, targets=[svc], privileges=["SELECT"], status_code=403) == "unrelated"   # other privilege
+    assert classify('{"error_code":"PERMISSION_DENIED","message":"User does not have permission"}', targets=[svc],
+                    privileges=["EXECUTE"], status_code=403) == "unrelated"     # generic 403: never denied
+
+
+def test_si_live_evidence_state_wording():
+    r, w, tables, fs, _ = make(action="results")
+    w.jobs = NS(get=lambda jid: NS(settings=NS(schedule=NS(quartz_cron_expression="c1"),
+                                               parameters=[NS(name="evidence_run_id", default="s1")])))
+    assert R.Runner.live_evidence_state(r, 8, {"cron": "c1", "suite": "s1", "at": "t"}).startswith("the verified schedule")

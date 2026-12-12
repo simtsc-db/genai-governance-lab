@@ -539,6 +539,9 @@ _CLAUSES = [
     re.compile(rf"function '(?P<name>[A-Za-z0-9_.-]+)' not found", re.I),
     # Vector search: "Insufficient permissions for UC entity a.b.idx"
     re.compile(rf"insufficient permissions for UC entity {_NAME}(?=[\s\\\"',.]|$)", re.I),
+    # Unity Gateway model service (seen live): "User does not have permission to use model service 'c.s.svc'".
+    # Using a model service requires EXECUTE on it, so the clause names that privilege implicitly.
+    re.compile(rf"does not have permission to use model service {_NAME}(?=[\s.,;:)\\\"]|$)", re.I),
     # Serving: "You do not have permission to query the endpoint. name: ep"
     re.compile(rf"permission to (?P<priv>query) the endpoint\. name: (?P<name>[A-Za-z0-9_.-]+)", re.I),
     # MLflow: "does not have permission to 'View' experiment with id 123"
@@ -567,6 +570,9 @@ def message_only(msg) -> str:
     return re.split(r"\n\s+at [\w.$]+\(", m)[0]
 
 
+_IMPLIED_PRIV = {"permission to use model service": "EXECUTE"}
+
+
 def denial_clause(msg) -> tuple | None:
     """(privilege or None, securable name) from the first recognised denial clause, else None."""
     m = message_only(msg)
@@ -575,7 +581,9 @@ def denial_clause(msg) -> tuple | None:
         if hit:
             d = hit.groupdict()
             name = d.get("name") or next((g for g in hit.groups()[::-1] if g), "")
-            return (_norm(d["priv"]) if d.get("priv") else None), _norm_name(name)
+            implied = next((v for k, v in _IMPLIED_PRIV.items() if k in hit.group(0).lower()), None)
+            priv = _norm(d["priv"]) if d.get("priv") else implied
+            return priv, _norm_name(name)
     return None
 
 

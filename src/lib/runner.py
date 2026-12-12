@@ -2941,7 +2941,7 @@ class Runner:
             return "no evidence run is scheduled"
         cron = getattr(sch, "quartz_cron_expression", None)
         if prior and cron == prior.get("cron"):
-            return (f"the earlier verified schedule ({prior.get('at')} UTC, recorded for suite {prior.get('suite')}); "
+            return (f"the verified schedule ({prior.get('at')} UTC, recorded for suite {prior.get('suite')}); "
                     f"the job's parameters name suite {target}, so that run collects evidence for {target}")
         return f"a schedule the lab didn't verify ({cron}), for suite {target}"
 
