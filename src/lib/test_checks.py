@@ -417,40 +417,42 @@ def test_probe_endpoint_name_follows_prefix():
 # --------------------------------------------------------------------------------------------
 def _cfg(**kw):
     from runner import parse_config
-    raw = {"action": "run", "mode": "demo", "catalog": "cat", "schema": "lab_s", "resource_prefix": "labtest",
-           "persona_prefix": "labtest", "warehouse_id": "abc123", "account_id": "0" * 8 + "-0000-0000-0000-" + "0" * 12}
+    raw = {"action": "run", "target": "lab", "catalog": "cat", "prefix": "labtest", "warehouse_id": "abc123",
+           "account_id": "0" * 8 + "-0000-0000-0000-" + "0" * 12}
     raw.update(kw)
     return parse_config(raw)
 
 
 def test_runner_config_validates_every_widget():
     from runner import ConfigError
-    c = _cfg(approved_builders="a, b", usage_lookback_days="7")
-    assert c.full_schema == "cat.lab_s" and c.tools_schema == "cat.lab_s_tools" and c.approved_builders == ("a", "b")
-    try:
-        _cfg(account_id=""); assert False, "demo run without account_id"
-    except ConfigError:
-        pass
-    assert _cfg(mode="audit", account_id="").account_id == ""
-    for bad in ({"action": "destroy"}, {"mode": "both"}, {"catalog": ""}, {"catalog": "a`b"}, {"schema": "x y"},
-                {"resource_prefix": "LAB"}, {"persona_prefix": "a"}, {"account_id": "acct-1"},
-                {"warehouse_id": ""}, {"warehouse_id": "w;x"}, {"vs_endpoint": "e p"}, {"expected_policy": "p'"},
-                {"approved_builders": "a`b"}, {"usage_lookback_days": "0"}, {"run_id": "r;1"},
-                {"action": "resume", "run_id": ""}, {"manual_app_ids": "not-a-uuid"},
-                {"manual_app_ids": "00000000-0000-0000-0000-000000000000"},
-                {"manual_groups": "a,b,c,d"}):
+    c = _cfg()
+    assert c.full_schema == "cat.labtest_genai_lab" and c.tools_schema == "cat.labtest_genai_lab_tools"
+    assert c.mode == "demo" and c.resource_prefix == c.persona_prefix == "labtest" and c.confirm is False
+    a = _cfg(target="audit", account_id="")
+    assert a.schema == "labtest_genai_audit" and a.mode == "audit"
+    assert _cfg(account_id="").account_id == ""                  # resolved at run time (setting or CLI profile)
+    assert _cfg(warehouse_id="").warehouse_id == ""              # blank = first available serverless warehouse
+    assert _cfg(confirm="yes").confirm is True and _cfg(confirm="no").confirm is False
+    for bad in ({"action": "destroy"}, {"action": "teardown-apply"}, {"action": "personas"}, {"target": "demo"},
+                {"target": "workspace"}, {"catalog": ""}, {"catalog": "a`b"}, {"prefix": "LAB"}, {"prefix": "a"},
+                {"account_id": "acct-1"}, {"warehouse_id": "w;x"}, {"confirm": "maybe"},
+                {"manual_app_ids": "not-a-uuid"}, {"manual_app_ids": "00000000-0000-0000-0000-000000000000"},
+                {"manual_groups": "a,b,c,d"},
+                {"target": "audit", "manual_app_ids": ",".join(["00000000-0000-0000-0000-00000000000%d" % i
+                                                               for i in (1, 1, 1)])}):
         try:
             _cfg(**bad); assert False, bad
         except ConfigError:
             pass
-    assert _cfg(action="preflight", warehouse_id="").warehouse_id == ""
 
 
 def test_runner_widget_defaults_point_nowhere():
-    from runner import WIDGETS
+    from runner import ACTIONS, WIDGETS
     d = {k: v for k, v, _ in WIDGETS}
-    assert d["catalog"] == d["warehouse_id"] == d["account_id"] == d["vs_endpoint"] == ""
-    assert d["resource_prefix"] == d["persona_prefix"] == "lab" and d["action"] == "preflight"
+    assert d["catalog"] == d["warehouse_id"] == d["account_id"] == d["manual_app_ids"] == ""
+    assert d["prefix"] == "lab" and d["action"] == "preflight" and d["confirm"] == "no" and d["target"] == "lab"
+    assert ACTIONS == ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
+    assert not any(k in d for k in ("mode", "schema", "vs_endpoint", "agent_endpoint", "ka_endpoint", "run_id"))
 
 
 def test_runner_parse_bundle_state_direct_and_terraform():
@@ -471,10 +473,12 @@ def test_runner_parse_bundle_state_direct_and_terraform():
 def test_runner_match_deployment_needs_its_own_job_and_schema():
     from runner import match_deployment
     c = _cfg()
-    good = {"jobs": {"lab_audit": "11"}, "schemas": {"lab": "cat.lab_s"}}
+    good = {"jobs": {"lab_audit": "11"}, "schemas": {"lab": "cat.labtest_genai_lab"}}
     assert match_deployment(c, 11, good) is None
     assert match_deployment(c, 12, good)                                   # another deployment's job
     assert match_deployment(c, 11, {"jobs": {"lab_audit": "11"}, "schemas": {"lab": "cat.other"}})
+    # the audit target of the same prefix is a different deployment (its own schema)
+    assert match_deployment(_cfg(target="audit"), 11, good)
 
 
 def test_runner_source_root():
@@ -1269,13 +1273,22 @@ def test_refresh_rows_stops_before_writing_on_renamed_column():
 
 
 if __name__ == "__main__":
+    import unittest
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
+    from test_simple_install import *  # noqa: F401,F403,E402 - targets, runner flow and ./lab CLI
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = 0
+    failed, skipped = 0, 0
     for t in tests:
         try:
             t(); print("ok  ", t.__name__)
+        except unittest.SkipTest as e:
+            skipped += 1; print("skip", t.__name__, str(e))
+        except ModuleNotFoundError as e:
+            if (e.name or "").split(".")[0] != "databricks":
+                failed += 1; print("FAIL", t.__name__, type(e).__name__, str(e)[:200]); continue
+            skipped += 1; print("skip", t.__name__, "databricks-sdk not installed")
         except Exception as e:  # noqa: BLE001 - report every failing test, not just assertion errors
             failed += 1; print("FAIL", t.__name__, type(e).__name__, str(e)[:200])
-    print(f"{len(tests) - failed}/{len(tests)} passed")
+    print(f"{len(tests) - failed - skipped}/{len(tests)} passed, {skipped} skipped (need databricks-sdk), "
+          f"{failed} failed")
     sys.exit(1 if failed else 0)

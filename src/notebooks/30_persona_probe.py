@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 30 · Persona probe (DEMO mode)
+# MAGIC # 30 · Persona probe (lab target)
 # MAGIC This notebook runs **as a persona service principal** (the job's `run_as`). Every query,
 # MAGIC Genie question and model call below is evaluated with that identity's permissions, so the
 # MAGIC same code gives different, expected results per persona.
@@ -82,12 +82,12 @@ if human and dbutils.widgets.get("allow_human") == "true":
 wrong = None
 if human and P != "facilitator":
     wrong = (f"not running as a persona service principal (running as {me.user_name}); create the personas "
-             "(00_run_lab action=personas, or scripts/bootstrap_personas.sh) and bind run_as")
+             "(./lab run or the RUN notebook creates them and binds run_as)")
 elif EXPECTED_PRINCIPAL and P != "facilitator" and (me.user_name or "") != EXPECTED_PRINCIPAL:
     wrong = f"running as {me.user_name}, not the expected {P} principal {EXPECTED_PRINCIPAL[:8]}…; run_as is bound to another identity"
 if wrong:
     # Fail the job (non-success) and write nothing: an identity that isn't the persona must not write the persona's
-    # results. The trusted runner (00_run_lab) records the SKIPs and keeps the step retryable; on the CLI path the
+    # results. The trusted runner (./lab run / RUN notebook) records the SKIPs and keeps the step retryable; the
     # failed job shows the reason.
     raise RuntimeError(f"LAB_IDENTITY_GUARD: {wrong}")
 rec = Recorder(spark, C, S, persona=P, run_id=RUN)   # only after the identity guard
@@ -435,8 +435,15 @@ def flat(e):
     """Unwrap ExceptionGroups from the MCP client so the real cause is recorded."""
     subs = getattr(e, "exceptions", None)
     return " <- ".join(flat(x) for x in subs) if subs else f"{type(e).__name__}: {str(e)[:300]}"
-if WH and not str(w.warehouses.get(WH).state).endswith("RUNNING"):
-    w.warehouses.start_and_wait(WH)
+# The persona needs CAN_USE on the warehouse (the runner grants it to the persona groups at run time). Without it, the
+# T-02 result is a SKIP with the reason, not a crash of the persona job.
+WH_ERR = None
+if WH:
+    try:
+        if not str(w.warehouses.get(WH).state).endswith("RUNNING"):
+            w.warehouses.start_and_wait(WH)
+    except Exception as e:
+        WH_ERR = first_line(e, 200)
 
 def mcp(url, fn):
     """Run an MCP client call in a worker thread (the notebook already has an event loop); one retry for timeouts."""
@@ -573,6 +580,8 @@ def warehouse_of(statement_id):
         print("query history not readable:", str(e)[:150])
     return None
 try:
+    if WH_ERR:
+        raise LookupError("warehouse")
     t2, ev = mcp(f"{HOST}/api/2.0/mcp/sql", sql_tool)
     if t2 == "unclear":
         rec.record("T-02", "MANUAL", "DBSQL MCP response had no structured rows", ev)
@@ -585,6 +594,9 @@ try:
                    f"(query history shows {ev.get('warehouse_used')})", ev)
     else:
         rec.outcome("T-02", t2, ev, what="patient_visits")
+except LookupError:
+    rec.record("T-02", "SKIP", f"this persona can't use warehouse {WH} ({WH_ERR}); the runner grants CAN_USE on it to "
+               "the persona groups before the persona jobs (check the warehouse's permissions)", {"error": WH_ERR})
 except Exception as e:
     msg = flat(e)[:400]
     k = classify(msg, targets=[VISITS, "patient_visits", "/mcp/sql"], privileges=["SELECT"])

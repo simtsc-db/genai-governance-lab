@@ -1,21 +1,20 @@
-# DEMO mode only.
+# Lab target only. Started by the runner, which passes the groups it bound and the endpoints it discovered.
 targets:
-  demo:
-    resources: &lab_setup
+  lab:
+    resources:
       jobs:
         lab_setup:
-          name: ${var.resource_prefix}_setup
-          description: "DEMO mode. Creates synthetic patient data, UC masks, a row filter, ABAC tag policies, an ai_mask-ed notes table, the Genie Agent and the GenAI objects. Records everything it creates in lab_manifest."
-          # Job-level parameters (bundle variables are the defaults; 00_run_lab passes its values at run time).
+          name: ${var.prefix}_setup
+          description: "Creates synthetic patient data, UC masks, a row filter, ABAC tag policies, an ai_mask-ed notes table, the Genie Agent and the GenAI objects, and grants the persona groups at run time. Records everything it creates in lab_manifest."
           parameters:
             - {name: suite_run_id, default: ""}
-            - {name: warehouse_id, default: "${var.warehouse_id}"}
-            - {name: clinicians_group, default: "${var.clinicians_group}"}
-            - {name: pii_readers_group, default: "${var.pii_readers_group}"}
-            - {name: all_facilities_group, default: "${var.all_facilities_group}"}
-            - {name: outsiders_group, default: "${var.outsiders_group}"}
-            - {name: vs_endpoint, default: "${var.vs_endpoint}"}
-            - {name: agent_endpoint, default: "${var.agent_endpoint}"}
+            - {name: warehouse_id, default: ""}
+            - {name: clinicians_group, default: ""}
+            - {name: pii_readers_group, default: ""}
+            - {name: all_facilities_group, default: ""}
+            - {name: outsiders_group, default: ""}
+            - {name: vs_endpoint, default: ""}
+            - {name: agent_endpoint, default: ""}
             - {name: sealed_table_ids, default: "{}"}
           tasks:
             - task_key: setup_data
@@ -31,9 +30,9 @@ targets:
                 base_parameters:
                   catalog: ${var.catalog}
                   schema: ${resources.schemas.lab.name}
-                  resource_prefix: ${var.resource_prefix}
+                  resource_prefix: ${var.prefix}
                   pii_tag_key: ${var.pii_tag_key}
-                  pii_tag_value: ${var.pii_tag_value}
+                  pii_tag_value: ""
                   nric_tag_keys: ${var.nric_tag_keys}
             - task_key: masked_notes
               depends_on: [{task_key: uc_policies}]
@@ -56,9 +55,5 @@ targets:
                 base_parameters:
                   catalog: ${var.catalog}
                   schema: ${resources.schemas.lab.name}
-                  resource_prefix: ${var.resource_prefix}
+                  resource_prefix: ${var.prefix}
                   embedding_model: ${var.embedding_model}
-  customer:
-    resources: *lab_setup
-  workspace:
-    resources: *lab_setup

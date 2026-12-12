@@ -1,18 +1,59 @@
-# Workspace setup: run the lab from a Git folder (no CLI)
+# Install, run and uninstall: shell or Git folder
 
-This is the instruction manual for running the GenAI governance lab **entirely inside the Databricks workspace**:
-you clone the repository as a Git folder, deploy the bundle once from the Git folder's bundle UI, and then drive
-everything from **one notebook**, `src/notebooks/00_run_lab`. The CLI path (`scripts/*.sh`, [runbook](runbook.md))
-keeps working; both paths use the same notebooks, the same validation and the same naming.
+The GenAI governance lab installs from **either** a shell or a workspace **Git folder** and then runs with the same
+commands. Both paths call the same runner (`src/lib/runner.py`), so the checks, the safety rules and the results are
+identical.
+
+| | Shell | Git folder |
+|---|---|---|
+| install | `./lab install audit` or `./lab install lab` (preview, confirm, bundle validate + deploy) | bundle panel > target `audit` or `lab` > **Deploy** |
+| what would happen | `./lab preflight` | `RUN` notebook, `action=preflight` |
+| run | `./lab run` (asks before it changes anything) | `action=run`, `confirm=yes` |
+| results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `action=results` |
+| evidence now (`lab`) | `./lab evidence` | `action=evidence`, `confirm=yes` |
+| uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `action=uninstall-plan`, then `action=uninstall` with `confirm=yes` |
 
 ```
-Git folder ──Deploy (target: workspace)──> jobs, schemas, model service, dashboard   (no identities yet)
-00_run_lab: preflight → personas → run → results → (next day) evidence → teardown-plan → teardown-apply
+install (deploy: schema, jobs, model service; no identities) -> run: preflight -> [lab: personas] -> setup ->
+persona tests -> collect -> audit -> results -> [lab: evidence run ~24 h later] ... -> uninstall
 ```
+
+## The two targets
+* **`audit`**: a read-only check of an existing workspace. Deploys the results schema `<prefix>_genai_audit` (no
+  grants) and the job `<prefix>_audit`; `run` adds the results dashboard. No personas, no sandbox data, no model
+  service, no grants or ACLs.
+* **`lab`**: the sandbox (schemas `<prefix>_genai_lab` and `<prefix>_genai_lab_tools`, synthetic data, UC policies,
+  Genie Agent, model service `<prefix>_chat`, persona jobs) and every test, including the audit checks against the
+  sandbox.
+
+Each target always runs its own suite; there is no mode setting. The workspace comes from your CLI profile (shell) or
+from the Git folder; it is never written into the repository. Both targets can be installed side by side.
+
+## Settings
+| Setting | Where | Meaning |
+|---|---|---|
+| `catalog` | `./lab install` asks (`--catalog`); Git folder: `databricks.yml` default, notebook widget | existing catalog; you need `CREATE SCHEMA` and `MANAGE` on it |
+| `prefix` | same (`--prefix`) | 2-16 lowercase letters/digits; names everything the lab creates (default `lab`) |
+| `warehouse_id` | `./lab install` (`--warehouse`); notebook widget | serverless SQL warehouse; blank = the first available one (running ones first) |
+| `account_id` | `lab` only: `./lab install` (`--account-id`); notebook widget | account UUID (Account console > your profile menu); blank = the CLI profile's, if it has one |
+
+Nothing else is needed. The shell keeps the settings in the untracked `.databricks/lab/<target>.json`; the notebook
+prefills `catalog` and `prefix` from `databricks.yml` (the file the Deploy button used), so they match the deployment.
+Advanced variables (`expected_region`, `approved_builders`, `cleartext_groups`, `expected_policy`, tag keys, models)
+are in `databricks.yml` with working defaults.
+
+**Optional endpoints are discovered**; preflight shows what it found, or the SKIP reason:
+* V-01, V-02: only an ONLINE vector search endpoint tagged `lab_synthetic=true` (the lab creates its own index there
+  and adds `CAN_USE` for its groups, both recorded and removed by uninstall); an untagged endpoint, or one Agent Bricks
+  manages for a Knowledge Assistant or supervisor, is never touched;
+* S-01: only a READY serving endpoint tagged `lab_synthetic=true` (the lab adds a `CAN_QUERY` entry on it; an
+  untagged endpoint is never touched);
+* R-01: the first Knowledge Assistant endpoint (configuration read only).
 
 ## Before you start: confirm with your identity and platform teams
 The lab creates three service principals and four account groups, gives them access, and deletes them at the end.
-Agree on the following first. `action=preflight` verifies items 4 and 5 and prints the others as *confirm manually*.
+This applies to the `lab` target only (the `audit` target creates no identity). Agree on the following first;
+preflight checks items 4 and 5 and lists the rest as a *manual step*.
 
 1. **Who provisions identities into the Databricks account?** Account-level SCIM from your identity provider
    (for example Entra ID or Okta), automatic identity management, or workspace-level SCIM.
@@ -20,102 +61,124 @@ Agree on the following first. `action=preflight` verifies items 4 and 5 and prin
    create?** Settings such as "remove unmanaged identities" or drift deletion would delete the lab's personas in
    the middle of a run, or recreate what teardown removed.
 3. **May workspace admins create account service principals and groups in this workspace?** If policy says no,
-   use the **pre-provisioned path**: an account admin (or your IdP) creates the personas, and the notebook only
-   assigns and grants (`manual_app_ids` / `manual_groups`, below).
+   use the **pre-provisioned path**: an account admin (or your IdP) creates the personas, and the runner only
+   assigns and grants (`manual_app_ids` / `manual_groups`, [below](#personas)).
 4. **Will the person running the lab be a workspace admin?** Without it every identity step returns 403.
    *(preflight checks the `admins` group)*
 5. **What is the workspace's `restrict_workspace_admins` setting, and is there a naming convention or a reserved
    prefix for groups?** The lab works under `RESTRICT_TOKENS_AND_JOB_RUN_AS`, because it grants you the Service
-   Principal User role on each persona before it sets `run_as`. Pick a **distinctive `persona_prefix`** so the lab's
+   Principal User role on each persona before it sets `run_as`. Pick a **distinctive `prefix`** so the lab's
    groups can't clash with groups your IdP pushes. *(preflight reads the setting when it can)*
 6. **Are lab identities allowed in this account at all, or only in a sandbox workspace, and what should teardown
-   remove?** Teardown removes only identities the lab created and recorded (see [Teardown](#7-teardown)).
+   remove?** Uninstall removes only identities the lab created and recorded (see [Uninstall](#uninstall)).
 
 ## Prerequisites
-* A **workspace admin** runs the notebook (checklist item 4). Admin rights cover creating the personas, setting
-  `run_as` and the notebook permissions.
-* The **account ID** (a UUID: Account console > your profile menu). The notebook needs it for the Service Principal
-  User role; notebooks don't know it otherwise.
-* `CREATE SCHEMA` and `MANAGE` on the catalog you pick (for grants and the ABAC policies).
-* A **serverless SQL warehouse** (its ID: SQL Warehouses > the warehouse > Overview).
-* Serverless notebooks and jobs, and Git folders, enabled in the workspace.
-* Optional: existing vector search / agent / Knowledge Assistant endpoints (`vs_endpoint`, `agent_endpoint`,
-  `ka_endpoint`); empty means the dependent tests SKIP.
-* For the next-day evidence: `SELECT` on `system.access.audit` and `system.ai_gateway.usage`.
+* A **workspace admin** runs the lab (checklist item 4), with `CREATE SCHEMA` and `MANAGE` on the catalog.
+* A **serverless SQL warehouse**, serverless notebooks and jobs; for the Git-folder path, Git folders.
+* Shell path: the Databricks CLI, signed in (`databricks auth login -p <profile>`), and Python 3.10+. If the Python
+  found doesn't have exactly the versions pinned in `src/constraints.txt`, `./lab` installs them into
+  `.databricks/lab/venv` (once) and uses that.
+* `lab` only: a catalog in which **only you and the catalog's owner** can write (MODIFY / MANAGE / ALL PRIVILEGES,
+  directly or inherited); the owner counts only if it is a single user or service principal, not a group. The lab
+  keeps its manifest and identity receipts in its schema, so preflight stops in a catalog others can write. The
+  `audit` target has no such records and works in any catalog.
+* `lab` only: you can manage the permissions of the warehouse (workspace admin, or `CAN_MANAGE` on it), because the
+  personas need `CAN_USE` on it. Preflight stops otherwise.
+
+**Upgrading from the previous version.** Deployments made with the earlier targets (`demo`, `customer`,
+`customer_audit`, `workspace`), scripts (`scripts/run_demo.sh`, `scripts/teardown.sh`, ...) or the `00_run_lab`
+notebook must be removed **with that version** (check out the commit that created them and run its teardown) before
+you install this one. This version uses other names and records, doesn't recognise those deployments, and never
+deletes what it can't prove it created.
+* `lab` only: the account ID, and for the evidence run `SELECT` on `system.access.audit` and
+  `system.ai_gateway.usage`.
 
 **Effects of Enforce Unity Gateway** (Settings > Advanced). When it is on, `databricks-*` pay-per-token endpoints
 are disabled, so a vector index with managed embeddings, an agent endpoint that calls one, and `ai_query` on a
 `databricks-*` endpoint name stop working: V-01, V-02, S-01 and F-02 then **SKIP** with that reason
 ([configuration notes](configuration-notes.md#classic-serving-and-enforce-unity-gateway)), and
-new classic external-model endpoints can't be created (B-05). preflight prints the setting.
+new classic external-model endpoints can't be created (B-05). Preflight shows the setting.
 
 **Guardrail (M-04).** G-02 passes only once a service policy that blocks the NRIC prompt is attached to the lab's
-model service `<resource_prefix>_chat` and its name is in `expected_policy`
-([manual-steps.md M-04](manual-steps.md)). Until then G-02 is MANUAL.
+model service `<prefix>_chat` and its name is in the `expected_policy` variable
+([manual-steps.md M-04](manual-steps.md)). Until then G-02 is MANUAL; the run is not blocked.
 
 **Customer-managed groups (IdP caveat).** If your IdP owns group membership (checklist items 1 and 2), the groups the
 lab creates may be changed or removed by the next sync. Use the pre-provisioned path with groups your IdP manages,
-or exclude the lab's `persona_prefix` from the sync.
+or exclude the lab's `prefix` from the sync.
 
-## 1. Clone the repository as a Git folder
-Workspace > your user folder > **Create > Git folder**, paste the repository URL, and check out the branch you want.
-Your Git credentials need read access (Settings > Linked accounts).
+## Install
+**Shell.** `./lab install lab -p <profile>` (or `audit`). It asks for the settings (or takes `--catalog`, `--prefix`,
+`--warehouse`, `--account-id`; `--yes` for no questions), resolves a blank warehouse to the first available serverless
+one, prints a preview of what the deploy creates (target, workspace, user, catalog and schemas, every job, the model
+service, the files) and asks for confirmation (non-interactive: `--yes` is required). Only then does it save the
+settings and run `databricks bundle validate --strict` and `databricks bundle deploy` for that target. Run it again to
+redeploy (for example after pulling a new version); a redeploy through `./lab install` re-seals the deployment's
+inventory (see [Uninstall](#uninstall)). After a Git-folder redeploy, the next `run` shows *re-seal* in its preflight
+and re-seals only once you confirm.
 
-## 2. Configure and deploy (target `workspace`)
-The `workspace` target references **no identity at deploy time**: the personas don't exist yet. It deploys the
-lab schema and `<schema>_tools` (no grants), the jobs (no `run_as`), the model service `<resource_prefix>_chat`
-(no grants or rate limit) and the dashboard.
+**Git folder.** Workspace > your user folder > **Create > Git folder**, paste the repository URL, check out the branch
+(your Git credentials need read access: Settings > Linked accounts). Optionally edit the `catalog` / `prefix` defaults
+at the top of `databricks.yml`. Open the bundle panel (the **Deployments** / bundle icon), pick target `audit` or
+`lab` and click **Deploy**.
 
-1. Set the deployment's values. Either edit `targets.workspace.variables` in `databricks.yml` in your Git folder,
-   or create an untracked `local/targets.yml` there (gitignored, so it is never committed):
-   ```yaml
-   targets:
-     workspace:
-       variables:
-         catalog: <your catalog>
-         schema: <a new schema, e.g. genai_governance_lab>
-         resource_prefix: <2-16 lowercase letters/digits, e.g. glab1>
-         persona_prefix: <2-16 lowercase letters/digits, distinctive>
-         warehouse_id: <serverless SQL warehouse ID>
-   ```
-   Use your own `schema` and `resource_prefix` per deployment so two deployments in one workspace never share
-   names (job names are `<resource_prefix>_setup`, `<resource_prefix>_audit`, ...).
-2. Open the bundle panel of the Git folder (the **Deployments** / bundle icon), pick target **workspace** and click
-   **Deploy**. Wait for it to finish.
+Deploying references **no identity**: the personas don't exist yet. Jobs have no `run_as`, schemas no grants, the
+model service no grants or rate limit; the runner applies all of these at run time. A redeploy resets them (and the
+evidence schedule); the next `run` applies them again.
 
-## 3. Run `00_run_lab`
-Open `src/notebooks/00_run_lab`, attach **serverless**, fill the widgets, choose an **action**, and **Run all**.
-Use the same `catalog`, `schema`, `resource_prefix` and `persona_prefix` you deployed with: the notebook finds
-the deployment from its bundle state (the job `<resource_prefix>_audit` whose state records the lab schema
-`catalog.schema`) and stops if it doesn't find exactly one.
+## Run
+`run` starts with **preflight**: a short table with one row per item and a status:
 
-| Widget | Meaning |
+| status | meaning |
 |---|---|
-| `action` | `preflight`, `personas`, `run`, `resume`, `results`, `evidence`, `teardown-plan`, `teardown-apply` |
-| `mode` | `demo` (personas and probes) or `audit` (read-only audit only); must match the deployment. `teardown-plan` / `teardown-apply` ignore it and follow the deployed mode |
-| `catalog`, `schema` | the deployment's lab schema |
-| `resource_prefix`, `persona_prefix` | as deployed |
-| `account_id` | account UUID; demo mode only (identity records are bound to it). Audit-only deployments have no identities and don't need it, teardown included |
-| `warehouse_id` | serverless SQL warehouse (for `run`, `resume`, `evidence`) |
-| `vs_endpoint`, `agent_endpoint`, `ka_endpoint` | optional existing endpoints |
-| `expected_policy` | the M-04 guardrail policy name (G-02) |
-| `approved_builders`, `cleartext_groups` | B-06 / D-08 (empty = the clinicians / PII readers group) |
-| `usage_lookback_days` | B-09 usage history window (1-365) |
-| `run_id` | the suite run ID for `resume` / `evidence` |
-| `manual_app_ids`, `manual_groups` | pre-provisioned personas (see 4b) |
+| `will run` | what run will do or create (personas, run-time grants, dashboard, the steps of the suite, the evidence schedule) |
+| `will SKIP` | a test that will SKIP, and why (for example no vector search endpoint) |
+| `manual step` | something only you can do (M-xx, the identity checklist); never blocks the run |
+| `STOP` | must be fixed first (not an admin, no warehouse, not installed, a same-name identity the lab didn't create, ...) |
 
-Every value is validated with the lab's strict patterns before it is used. Empty optional values keep the job's
-deployed default.
+With any STOP row nothing happens. Otherwise run asks for confirmation (shell: `y`, or `--yes`; notebook:
+`confirm=yes`, set it back to `no` afterwards) and only then changes anything. Then:
 
-### 3a. `preflight`
-Checks that you are a workspace admin, the catalog, the warehouse and the deployment, reads Enforce Unity
-Gateway and `restrict_workspace_admins`, prints the checklist, and shows what `personas` would do for each name
-(`create`, `reuse`, or `REFUSE` when a same-name identity exists that the lab has no record of creating).
+* **audit target**: `<prefix>_audit` (read-only checks), then the results.
+* **lab target**: personas (skipped when already bound) → `<prefix>_setup` (synthetic data, UC policies, masked notes,
+  Genie Agent, GenAI objects; it also grants `USE SCHEMA` and binds the model service's EXECUTE grants and the
+  clinicians' rate limit) → the three persona jobs → `<prefix>_collect` → `<prefix>_audit` → results → one run of
+  `<prefix>_evidence` scheduled about 24 hours later (audit logs and gateway usage arrive late; until then O-01 …
+  O-03 and G-04 are PENDING). Before the persona jobs the runner gives each persona `CAN_READ` on the folder that
+  holds the deployed notebooks (with a before/after receipt) and sets **`run_as`** on each persona job and verifies
+  it, before every run. The probe also checks it runs as exactly that persona (`expected_principal`): if not, the
+  persona job **fails** without writing results, and the runner records the SKIPs itself. The runner also gives the
+  persona groups **`CAN_USE` on the warehouse** (only where a group has no entry yet, each with a before/after
+  receipt; uninstall removes exactly that entry). A persona that still can't use the warehouse records T-02 as SKIP
+  with the reason instead of failing its job.
 
-## 4. Personas
-### 4a. Automated (`action=personas`)
-For each persona name (`<persona_prefix>-clinician`, `-pii-reader`, `-outsider`; groups `<persona_prefix>_clinicians`,
-`_pii_readers`, `_all_facilities`, `_outsiders`) the notebook decides first, then creates:
+**Idempotent and resumable.** Every step is logged in `lab_runner_steps` under one suite run ID. If a step fails, the
+run stops (collect and audit never run on partial persona results); fix the cause and run again: it resumes the
+unfinished suite at the first step that didn't succeed and reruns every step after it. When the last suite finished,
+the next run starts a fresh suite (for example after you attached the M-04 guardrail). Waits are bounded per job;
+the persona probe keeps its 65-second pauses for the rate-limit test.
+
+**Evidence run (latest suite only).** The runner sets the evidence job's parameters for the suite and its one-off
+schedule in two separate updates and reads each back; the schedule is recorded only once it reads back as set.
+Only the latest suite has a scheduled evidence run: a new suite replaces a pending one for an earlier suite (`run`
+warns, and that suite's O-01 … O-03 / G-04 stay PENDING). If the schedule can't be set, `run` says *not scheduled*;
+the next day run `./lab evidence` (notebook: `action=evidence`), which runs the job for the latest finished suite with
+its persona IDs and sealed table IDs.
+
+**Results dashboard.** The runner creates it once per deployment (in the deployment folder, recorded in the sealed
+generation record), binds it to the warehouse of the run and publishes it. A dashboard of the same name that the
+lab has no record of is never adopted (a manual note; `results` shows the same rows).
+
+## Results
+`results` shows the latest suite exactly as the dashboard does: **MISSING** (no result recorded), **PENDING** (the
+evidence run hasn't happened yet), every **MANUAL** test with its instruction, the manual steps M-01 … M-14, the
+scheduled evidence run and the dashboard link. The shell also writes `evidence/results-<target>-<suite>.csv` with a
+`.meta.json` (sha256), never overwriting an earlier export.
+
+## Personas
+`lab` target only. For each persona name (`<prefix>-clinician`, `-pii-reader`, `-outsider`; groups
+`<prefix>_clinicians`, `_pii_readers`, `_all_facilities`, `_outsiders`) the runner decides first (preflight shows the
+decision), then creates:
 
 1. **Service principals** through workspace SCIM, with the marker externalId `genie-governance-lab:<name>` and the
    entitlements *Workspace access* and *Databricks SQL access*. This creates an **account** service principal and
@@ -135,43 +198,21 @@ runner checks the tables' **effective** (including inherited) privileges: if any
 don't own them, it stops. Reads are retried for eventual consistency. A same-name identity the lab has no receipt
 for is **never adopted**: the action stops before creating anything.
 
-### 4b. Manual fallback (pre-provisioned path)
-If any step is refused (403, policy), the notebook prints the exact console steps and stops. After an account admin
-or your IdP created the identities, set
+**Manual fallback (pre-provisioned personas).** If any step is refused (403, policy), the runner prints the exact
+console steps and stops. After an account admin or your IdP created the identities, give
 `manual_app_ids = <clinician>,<pii_reader>,<outsider>` (application IDs) and
-`manual_groups = <clinicians>,<pii_readers>,<all_facilities>,<outsiders>` and run `action=personas` again. The three
-application IDs and the four groups must all be different. The fallback needs no account-level SCIM read: it checks
-the identities through the workspace (each group must be an account group assigned to the workspace). Provided
-identities are bound as `provided` and **never deleted** by teardown; receipts of identities the runner created
-earlier are kept, so teardown still removes those. You still need the Service Principal User role on each.
+`manual_groups = <clinicians>,<pii_readers>,<all_facilities>,<outsiders>` (notebook widgets, or
+`./lab install lab --manual-app-ids ... --manual-groups ...`) and run again. The three application IDs and the four
+groups must all be different. The fallback needs no account-level SCIM read: it checks the identities through the
+workspace (each group must be an account group assigned to the workspace). Provided identities are bound as
+`provided` and **never deleted** by uninstall; receipts of identities the runner created earlier are kept, so
+uninstall still removes those. You still need the Service Principal User role on each.
 
-## 5. `run` and `resume`
-`run` creates a suite run ID and runs, in order: `<prefix>_setup` (synthetic data, UC policies, masked notes, Genie
-Agent, GenAI objects; it also grants `USE SCHEMA` and binds the model service's EXECUTE grants and the clinicians'
-rate limit), the three persona jobs, `<prefix>_collect` and `<prefix>_audit`. Before the persona jobs it
-
-* gives each persona `CAN_READ` on the folder that holds the deployed notebooks, with a before/after receipt;
-* sets **`run_as`** on each deployed persona job to its persona and verifies it. This is re-asserted before every
-  run, because a redeploy resets it. The probe also checks it runs as exactly that persona (`expected_principal`):
-  if not, the persona job **fails** without writing results, and the runner records the SKIPs itself.
-
-`mode` must match the deployment (audit only on an audit-only deployment, demo only on a demo deployment; teardown
-ignores the widget and follows the deployed mode). Each step
-is logged in `lab_runner_steps`. If any step fails, the run **stops** (collect and audit never run on partial persona
-results). Fix the cause and run `action=resume` with `run_id`: it reruns the first step that didn't succeed and
-every step after it. Waits are bounded (per job) and the persona probe keeps its 65-second pauses for the
-rate-limit test. `approved_builders` / `cleartext_groups`: an empty widget keeps the allowlist the deployment
-already has; only when none is configured is the clinicians / PII readers group used.
-
-## 6. `results` and `evidence`
-`results` shows the latest suite exactly as the dashboard does, including **MISSING** (no result recorded) and
-**PENDING** (evidence not collected yet), and prints the dashboard link. The next day, `evidence` runs
-`<prefix>_evidence` with the personas' application IDs and shows the results again.
-
-## 7. Teardown
-* `teardown-plan` changes nothing: it runs the teardown job as a dry run and lists the identities and the bundle
-  resources that would be removed.
-* `teardown-apply` (resumable: rerun it after fixing whatever stopped it):
+## Uninstall
+* `uninstall-plan` (`./lab uninstall --plan`) changes nothing: it runs the teardown job as a dry run and lists the
+  identities, the dashboard, the evidence schedule and the bundle resources that would be removed.
+* `uninstall` shows the same plan, asks for confirmation, then (resumable: run it again after fixing whatever stopped
+  it):
   1. exports the latest suite to your home folder (`genai_governance_lab_exports/`, CSV + checksum metadata). If no
      results table exists, it skips the export only with positive evidence that no suite ran in this generation: the
      generation record shows no `run` and the runner's step log records no step. Otherwise it stops with *results
@@ -180,39 +221,68 @@ already has; only when none is configured is the clinicians / PII readers group 
      done) to the deployment folder and your home folder (`teardown-checkpoint-<binding>-<generation>.json`). A retry
      reuses the verified export, so it still works after the results tables are gone, and resumes from the checkpoint
      even after the deployment's jobs are gone;
-  2. runs `<prefix>_teardown` (demo; deletes only what `lab_manifest` records) and stops if anything fails. The runner
+  2. runs `<prefix>_teardown` (lab target; deletes only what `lab_manifest` records) and stops if anything fails. The runner
      passes the generation's sealed IDs to this job; it keeps the protected results tables and manifest for manual
      review unless every live protected-table ID still matches, so the teardown can be retried safely.
-     In both modes, before the generation's first `run`, the runner records whether each protected results table
+     In both targets, before the generation's first `run`, the runner records whether each protected results table
      (`suite_runs`, `test_catalogue`, `test_results`, `lab_setup_status`) was absent. On the first run, the runner uses
      plain `CREATE TABLE` for each one, reads the UC IDs immediately, and seals the complete set before launching any
      job; a table that appears after the absence check stops the run for manual review. Every job receives those IDs.
      Later runs update rows in place and keep the same IDs. Before
-     `run` or `resume`, the runner verifies every recorded ID; it also passes those sealed IDs to the jobs, whose
+     every `run`, the runner verifies every recorded ID; it also passes those sealed IDs to the jobs, whose
      shared write guard checks the target table again immediately before every write and never recreates a table with
-     a sealed ID. Any missing, changed, unreadable or unsealed ID stops downstream writes. **Audit-only deployments**
-     have no teardown job, so the runner itself removes their results tables with the same exact-ID proof. In both
+     a sealed ID. Any missing, changed, unreadable or unsealed ID stops downstream writes. **The audit target**
+     has no teardown job, so the runner itself removes their results tables with the same exact-ID proof. In both
      teardown paths, every protected table is checked first:
      a table may be dropped only if its live table ID equals the recorded one, and a table that is already gone is
      fine. If any table existed before the first run, has no recorded ID, or has a different ID (it was replaced),
      nothing is dropped: the tables are listed for manual review and the teardown stops. Otherwise each table is
      dropped (`DROP TABLE`, never `CASCADE`) and verified gone. This phase is resumable: a rerun after a partial drop
      treats the dropped tables as gone and drops the rest;
-  3. removes the `CAN_READ` entries the runner added, each only if it is still exactly that entry, then deletes only
+  3. removes the ACL entries the runner added (`CAN_READ` on the notebooks for each persona's application ID,
+     `CAN_USE` on the warehouse for each persona group), each only if it is still exactly that entry. A group entry
+     is removed only while the group of that name is still the group recorded when it was added (same immutable
+     ID, same name, the only group with that name); a renamed, replaced or duplicated group is manual review, checked
+     before any ACL is changed. The `<prefix>_teardown` job applies the same rule to the endpoint ACL entries it
+     removes. Then it deletes only
      identities with a **receipt**, only if the live ID, displayName and (service principals) applicationId all
      match it, and verifies each is gone. Only a structured not-found counts as gone, never an error message.
      Provided identities are released, not deleted. Anything else is **unresolved**: it stays recorded and the
      teardown stops before touching the schemas or jobs;
-  4. removes this deployment's own bundle resources, as recorded in its bundle state: model service, dashboard, the
+  4. removes this deployment's own bundle resources, as recorded in its bundle state and generation record: model service,
+     the results dashboard (only if its live ID, name and folder still match the record), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
-     and nothing is dropped; never `CASCADE`), then the jobs and the bundle's deployment folder. The Git folder is not
-     touched.
+     and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively, and where an
+     object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
+     The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), its
+     deployment ID and seq, the expected folders and a checksum, kept in the sealed generation record. It is never
+     sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
+     and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
+     only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals
+     only the record its own deploy wrote (read right after the deploy: same deployment ID, advanced seq, same
+     checksum when sealed). An authorized redeploy re-seals it: `./lab install`, or a `run` you confirmed
+     after preflight showed *re-seal*. Preflight lists **every** added, removed and changed entry (a full table, never
+     cut short) and the checksum of exactly that inventory; the confirmation is bound to that checksum, and if
+     `deployment.json` changed in between, the re-seal stops and asks you to run preflight again. Every synced entry
+     must also exist in the bundle source the runner runs from (your checkout or Git folder: same path, same notebook
+     or file type); an entry without one is refused even when confirmed, for `./lab install` too. A redeploy whose
+     content is identical (only the bundle's seq moved) is re-sealed without asking, after the same source check. A changed `deployment.json` with the same ID
+     and seq is an unexplained change: preflight shows STOP and uninstall deletes nothing. Uninstall uses only the
+     sealed inventory; the live `deployment.json` is just a consistency check (any difference: manual review, nothing
+     deleted). Before the first deletion the inventory is copied into the uninstall checkpoint (deployment folder and
+     home folder), and a resumed uninstall uses that copy, so it can still finish after `deployment.json` itself was
+     deleted. The bundle's and the runner's own record files are deleted last. Besides the inventory, only the
+     runner's own records and the recorded dashboards (ID and path) are deleted; folders only if they are on the
+     sealed folder list and empty by then. Anything else (a file under `state/` or `artifacts/` the bundle didn't
+     record, an extra folder, a same-name dashboard the lab has no record of, a file of an earlier lab version) is
+     listed for manual review: nothing in the folder is deleted and uninstall stops; run it again once you removed or
+     moved those items. The Git folder is not touched.
 
-**Deployment generations (deploy again after a teardown).** A deployment's first `personas`, `run` / `resume` (in
-**both** modes: an audit-mode run creates a generation too) or `teardown-apply` records a **generation ID** in its
+**Deployment generations (install again after an uninstall).** A deployment's first `run` (in
+**both** targets: an audit run creates a generation too) or `uninstall` records a **generation ID** in its
 folder (`runner/generation.json`, sealed and bound to the workspace, target, folder, lab names and the deployed audit
-job). `preflight`, `results`, `evidence` and `teardown-plan` only read it. `personas` and `run` also note in the
+job). `preflight`, `results` and `uninstall-plan` only read it. The persona step and `run` also note in the
 record that they started, before they change anything. The identity store, every receipt, every step-log row and
 every checkpoint carry the generation. Teardown deletes the folder, so deploying again starts a **new generation**, and nothing recorded for an earlier
 generation is reused: a checkpoint of another generation stops the teardown instead of being resumed, and an earlier
@@ -220,12 +290,12 @@ generation's *complete* checkpoint is never looked at for the new one. Without a
 only the single unfinished checkpoint of this lab binding, and only if neither the folder nor the identity store shows
 a newer generation.
 
-*Deploying again after a teardown:* teardown removes the deployment folder directly (not through `bundle destroy`),
+*Installing again after an uninstall:* teardown removes the deployment folder directly (not through `bundle destroy`),
 so a deploy that reuses an old local bundle cache can skip uploading the notebooks it believes are already there
-(seen with the CLI: `Files: 0 uploaded`). The notebook checks that every notebook the action's jobs use exists
-(`preflight`: all jobs; `run` / `resume`: setup, the persona jobs, collect and audit, or audit only in audit mode;
-`evidence`: the evidence job; teardown: the teardown job) and stops with this hint before any job starts. With the CLI, remove the local
-`.databricks/bundle/<target>` folder before deploying again.
+(seen with the CLI: `Files: 0 uploaded`). The runner checks that every notebook the action's jobs use exists
+(`preflight`: all jobs; `run`: setup, the persona jobs, collect and audit, or audit only for the audit target;
+uninstall: the teardown job) and stops with this hint before any job starts. `./lab uninstall` removes the local
+`.databricks/bundle/<target>` cache itself, so a later `./lab install` uploads every file again.
 
 **"Gone" means a structured not-found** in both the runner and the `<prefix>_teardown` job (SDK `NotFound` /
 `ResourceDoesNotExist`, a not-found error code, an HTTP 404, a not-found Spark error class). A permission error or a
@@ -236,12 +306,15 @@ Nothing else is removed. Account admins should still check their IdP (checklist 
 
 ## What stays manual
 M-01 … M-14 in [manual-steps.md](manual-steps.md) (the guardrail policy M-04 in particular), the account-level
-checks (`scripts/account_checks.py`), deploying the bundle (one click), and the checklist above.
+checks (`scripts/account_checks.py`), and the checklist above. None of them blocks a run: preflight and `results` list
+them, and the affected tests show MANUAL with the instruction.
 
-Also manual: anything teardown lists for **manual review** instead of deleting, because it can't prove the object is
-the lab's. Check each item, remove it by hand if it is, then rerun `teardown-apply` (which treats what is gone as
+Also manual: anything uninstall lists for **manual review** instead of deleting, because it can't prove the object is
+the lab's. Check each item, remove it by hand if it is, then run `uninstall` again (which treats what is gone as
 done). The cases are:
 - audit results tables that existed before the deployment's first run, have no recorded table ID, or were replaced;
 - identities or ACL entries whose live state no longer matches their receipt;
+- a results dashboard that was renamed or moved, or whose folder can't be read;
+- anything in the deployment folder the lab can't prove it created (see the last uninstall phase);
 - Genie spaces without creation proof;
 - objects left in a schema after the scoped cleanup.

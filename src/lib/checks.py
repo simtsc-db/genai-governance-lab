@@ -539,6 +539,9 @@ _CLAUSES = [
     re.compile(rf"function '(?P<name>[A-Za-z0-9_.-]+)' not found", re.I),
     # Vector search: "Insufficient permissions for UC entity a.b.idx"
     re.compile(rf"insufficient permissions for UC entity {_NAME}(?=[\s\\\"',.]|$)", re.I),
+    # Unity Gateway model service (seen live): "User does not have permission to use model service 'c.s.svc'".
+    # Using a model service requires EXECUTE on it, so the clause names that privilege implicitly.
+    re.compile(rf"does not have permission to use model service {_NAME}(?=[\s.,;:)\\\"]|$)", re.I),
     # Serving: "You do not have permission to query the endpoint. name: ep"
     re.compile(rf"permission to (?P<priv>query) the endpoint\. name: (?P<name>[A-Za-z0-9_.-]+)", re.I),
     # MLflow: "does not have permission to 'View' experiment with id 123"
@@ -567,6 +570,9 @@ def message_only(msg) -> str:
     return re.split(r"\n\s+at [\w.$]+\(", m)[0]
 
 
+_IMPLIED_PRIV = {"permission to use model service": "EXECUTE"}
+
+
 def denial_clause(msg) -> tuple | None:
     """(privilege or None, securable name) from the first recognised denial clause, else None."""
     m = message_only(msg)
@@ -575,7 +581,9 @@ def denial_clause(msg) -> tuple | None:
         if hit:
             d = hit.groupdict()
             name = d.get("name") or next((g for g in hit.groups()[::-1] if g), "")
-            return (_norm(d["priv"]) if d.get("priv") else None), _norm_name(name)
+            implied = next((v for k, v in _IMPLIED_PRIV.items() if k in hit.group(0).lower()), None)
+            priv = _norm(d["priv"]) if d.get("priv") else implied
+            return priv, _norm_name(name)
     return None
 
 
@@ -619,7 +627,7 @@ def first_line(e, n: int = 300) -> str:
 
 
 # --------------------------------------------------------------------------------------------
-# "Gone": one rule for the runner (00_run_lab) and the teardown notebook (99_teardown)
+# "Gone": one rule for the runner (runner.py) and the teardown notebook (99_teardown)
 # --------------------------------------------------------------------------------------------
 NOT_FOUND_CODES = {"SCIM_404", "NOT_FOUND", "RESOURCE_DOES_NOT_EXIST", "SCHEMA_DOES_NOT_EXIST", "TABLE_DOES_NOT_EXIST",
                    "TABLE_OR_VIEW_NOT_FOUND", "RESOURCE_NOT_FOUND"}
@@ -751,6 +759,41 @@ def is_marked(display_name, external_id) -> bool:
 
 # The exact (title, description) pairs lab versions have set on their Genie space: the earlier version's and the
 # current one (LAB_GENIE_TITLE / LAB_GENIE_DESCRIPTION, used by 16_genie_agent to create and update the space).
+def groups_named(w, display_name: str) -> list:
+    """[(id, displayName)] of the workspace-visible groups named exactly display_name (filter, then compare in code)."""
+    principal(display_name, "group")
+    return [(str(g.id), g.display_name) for g in w.groups.list(filter=f'displayName eq "{display_name}"')
+            if g.display_name == display_name]
+
+
+def group_identity_verdict(recorded_id, display_name: str, named: list, by_id) -> str | None:
+    """None if the group the permissions API names `display_name` is provably the group recorded at grant time,
+    else why not. ACL entries name groups; a group that was renamed, or deleted and recreated under the same name, is
+    another principal, so an entry is only removed while ID and name still agree.
+    named  [(id, displayName)] of the live groups with that name; by_id: the live group with the recorded ID as
+           (id, displayName), None if it is gone (structured not-found), or {'error': ...}"""
+    if not recorded_id:
+        return "no group ID was recorded when the entry was added"
+    if isinstance(by_id, dict):
+        return f"couldn't read group {recorded_id}: {by_id.get('error')}"
+    if by_id is None:
+        return f"group {recorded_id} no longer exists" + (" (another group now has its name)" if named else "")
+    if by_id[1] != display_name:
+        return f"group {recorded_id} is now named {by_id[1]!r}, not {display_name!r}"
+    if len(named) != 1 or str(named[0][0]) != str(recorded_id):
+        return f"the group named {display_name!r} is not (only) group {recorded_id}: {named}"
+    return None
+
+
+def lab_synthetic_tag(endpoint) -> str | None:
+    """The value of the endpoint's lab_synthetic tag (None if untagged). The lab changes an existing serving endpoint's
+    ACL only while this is exactly 'true'."""
+    for t in getattr(endpoint, "tags", None) or []:
+        if getattr(t, "key", None) == "lab_synthetic":
+            return getattr(t, "value", None)
+    return None
+
+
 LAB_GENIE_TITLE = "Clinic visits (GenAI governance lab)"
 LAB_GENIE_DESCRIPTION = "Synthetic visit data. Unity Catalog masks and a row filter apply per user. GenAI governance lab."
 LAB_GENIE_PAIRS = (

@@ -7,11 +7,11 @@
 # MAGIC rest of each ACL is kept as it is now). Probe objects from B-01 … B-05 and B-04b are deleted by their recorded,
 # MAGIC pattern-checked names.
 # MAGIC
-# MAGIC * `dry_run=true` (default for `scripts/teardown.sh --dry-run`) lists what would be deleted and changes nothing.
-# MAGIC * If any deletion fails the task **fails**, so `scripts/teardown.sh` stops before `bundle destroy`.
+# MAGIC * `dry_run=true` (default; `uninstall-plan`) lists what would be deleted and changes nothing.
+# MAGIC * If any deletion fails the task **fails**, so uninstall stops before it removes anything else.
 # MAGIC
-# MAGIC `databricks bundle destroy` then removes the schemas, jobs, model service and dashboard;
-# MAGIC `scripts/teardown.sh` removes the persona identities that bootstrap recorded as created by it.
+# MAGIC Started only by the runner's uninstall (`./lab uninstall` or the RUN notebook), which then removes the persona
+# MAGIC identities it holds creation receipts for, the dashboard, the jobs, the model service and the schemas.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
@@ -36,6 +36,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
+from checks import (group_identity_verdict, groups_named)
 from checks import (PERSONAS, name, q, qp, principal, first_line, paginate, has_proof, genie_space_owned, lab_names,
                     is_not_found, attempt, sealed_table_ids, drop_sealed_tables)
 from databricks.sdk import WorkspaceClient
@@ -284,13 +285,33 @@ def remove_acl_entries(obj_type, obj_id, entries):
                                              permission_level=p.permission_level))
     w.permissions.set(obj_type, obj_id, access_control_list=keep)
 
+def group_by_id(gid):
+    """(id, displayName) of the live group; None after a structured not-found; {'error': ...} otherwise."""
+    try:
+        g = w.groups.get(str(gid))
+        return str(g.id), g.display_name
+    except Exception as e:
+        return None if is_not_found(e) else {"error": first_line(e, 120)}
+
 acl = {}
 for it in by.get("acl_entry", []):
     obj_type, obj_id, ptype, who, lvl = it["object_id"].split("|")
-    if proven(it):
-        acl.setdefault((obj_type, obj_id), set()).add((who, lvl))
-    else:
+    if not proven(it):
         manual.append(f"{obj_type} {obj_id}: {who} {lvl} (recorded without before/after proof; not revoked)")
+        continue
+    # Before any ACL change: the group the entry names must still be the group recorded when it was added.
+    try:
+        gid = (json.loads(it.get("detail") or "{}") or {}).get("group_id")
+    except (TypeError, ValueError):
+        gid = None
+    try:
+        why = group_identity_verdict(gid, who, groups_named(w, who), group_by_id(gid) if gid else None)
+    except Exception as e:
+        why = f"couldn't look up group {who}: {first_line(e, 100)}"
+    if why:
+        manual.append(f"{obj_type} {obj_id}: {who} {lvl} not revoked ({why})")
+        continue
+    acl.setdefault((obj_type, obj_id), set()).add((who, lvl))
 for (obj_type, obj_id), entries in acl.items():
     step(f"remove lab ACL entries {sorted(entries)} from {obj_type} {obj_id}",
          lambda t=obj_type, i=obj_id, e=entries: remove_acl_entries(t, i, e))

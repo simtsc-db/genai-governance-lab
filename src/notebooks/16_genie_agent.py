@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 16 · Genie Agent (DEMO mode)
+# MAGIC # 16 · Genie Agent (lab target)
 # MAGIC Creates (or updates) the lab Genie Agent over `patient_visits` and `clinical_notes_masked`
 # MAGIC and sets its permissions, the controls from the deck's **Layer 4a**:
 # MAGIC

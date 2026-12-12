@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 20 · Audit workspace settings (AUDIT mode, read-only)
+# MAGIC # 20 · Audit workspace settings (read-only; both targets)
 # MAGIC Reads settings that the deck covers in Layers 1, 4 and 6 and records them in `test_results`.
 # MAGIC It **changes nothing** outside the lab's results schema. Account-level settings (cross-Geo enforcement,
 # MAGIC partner-powered AI enforcement, budgets, serverless egress) are read by `scripts/account_checks.py`
@@ -39,7 +39,8 @@ for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("warehous
 C, S = name(dbutils.widgets.get("catalog")), name(dbutils.widgets.get("schema"))
 WH, REGION = dbutils.widgets.get("warehouse_id"), dbutils.widgets.get("expected_region")
 MAX_DAYS = int(dbutils.widgets.get("max_token_days") or 90)
-MODE = dbutils.widgets.get("mode") if dbutils.widgets.get("mode") in ("audit", "demo") else "audit"
+# mode = the bundle target (audit | lab); the lab target runs the full ("demo") suite of expectations/controls.yml
+MODE = {"audit": "audit", "lab": "demo", "demo": "demo"}.get(dbutils.widgets.get("mode"), "audit")
 if WH:
     name(WH, "warehouse_id")
 T = f"{q(C)}.{q(S)}"

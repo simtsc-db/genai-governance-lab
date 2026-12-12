@@ -1,14 +1,28 @@
-"""Workspace-native runner for the GenAI governance lab (src/notebooks/00_run_lab.py).
+"""The one runner of the GenAI governance lab, shared by the shell (./lab, src/lib/lab_cli.py) and the Git folder
+(the RUN notebook). Same actions, same validation, same safety rules on both paths:
 
-The bundle is deployed once (Git folder > Deploy, or the CLI); this module drives everything else from one notebook:
-preflight, personas, run / resume, results, evidence, teardown-plan, teardown-apply. It uses the same validation and
-naming as the job notebooks and the CLI scripts (checks.py).
+  preflight       what `run` would do: a short table (will run / will SKIP and why / needs a manual step). Changes
+                  nothing.
+  run             idempotent and resumable. audit target: preflight -> audit -> results. lab target: preflight ->
+                  personas -> setup -> persona tests -> collect -> audit -> results, then one evidence run scheduled
+                  about 24 hours later. Finished steps are skipped; an unfinished suite is resumed. Asks for
+                  confirmation (shell prompt / notebook `confirm` widget) before it changes anything.
+  results         the latest suite, MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard.
+  evidence        lab target: run the evidence job now for the latest finished suite (the fallback when its
+                  scheduled run didn't happen).
+  uninstall-plan  what uninstall would remove (changes nothing).
+  uninstall       export -> everything the lab created, incl. personas, dashboard, schedule, jobs, schemas.
+
+Two bundle targets, each with a fixed suite (no mode setting): `audit` (read-only checks, results schema, one job)
+and `lab` (sandbox + personas + every test). Settings: catalog, prefix, warehouse (blank = first available serverless
+warehouse) and, for the lab target, the account ID. Optional endpoints are discovered or SKIP with a reason.
 
 Rule: when ownership or state can't be proven, fail closed (stop, record unresolved, or list for manual review).
 
 * Every input is validated with the strict patterns in checks.py before it reaches SQL, a URL or an API body.
 * The deployment is identified from its own bundle state (state/resources.json or terraform.tfstate): the job
-  <prefix>_audit, the lab schema catalog.schema and the IDs the bundle recorded. The requested mode must match it.
+  <prefix>_audit, the lab schema catalog.<prefix>_genai_<target> and the IDs the bundle recorded. Its jobs must be
+  the requested target's (a lab deployment has the sandbox jobs, an audit deployment has only the audit job).
 * Identity store: two tables in the lab schema that THIS runner created (a creation record with the tables' UC IDs
   is kept in the deployment folder; a table that exists without it is never trusted). It is checked for effective,
   including inherited, write privileges before use. Receipts (identities the runner created, with creation proof)
@@ -18,12 +32,12 @@ Rule: when ownership or state can't be proven, fail closed (stop, record unresol
   principals) applicationId all match; an ACL entry only if it is still exactly the entry recorded. "Gone" means a
   structured not-found (SDK NotFound / SCIM_404 / *_DOES_NOT_EXIST), never error text.
 * Deployment generation: each deployment folder gets a generation ID (runner/generation.json, sealed, bound to the
-  workspace, target, root, lab names and the deployed audit job) the first time personas, run / resume (both modes)
-  or teardown-apply use it; personas and run note in it that they started. Teardown skips the export only with
+  workspace, target, root, lab names and the deployed audit job) the first time run (both targets) or uninstall use
+  it; personas and run note in it that they started. Teardown skips the export only with
   positive evidence that no suite ran (generation record and step log), else it stops.
 * The runner records the protected results tables' absence before the first run, plain-creates them, then seals their
   UC table IDs before launching the first writer. Every writer gets those IDs and verifies them immediately before
-  writing. Audit-only teardown drops only exact ID matches, else manual review and stop.
+  writing. Audit-target uninstall drops only exact ID matches, else manual review and stop.
   The identity store record, every receipt and every teardown checkpoint carry it. A redeploy after teardown is a new
   generation, so nothing recorded for an earlier one (in particular a 'complete' checkpoint) is ever reused for it.
 * Teardown is resumable: a sealed checkpoint (sha256) with the generation, the verified export, the identity receipts
@@ -31,7 +45,11 @@ Rule: when ownership or state can't be proven, fail closed (stop, record unresol
   Schemas are dropped only when empty.
 * Persona jobs run as the persona service principals: run_as is set on the deployed jobs after the personas exist and
   re-asserted before every run (a redeploy resets it). A persona job that runs as anyone else fails; the runner
-  records the SKIPs and stops, and resume reruns that step and everything after it.
+  records the SKIPs and stops, and the next run resumes that step and everything after it.
+* The results dashboard is created by the runner (once per deployment generation, in the deployment folder, recorded
+  in the generation record) and bound to the warehouse the run uses; uninstall trashes it only if its live ID and
+  name still match the record. The evidence job's one-off schedule is recorded the same way and removed first.
+* Nothing the runner changes happens before the preflight table was shown and confirmed.
 
 Pure helpers are unit-tested in test_checks.py / test_runner.py; everything that calls Databricks takes the
 WorkspaceClient, the table adapter and the file reader/writer as arguments, so it can be faked.
@@ -52,11 +70,12 @@ from dataclasses import dataclass, field
 
 from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
                     RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
-                    is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
-                    q, run_id_ok, sealed_table_drop_decision, valid_lookback_days, verify_sealed_table_id)
+                    group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
+                    q, sealed_table_drop_decision, verify_sealed_table_id)
 
-ACTIONS = ("preflight", "personas", "run", "resume", "results", "evidence", "teardown-plan", "teardown-apply")
-MODES = ("demo", "audit")
+ACTIONS = ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
+TARGETS = ("audit", "lab")
+MODE_OF = {"audit": "audit", "lab": "demo"}        # the suite each target runs (suite_runs.mode, controls.yml modes)
 _ACCOUNT_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ACCOUNT_SCIM = "/api/2.0/account/scim/v2"          # account SCIM through the workspace-domain proxy
 UC = "/api/2.1/unity-catalog"
@@ -71,35 +90,30 @@ STORE_PROP, BINDING_PROP, KIND_PROP = "genai_governance_lab.store_id", "genai_go
 WRITE_PRIVS = {"MODIFY", "ALL_PRIVILEGES", "MANAGE"}
 GUARD_MARK = "LAB_IDENTITY_GUARD"                  # 30_persona_probe raises with this when the identity is wrong
 # Protected results tables written by setup/audit jobs and the runner. Every generation records their absence before
-# its first writer and seals IDs after creation. In demo mode lab_teardown drops them from lab_manifest; an audit-only
-# deployment has no teardown job, so the runner drops only exact recorded/live ID matches.
+# its first writer and seals IDs after creation. In the lab target lab_teardown drops them from lab_manifest; the
+# audit target has no teardown job, so the runner drops only exact recorded/live ID matches.
 AUDIT_RESULT_TABLES = ("suite_runs", "test_catalogue", "test_results", "lab_setup_status")
 AUDIT_RESULT_COLUMNS = {"suite_runs": SUITE_RUNS_COLS, "test_catalogue": CATALOGUE_COLS,
                         "test_results": RESULTS_TABLE_COLS, "lab_setup_status": SETUP_STATUS_COLS}
 GEN_FILE = "generation.json"                       # under <root>/runner: the deployment generation record
 GEN_RE = re.compile(r"^gen-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
+WAREHOUSE_ROLES = ("clinicians", "pii_readers", "outsiders")   # persona groups that get CAN_USE on the warehouse
+EVIDENCE_DELAY_H = 24                              # audit logs and gateway usage arrive within about a day
 
-# (widget, default, label). No default points at a specific workspace, catalog, warehouse or identity.
+# (key, default, label): the notebook widgets and the shell settings. No default points at a specific workspace,
+# catalog, warehouse or identity. The two manual_* keys are an optional fallback for pre-provisioned personas.
 WIDGETS = [
     ("action", "preflight", "action"),
-    ("mode", "demo", "mode (demo | audit)"),
+    ("target", "lab", "target (the one you deployed)"),
     ("catalog", "", "catalog"),
-    ("schema", "genie_governance_lab", "schema"),
-    ("resource_prefix", DEFAULT_PREFIX, "resource_prefix"),
-    ("persona_prefix", DEFAULT_PREFIX, "persona_prefix"),
-    ("account_id", "", "account_id (demo)"),
-    ("warehouse_id", "", "warehouse_id"),
-    ("vs_endpoint", "", "vs_endpoint (optional)"),
-    ("agent_endpoint", "", "agent_endpoint (optional)"),
-    ("ka_endpoint", "", "ka_endpoint (optional)"),
-    ("expected_policy", "", "expected_policy (G-02)"),
-    ("approved_builders", "", "approved_builders"),
-    ("cleartext_groups", "", "cleartext_groups"),
-    ("usage_lookback_days", "30", "usage_lookback_days"),
-    ("run_id", "", "run_id (resume)"),
-    ("manual_app_ids", "", "manual: app IDs clinician,pii_reader,outsider"),
-    ("manual_groups", "", "manual: groups clinicians,pii_readers,all_facilities,outsiders"),
+    ("prefix", DEFAULT_PREFIX, "prefix"),
+    ("warehouse_id", "", "warehouse_id (blank = first serverless)"),
+    ("account_id", "", "account_id (lab target)"),
+    ("confirm", "no", "confirm (yes = make the changes preflight lists)"),
+    ("manual_app_ids", "", "optional: existing persona app IDs clinician,pii_reader,outsider"),
+    ("manual_groups", "", "optional: existing groups clinicians,pii_readers,all_facilities,outsiders"),
 ]
+SETTINGS = ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups")
 
 # Bounded waits (seconds) per job; persona jobs include two 65 s rate-limit pauses.
 JOB_TIMEOUT = {"lab_setup": 3600, "lab_persona_clinician": 2700, "lab_persona_pii_reader": 2700,
@@ -124,6 +138,18 @@ class Stop(Exception):
     """A clear, expected stop condition (message is shown to the user)."""
 
 
+class NotConfirmed(Stop):
+    """The preflight table wasn't confirmed: nothing was changed."""
+
+
+class Unprotected(Stop):
+    """The identity store can be written by others: its receipts are never trusted to delete anything."""
+
+
+class PendingAccountAdmin(Stop):
+    """Uninstall removed everything it could; some receipted service principals wait for an account admin."""
+
+
 class NoDeployment(Stop):
     """No bundle deployment matches (as opposed to an ambiguous or inconsistent one): only then may teardown resume
     from a home-folder checkpoint."""
@@ -132,26 +158,40 @@ class NoDeployment(Stop):
 # --------------------------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------------------------
+def lab_schema(prefix: str, target: str) -> str:
+    """The lab schema of a target: <prefix>_genai_<target> (resources/lab.schema.yml)."""
+    if target not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+    return f"{prefix_ok(prefix, 'prefix')}_genai_{target}"
+
+
 @dataclass(frozen=True)
 class Config:
     action: str
-    mode: str
+    target: str
     catalog: str
-    schema: str
-    resource_prefix: str
-    persona_prefix: str
-    account_id: str = ""
+    prefix: str
     warehouse_id: str = ""
-    vs_endpoint: str = ""
-    agent_endpoint: str = ""
-    ka_endpoint: str = ""
-    expected_policy: str = ""
-    approved_builders: tuple = ()
-    cleartext_groups: tuple = ()
-    usage_lookback_days: int = 30
-    run_id: str = ""
+    account_id: str = ""
+    confirm: bool = False
     manual_app_ids: tuple = ()
     manual_groups: tuple = ()
+
+    @property
+    def mode(self) -> str:
+        return MODE_OF[self.target]
+
+    @property
+    def schema(self) -> str:
+        return lab_schema(self.prefix, self.target)
+
+    @property
+    def resource_prefix(self) -> str:
+        return self.prefix
+
+    @property
+    def persona_prefix(self) -> str:
+        return self.prefix
 
     @property
     def full_schema(self) -> str:
@@ -171,7 +211,7 @@ def _fail(msg):
 
 
 def parse_config(raw: dict) -> Config:
-    """Validate every widget; raises ConfigError listing every problem at once."""
+    """Validate every setting; raises ConfigError listing every problem at once."""
     g = {k: str(raw.get(k, d) if raw.get(k) is not None else d).strip() for k, d, _ in WIDGETS}
     errors, out = [], {}
 
@@ -182,33 +222,22 @@ def parse_config(raw: dict) -> Config:
             errors.append(f"{key}: {e}")
 
     check("action", lambda v: v if v in ACTIONS else _fail(f"one of {', '.join(ACTIONS)}"))
-    check("mode", lambda v: v if v in MODES else _fail("demo or audit"))
+    check("target", lambda v: v if v in TARGETS else _fail("audit or lab"))
     check("catalog", lambda v: name(v, "catalog") if v else _fail("required"))
-    check("schema", lambda v: name(v, "schema"))
-    check("resource_prefix", lambda v: prefix_ok(v, "resource_prefix"))
-    check("persona_prefix", lambda v: prefix_ok(v, "persona_prefix"))
+    check("prefix", lambda v: prefix_ok(v, "prefix"))
     check("account_id", lambda v: v if not v or _ACCOUNT_RE.fullmatch(v) else
           _fail("the account ID is a lowercase UUID (Account console > your profile menu)"))
-    for k in ("warehouse_id", "vs_endpoint", "agent_endpoint", "ka_endpoint", "expected_policy"):
-        check(k, lambda v, k=k: name(v, k) if v else "")
-    check("approved_builders", lambda v: tuple(principal(x, "approved builder") for x in _csv(v)))
-    check("cleartext_groups", lambda v: tuple(principal(x, "cleartext group") for x in _csv(v)))
-    check("usage_lookback_days", valid_lookback_days)
-    check("run_id", lambda v: run_id_ok(v) if v else "")
+    check("warehouse_id", lambda v: name(v, "warehouse_id") if v else "")
+    check("confirm", lambda v: v.lower() in ("yes", "y", "true") if v.lower() in ("yes", "y", "true", "no", "n",
+                                                                                   "false", "") else _fail("yes or no"))
     check("manual_app_ids", lambda v: tuple(app_id(x).lower() for x in _csv(v)))
     check("manual_groups", lambda v: tuple(principal(x, "group") for x in _csv(v)))
     if not errors:
-        a = out["action"]
-        if a == "resume" and not out["run_id"]:
-            errors.append("run_id: required for action=resume (the suite run ID printed by action=run)")
-        if a in ("run", "resume", "evidence") and not out["warehouse_id"]:
-            errors.append("warehouse_id: required for this action (serverless SQL warehouse ID)")
-        if out["mode"] == "demo" and a in ("personas", "run", "resume", "evidence", "teardown-plan", "teardown-apply") \
-                and not out["account_id"]:
-            errors.append("account_id: required in demo mode (identity records are bound to the account)")
+        if out["target"] == "audit" and (out["manual_app_ids"] or out["manual_groups"]):
+            errors.append("manual_app_ids / manual_groups: the audit target has no personas")
         errors += manual_identity_errors(out["manual_app_ids"], out["manual_groups"])
     if errors:
-        raise ConfigError("invalid widgets:\n  " + "\n  ".join(errors))
+        raise ConfigError("invalid settings:\n  " + "\n  ".join(errors))
     return Config(**out)
 
 
@@ -293,17 +322,24 @@ def match_deployment(cfg: Config, job_id, state: dict) -> str | None:
     return None
 
 
-def check_mode(action: str, requested: str, dep: Deployment):
-    """The requested mode must be the deployment's mode (as the CLI path insists): audit only on an audit-only
-    deployment, demo only on a demo deployment. Teardown always follows the deployment's actual mode."""
+def suite_mode_of(value: str | None) -> str | None:
+    """The suite a deployed audit job runs, from its `mode` base parameter (${bundle.target}: audit | lab)."""
+    return {"audit": "audit", "lab": "demo", "demo": "demo"}.get(str(value or ""), value or None)
+
+
+def check_target(cfg: Config, dep: Deployment):
+    """The deployment must be a consistent deployment of the requested target: its jobs (sandbox jobs or only the
+    audit job), the suite its audit job runs, and the bundle target it was deployed as. Uninstall follows the
+    deployment's actual content (it removes whatever that deployment holds) but still needs a consistent one."""
     if dep.audit_mode and dep.audit_mode != dep.mode:
-        raise Stop(f"inconsistent deployment at {dep.root}: its jobs are {dep.mode}-mode but its audit job was "
-                   f"deployed with mode={dep.audit_mode}; redeploy the bundle")
-    if action.startswith("teardown"):
+        raise Stop(f"inconsistent deployment at {dep.root}: its jobs are {'lab' if dep.mode == 'demo' else 'audit'}-"
+                   f"target jobs but its audit job runs the {dep.audit_mode} suite; install it again")
+    if cfg.action.startswith("uninstall"):
         return
-    if requested != dep.mode:
-        raise Stop(f"mode={requested}, but the deployment at {dep.root} (target {dep.target}) is a {dep.mode}-mode "
-                   f"deployment. Use mode={dep.mode}, or deploy a {requested}-mode target.")
+    if dep.mode != cfg.mode or (dep.target in TARGETS and dep.target != cfg.target):
+        got = dep.target if dep.target in TARGETS else ("lab" if dep.mode == "demo" else "audit")
+        raise Stop(f"target={cfg.target}, but the deployment at {dep.root} is the {got} target. Use target={got}, "
+                   f"or install the {cfg.target} target.")
 
 
 def _kind(dep) -> str:
@@ -343,11 +379,13 @@ def find_deployment(w, cfg: Config, read_text) -> Deployment:
         nb = settings_task.notebook_task if settings_task else None
         matches.append(Deployment(root=posixpath.dirname(state_dir), state_dir=state_dir, target=target,
                                   source_root=source_root_of(nb.notebook_path if nb else None),
-                                  audit_mode=((nb.base_parameters or {}).get("mode") if nb else None), **st))
+                                  audit_mode=suite_mode_of((nb.base_parameters or {}).get("mode") if nb else None),
+                                  **st))
     if not matches:
-        raise NoDeployment(f"No bundle deployment of the lab found for {cfg.full_schema} with resource_prefix "
-                   f"'{cfg.resource_prefix}' (looked for the job '{audit}'). Deploy the bundle first (Git folder > "
-                   "Deploy, docs/workspace-setup.md) with the same catalog, schema and resource_prefix."
+        raise NoDeployment(f"No installed {cfg.target} target of the lab found for {cfg.full_schema} with prefix "
+                   f"'{cfg.prefix}' (looked for the job '{audit}'). Install it first: ./lab install {cfg.target} "
+                   f"(shell), or Deploy the {cfg.target} target from the Git folder (docs/workspace-setup.md), with "
+                   "the same catalog and prefix."
                    + ("\n  " + "\n  ".join(notes) if notes else ""))
     if len(matches) > 1:
         raise Stop(f"{len(matches)} deployments match {cfg.full_schema} / {cfg.resource_prefix}: "
@@ -361,7 +399,7 @@ def persona_jobs(w, dep: Deployment) -> dict:
     for p in PERSONAS:
         jid = dep.jobs.get(f"lab_persona_{p}")
         if not jid:
-            raise Stop(f"the deployment has no lab_persona_{p} job (audit-only deployment?)")
+            raise Stop(f"the deployment has no lab_persona_{p} job (audit target?)")
         tasks = w.jobs.get(int(jid)).settings.tasks or []
         bp = (tasks[0].notebook_task.base_parameters or {}) if tasks and tasks[0].notebook_task else {}
         if bp.get("persona") != p:
@@ -492,6 +530,34 @@ def unseal(text: str, what: str) -> dict:
     return d
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def owner_identity_kind(w, owner: str) -> str | None:
+    """'user' | 'service_principal' | 'group' | None (unknown) for a Unity Catalog owner name, from workspace SCIM.
+    UC names a service principal by its application ID, a user by userName, a group by displayName. Only an exact,
+    single match counts; anything else is unknown (and then not trusted)."""
+    try:
+        principal(owner, "catalog owner")          # validated before it goes into a SCIM filter
+    except ValueError:
+        return None
+
+    def found(kind, flt, key):
+        try:
+            r = w.api_client.do("GET", f"/api/2.0/preview/scim/v2/{kind}", query={"filter": flt}) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        return [x for x in (r.get("Resources") or []) if str(x.get(key) or "").lower() == owner.lower()]
+    if _UUID_RE.fullmatch(owner.lower()):
+        sp = found("ServicePrincipals", f'applicationId eq "{owner}"', "applicationId")
+        return "service_principal" if sp and len(sp) == 1 else None
+    if "@" in owner:
+        u = found("Users", f'userName eq "{owner}"', "userName")
+        return "user" if u and len(u) == 1 else None
+    g = found("Groups", f'displayName eq "{owner}"', "displayName")
+    return "group" if g else None
+
+
 def unexpected_writers(effective: dict, allowed: set) -> list:
     """Principals other than `allowed` with an effective (direct or inherited) write privilege, from the UC
     effective-permissions response."""
@@ -516,8 +582,45 @@ def receipt_proof_ok(rec: dict) -> bool:
     if not isinstance(p, dict) or p.get("confirmed_absent_before") is not True:
         return False
     if rec.get("kind") == "acl":
-        return p.get("before") == [] and p.get("after") == ["CAN_READ"]
+        level = acl_level(rec)
+        return level in ACL_LEVELS and p.get("before") == [] and p.get("after") == [level]
     return p.get("marker") == identity_marker(rec.get("display_name") or "")
+
+
+# ACL entries the runner adds, each with a before/after receipt: CAN_READ for a persona service principal on the
+# notebooks' folder, CAN_USE for a persona group on the run's SQL warehouse.
+ACL_LEVELS = ("CAN_READ", "CAN_USE")
+# Receipt states uninstall still has to resolve (an earlier attempt may have left them unresolved or pending).
+OPEN_RECEIPT_STATES = ("active", "unresolved", "pending_account_admin")
+PRINCIPAL_FIELD = {"service_principal": "service_principal_name", "group": "group_name"}
+
+
+def _proof(rec: dict) -> dict:
+    try:
+        p = json.loads(rec.get("proof") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return p if isinstance(p, dict) else {}
+
+
+def acl_level(rec: dict) -> str:
+    """The level an ACL receipt records (receipts written before CAN_USE existed are CAN_READ)."""
+    return str(_proof(rec).get("level") or "CAN_READ")
+
+
+def acl_principal(rec: dict) -> tuple:
+    """(principal type, name) of an ACL receipt: a service principal (application ID) or a group (display name)."""
+    p = _proof(rec)
+    ptype = p.get("principal_type") or "service_principal"
+    who = p.get("principal") if ptype == "group" else rec.get("application_id")
+    return ptype, str(who or "")
+
+
+def direct_levels(acl: list, ptype: str, who: str) -> list:
+    """Direct (non-inherited) levels of one principal in an access control list."""
+    field_ = PRINCIPAL_FIELD[ptype]
+    return [getattr(p.permission_level, "value", str(p.permission_level)) for a in acl
+            if getattr(a, field_, None) == who for p in (a.all_permissions or []) if not p.inherited]
 
 
 def decide_identity(found: list, receipt: dict | None, display_name: str) -> tuple:
@@ -566,18 +669,19 @@ def identity_teardown_action(rec: dict, live) -> tuple:
 
 
 def acl_teardown_action(rec: dict, live_levels) -> tuple:
-    """The CAN_READ entry the runner added. live_levels: the SP's direct (non-inherited) levels on the object now, or
-    None after a structured 404 for the object. -> ('remove' | 'gone' | 'unresolved', reason)"""
+    """The entry the runner added (CAN_READ / CAN_USE). live_levels: the principal's direct (non-inherited) levels on
+    the object now, or None after a structured 404 for the object. -> ('remove' | 'gone' | 'unresolved', reason)"""
     if not receipt_proof_ok(rec):
         return "unresolved", "ACL receipt has no before/after proof"
+    want = acl_level(rec)
     if live_levels is None:
         return "gone", "object gone (structured 404)"
     levels = sorted(live_levels)
     if not levels:
         return "gone", "entry already removed"
-    if levels == ["CAN_READ"]:
-        return "remove", "live entry is exactly the recorded CAN_READ"
-    return "unresolved", f"live entry is now {levels}, not the recorded CAN_READ: manual review"
+    if levels == [want]:
+        return "remove", f"live entry is exactly the recorded {want}"
+    return "unresolved", f"live entry is now {levels}, not the recorded {want}: manual review"
 
 
 def manual_steps(cfg: Config, me: str, failed: str = "") -> str:
@@ -596,7 +700,8 @@ def manual_steps(cfg: Config, me: str, failed: str = "") -> str:
              "5. Workspace settings > Identity and access > Service principals: give each 'Workspace access' and "
              "'Databricks SQL access'",
              f"6. Each service principal > Permissions: grant 'Service principal: User' to {me} (needed to set run_as)",
-             "7. Rerun 00_run_lab action=personas with",
+             "7. Run again with the two optional settings (RUN notebook widgets, or ./lab install lab --manual-app-ids "
+             "... --manual-groups ...)",
              "     manual_app_ids = <clinician app ID>,<pii_reader app ID>,<outsider app ID>",
              f"     manual_groups  = {gr['clinicians']},{gr['pii_readers']},{gr['all_facilities']},{gr['outsiders']}",
              "   Identities given this way are bound as 'provided' and never deleted by teardown. Receipts of identities",
@@ -685,7 +790,7 @@ def guard_skip_rows(persona: str, reason: str, run_id: str, catalogue: dict, ts=
         exp = (meta.get("expected") or {}).get(persona, "")
         rows.append({"run_id": run_id, "test_id": tid, "layer": int(meta.get("layer", 0)),
                      "title": meta.get("title", tid), "persona": persona, "status": "SKIP", "expected": str(exp),
-                     "observed": reason[:2000], "evidence": json.dumps({"recorded_by": "00_run_lab (trusted)"}),
+                     "observed": reason[:2000], "evidence": json.dumps({"recorded_by": "runner (trusted)"}),
                      "doc_url": meta.get("doc", ""), "ts": ts or now()})
     return rows
 
@@ -710,9 +815,543 @@ def summarize_results(rows: list) -> dict:
             "mode": next((r.get("suite_mode") for r in rows if r.get("suite_mode")), None)}
 
 
+def rows_csv(rows: list) -> str:
+    """CSV text of result rows (dicts), column order of the first row, None as empty."""
+    cols = list(rows[0].keys()) if rows else []
+    buf = io.StringIO()
+    wr = csv.writer(buf)
+    wr.writerow(cols)
+    for d in rows:
+        wr.writerow(["" if d.get(c) is None else d.get(c) for c in cols])
+    return buf.getvalue()
+
+
 def schema_leftovers(inventory: dict) -> list:
     """['table x', 'function y', ...] from {kind: [names]}: anything still in a schema."""
     return [f"{kind} {n}" for kind, names in sorted(inventory.items()) for n in sorted(names)]
+
+
+# --------------------------------------------------------------------------------------------
+# Discovery, preflight table, resume, schedule (pure)
+# --------------------------------------------------------------------------------------------
+def _v(x):
+    return getattr(x, "value", x)
+
+
+def pick_warehouse(warehouses: list, wanted: str = "") -> tuple:
+    """(warehouse_id, note) or (None, why). wanted: the configured ID (must exist and be serverless). Blank: the first
+    available serverless warehouse, RUNNING ones first, then by name (stable)."""
+    serverless = [x for x in warehouses if getattr(x, "enable_serverless_compute", False)]
+    if wanted:
+        hit = [x for x in warehouses if str(getattr(x, "id", "")) == wanted]
+        if not hit:
+            return None, f"warehouse {wanted} not found (or not visible to you)"
+        if not getattr(hit[0], "enable_serverless_compute", False):
+            return None, f"warehouse {hit[0].name} ({wanted}) is not serverless"
+        return wanted, f"{hit[0].name} ({_v(hit[0].state)})"
+    if not serverless:
+        return None, "no serverless SQL warehouse is available: create one (SQL > SQL warehouses), or set warehouse_id"
+    best = sorted(serverless, key=lambda x: (_v(x.state) != "RUNNING", str(x.name or ""), str(x.id)))[0]
+    return str(best.id), f"{best.name} ({_v(best.state)}), first available serverless warehouse"
+
+
+KA_NAME_RE = re.compile(r"^ka-[0-9a-f]{8}-endpoint$")     # Agent Bricks Knowledge Assistant endpoint names
+
+
+def _tags(ep) -> dict:
+    """Serving endpoints have `tags`, vector search endpoints `custom_tags`: {key: value} of either."""
+    tags = list(getattr(ep, "tags", None) or []) + list(getattr(ep, "custom_tags", None) or [])
+    return {getattr(t, "key", None): getattr(t, "value", None) for t in tags}
+
+
+# Endpoints Agent Bricks creates and manages for a Knowledge Assistant or a multi-agent supervisor: never used.
+MANAGED_ENDPOINT_RE = re.compile(r"^(ka|mas)-[0-9a-f]{8}-")
+
+
+def pick_endpoints(target: str, vs_endpoints: list | None, serving: list | None) -> dict:
+    """Optional endpoints: {'vs_endpoint' | 'agent_endpoint' | 'ka_endpoint': (name or '', reason)}. None for a list
+    means it couldn't be read (-> SKIP with that reason).
+    * vs_endpoint (lab: V-01, V-02): only an ONLINE vector search endpoint tagged lab_synthetic=true, because the lab
+      creates its index there and adds CAN_USE for its groups (both recorded and removed by uninstall); an untagged
+      or Agent Bricks-managed endpoint is never touched.
+    * agent_endpoint (lab: S-01): only a READY serving endpoint tagged lab_synthetic=true, because the lab adds a
+      CAN_QUERY entry on it; an untagged endpoint is never touched.
+    * ka_endpoint (R-01, both targets): the first Knowledge Assistant endpoint; a read-only configuration check."""
+    out = {}
+    if target == "lab":
+        if vs_endpoints is None:
+            out["vs_endpoint"] = ("", "couldn't list vector search endpoints")
+        else:
+            online = sorted(str(e.name) for e in vs_endpoints
+                            if "ONLINE" in str(_v(getattr(getattr(e, "endpoint_status", None), "state", "")) or "")
+                            and _tags(e).get("lab_synthetic") == "true"
+                            and not MANAGED_ENDPOINT_RE.match(str(e.name)))
+            out["vs_endpoint"] = (online[0], "ONLINE vector search endpoint tagged lab_synthetic=true") if online else \
+                ("", "no ONLINE vector search endpoint tagged lab_synthetic=true (tag one to include V-01, V-02; "
+                     "Agent Bricks-managed endpoints are never used)")
+        if serving is None:
+            out["agent_endpoint"] = ("", "couldn't list serving endpoints")
+        else:
+            tagged = sorted(str(e.name) for e in serving if _tags(e).get("lab_synthetic") == "true"
+                            and not KA_NAME_RE.fullmatch(str(e.name)) and not MANAGED_ENDPOINT_RE.match(str(e.name))
+                            and str(_v(getattr(getattr(e, "state", None), "ready", "")) or "") == "READY")
+            out["agent_endpoint"] = (tagged[0], "READY serving endpoint tagged lab_synthetic=true") if tagged else \
+                ("", "no READY serving endpoint tagged lab_synthetic=true (tag a synthetic agent to include S-01)")
+    if serving is None:
+        out["ka_endpoint"] = ("", "couldn't list serving endpoints")
+    else:
+        ka = sorted(str(e.name) for e in serving if KA_NAME_RE.fullmatch(str(e.name)))
+        out["ka_endpoint"] = (ka[0], "Knowledge Assistant endpoint (configuration read only)") if ka else \
+            ("", "no Knowledge Assistant endpoint in this workspace")
+    return out
+
+
+ENDPOINT_TESTS = {"vs_endpoint": "V-01, V-02", "agent_endpoint": "S-01", "ka_endpoint": "R-01"}
+ST_RUN = "will run"
+ST_SKIP = "will SKIP"
+ST_MANUAL = "manual step"
+ST_STOP = "STOP"
+
+
+def render_dicts(rows: list) -> str:
+    """A table of dict rows (columns from the first row), every row and value in full."""
+    cols = list(rows[0]) if rows else []
+    cells = [[str(r.get(c) if r.get(c) is not None else "") for c in cols] for r in rows]
+    width = [max([len(c)] + [len(x[i]) for x in cells]) for i, c in enumerate(cols)]
+    line = lambda vals: "  ".join(v.ljust(width[i]) for i, v in enumerate(vals)).rstrip()  # noqa: E731
+    return "\n".join([line(cols), line(["-" * n for n in width])] + [line(x) for x in cells])
+
+
+def render_table(rows: list) -> str:
+    """The preflight table: rows of (status, item, detail)."""
+    w1 = max([len(r[0]) for r in rows] + [6])
+    w2 = max([len(r[1]) for r in rows] + [4])
+    lines = [f"{'status'.ljust(w1)}  {'item'.ljust(w2)}  detail", f"{'-' * w1}  {'-' * w2}  {'-' * 6}"]
+    lines += [f"{a.ljust(w1)}  {b.ljust(w2)}  {c}" for a, b, c in rows]
+    return "\n".join(lines)
+
+
+def resume_decision(rows: list, plan: list, generation: str | None) -> tuple:
+    """(suite to resume or None, finished steps) from the step log of this deployment generation: the latest suite
+    whose plan isn't finished is resumed; if the latest suite finished, a new suite starts."""
+    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")]
+    if not mine:
+        return None, set()
+    latest = max(mine, key=lambda r: str(r.get("ts") or ""))["run_id"]
+    done = {s for s, st in latest_states([r for r in mine if r["run_id"] == latest]).items() if st == "SUCCESS"}
+    if pending_steps(plan, done):
+        return latest, done
+    return None, set()
+
+
+def finished_suite(rows: list, plan: list, generation: str | None) -> str | None:
+    """The latest suite of this generation in the step log whose every plan step succeeded."""
+    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")]
+    by_suite = {}
+    for r in mine:
+        by_suite.setdefault(r["run_id"], []).append(r)
+    done = [(max(str(x.get("ts") or "") for x in rs), sid) for sid, rs in by_suite.items()
+            if not pending_steps(plan, {s_ for s_, st in latest_states(rs).items() if st == "SUCCESS"})]
+    return max(done)[1] if done else None
+
+
+def evidence_at(finished: _dt.datetime, hours: int = EVIDENCE_DELAY_H) -> _dt.datetime:
+    """When the one-off evidence run happens: `hours` after the suite finished, on a whole minute (UTC)."""
+    t = finished.astimezone(_dt.timezone.utc) + _dt.timedelta(hours=hours, minutes=1)
+    return t.replace(second=0, microsecond=0)
+
+
+def evidence_cron(at: _dt.datetime) -> str:
+    """Quartz cron that fires exactly once: second minute hour day month ? year."""
+    return f"0 {at.minute} {at.hour} {at.day} {at.month} ? {at.year}"
+
+
+def manual_index(text: str) -> list:
+    """[(M-xx, control, who)] from the index table of docs/manual-steps.md."""
+    out = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\| (M-\d\d) \| (.+?) \| (.+?) \|$", line.strip())
+        if m:
+            out.append(m.groups())
+    return out
+
+
+def manual_results(rows: list) -> list:
+    """[(test/persona, instruction)] for the MANUAL results of a suite (never blocking, listed at the end)."""
+    return [(f"{r['test_id']}/{r['persona']}", str(r.get("observed") or "")[:300]) for r in rows
+            if r.get("status") == "MANUAL"]
+
+
+def dashboard_trash_check(rec: dict, rid: str, live) -> str | None:
+    """None if `live` is exactly the dashboard the runner recorded (ID, display name, folder), else why not."""
+    if not rec or str(rec.get("id") or "") != str(rid):
+        return "no creation record for this ID"
+    if getattr(live, "display_name", None) != rec.get("title"):
+        return f"its name is now {getattr(live, 'display_name', None)!r}, the record says {rec.get('title')!r}"
+    parent = ws_path(str(getattr(live, "parent_path", "") or "")).rstrip("/")
+    want = ws_path(str(rec.get("parent") or "")).rstrip("/")
+    if not parent:
+        return "its folder isn't readable, so it can't be matched to the record"
+    if not want or parent != want:
+        return f"it is in {parent}, the record says {want or '(no folder)'}"
+    return None
+
+
+RUNNER_FILES = ("generation.json", "identity_store.json", "teardown_checkpoint.json")
+BUNDLE_STATE_FILES = ("deployment.json", "metadata.json", "terraform.tfstate", "resources.json")
+EXPECTED_DIRS = ("state", "files", "artifacts", "artifacts/.internal", "runner")   # created empty by bundle / runner
+NOTEBOOK_EXTS = (".py", ".sql", ".scala", ".r", ".ipynb")
+
+
+def deployed_objects(doc) -> dict:
+    """{deployment-root-relative path: object type} of what the bundle recorded in state/deployment.json: every
+    synced file (notebooks without their extension) and the bundle's own state files. {} if doc isn't a readable
+    deployment record (then nothing the bundle synced can be proven)."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("files"), list) or not doc.get("id"):
+        return {}
+    out = {f"state/{n}": "FILE" for n in BUNDLE_STATE_FILES}
+    for f in doc["files"]:
+        lp = str((f or {}).get("local_path") or "")
+        parts = lp.split("/")
+        if not lp or lp.startswith("/") or any(x in ("", ".", "..") for x in parts):
+            continue                                       # never a path outside files/
+        nb = (f or {}).get("is_notebook") is True
+        if nb:
+            stem, ext = posixpath.splitext(lp)
+            lp = stem if ext.lower() in NOTEBOOK_EXTS else lp
+        out[f"files/{lp}"] = "NOTEBOOK" if nb else "FILE"
+    return out
+
+
+def inventory_from(doc) -> dict | None:
+    """The validated inventory of a bundle deployment record: deployment ID, seq, {path: type}, the expected folders and
+    a sha256 over all of it. None if doc isn't a readable deployment record."""
+    objects = deployed_objects(doc)
+    if not objects:
+        return None
+    dirs = set(EXPECTED_DIRS)
+    for rel in list(objects) + [f"runner/{n}" for n in RUNNER_FILES]:
+        parts = rel.split("/")[:-1]
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    inv = {"deployment_id": str(doc.get("id")), "seq": doc.get("seq"), "objects": objects, "dirs": sorted(dirs)}
+    inv["sha256"] = inventory_sha(inv)
+    return inv
+
+
+def inventory_sha(inv: dict) -> str:
+    body = {k: inv.get(k) for k in ("deployment_id", "seq", "objects", "dirs")}
+    return sha256(json.dumps(body, sort_keys=True, default=str))
+
+
+def inventory_delta(sealed: dict | None, live: dict | None) -> list:
+    """EVERY difference between two inventories, never truncated: [(change, path, sealed type, live type)] with change
+    'added' | 'removed' | 'changed', sorted by path."""
+    old = (sealed or {}).get("objects") or {}
+    new = (live or {}).get("objects") or {}
+    out = [("added", k, "", new[k]) for k in set(new) - set(old)]
+    out += [("removed", k, old[k], "") for k in set(old) - set(new)]
+    out += [("changed", k, old[k], new[k]) for k in set(old) & set(new) if old[k] != new[k]]
+    return sorted(out, key=lambda x: (x[1], x[0]))
+
+
+def delta_counts(delta: list) -> str:
+    n = {c: sum(1 for x in delta if x[0] == c) for c in ("added", "removed", "changed")}
+    return f"{n['added']} added, {n['removed']} removed, {n['changed']} changed (every entry listed below)"
+
+
+def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
+    """Compare the sealed inventory with the live deployment record.
+    -> ('ok' | 'seq_only' | 'unsealed' | 'missing' | 'redeploy' | 'tampered', detail)
+    seq_only  deployed again with identical content (same ID, objects and folders; only seq moved): re-sealed
+              without asking. redeploy: the ID or seq moved and the content changed: re-sealed only by an authorized
+              install or a run confirmed for exactly that inventory. tampered: same ID and seq but other content (an
+              unexplained change: fail closed)."""
+    if sealed and inventory_sha(sealed) != sealed.get("sha256"):
+        return "tampered", "the sealed inventory doesn't match its own checksum"
+    if live is None:
+        return ("missing", "the bundle's deployment record (state/deployment.json) is missing or unreadable")
+    if not sealed:
+        return "unsealed", f"no inventory sealed yet ({len(live['objects'])} recorded objects)"
+    if live["sha256"] == sealed["sha256"]:
+        return "ok", f"matches the sealed inventory ({len(sealed['objects'])} objects)"
+    same_content = live["objects"] == sealed["objects"] and live["dirs"] == sealed["dirs"]
+    if same_content and live["deployment_id"] == sealed["deployment_id"]:
+        return "seq_only", f"deployed again with identical content (seq {sealed.get('seq')} -> {live.get('seq')})"
+    delta = delta_counts(inventory_delta(sealed, live))
+    if (live["deployment_id"], live.get("seq")) == (sealed["deployment_id"], sealed.get("seq")):
+        return "tampered", f"same deployment ID and seq as the sealed inventory, but other content: {delta}"
+    return "redeploy", (f"deployed again (ID {sealed['deployment_id']} seq {sealed.get('seq')} -> "
+                        f"{live['deployment_id']} seq {live.get('seq')}): {delta}")
+
+
+NOTEBOOK_HEADERS = ("# Databricks notebook source", "-- Databricks notebook source", "// Databricks notebook source")
+
+
+def workspace_kind(w, source_dir: str, rel: str) -> str | None:
+    """'NOTEBOOK' | 'FILE' for an object of a bundle source inside the workspace (a Git folder), from the Workspace
+    API's object type, None if there is none. Through the /Workspace FUSE view a Git folder lists a notebook without
+    its extension, and reading it fails (Errno 95, seen live), so the file-based check can't classify it. A synced
+    .lvdash.json is listed as a DASHBOARD there; the bundle records it as a file."""
+    path = ws_path(posixpath.join(source_dir.rstrip("/"), rel))
+    try:
+        t = str(_v(getattr(w.workspace.get_status(path), "object_type", "")) or "")
+    except Exception:  # noqa: BLE001 - not found or unreadable: no counterpart (fail closed)
+        return None
+    if t == "NOTEBOOK":
+        return "NOTEBOOK"
+    if t == "FILE" or (t == "DASHBOARD" and rel.endswith(".lvdash.json")):
+        return "FILE"
+    return None
+
+
+def source_kind(source_dir: str, rel: str) -> str | None:
+    """'NOTEBOOK' | 'FILE' for a file of the bundle source (the checkout or Git folder the runner runs from), None if
+    there is none. A notebook is an .ipynb, or a source file whose first line is a Databricks notebook header."""
+    p = os.path.join(source_dir, *rel.split("/"))
+    if not os.path.isfile(p):
+        return None
+    if rel.lower().endswith(".ipynb"):
+        return "NOTEBOOK"
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            first = f.readline().strip()
+    except OSError:
+        return None
+    return "NOTEBOOK" if first in NOTEBOOK_HEADERS else "FILE"
+
+
+def source_mismatches(objects: dict, source_dir: str | None, kind_of=None) -> list:
+    """Every synced entry (files/...) of an inventory without a counterpart in the bundle source: same relative path,
+    same notebook / file type. A notebook is synced without its extension, so its source is <path>.<ext> (or <path>
+    itself where the Workspace shows notebooks without one). The bundle's own state files have no source."""
+    kind_of = kind_of or (lambda rel: source_kind(source_dir, rel))
+    if not source_dir or kind_of("databricks.yml") != "FILE":
+        return [f"the bundle source isn't available here ({source_dir}): no entry can be checked"]
+    bad = []
+    for rel, t in sorted(objects.items()):
+        if not rel.startswith("files/"):
+            continue
+        lp = rel[len("files/"):]
+        if t == "NOTEBOOK":
+            ok = any(kind_of(lp + ext) == "NOTEBOOK" for ext in NOTEBOOK_EXTS) or \
+                kind_of(lp) == "NOTEBOOK"
+        else:
+            ok = kind_of(lp) == "FILE"
+        if not ok:
+            have = kind_of(lp) or next((kind_of(lp + e) for e in NOTEBOOK_EXTS
+                                                        if kind_of(lp + e)), None)
+            bad.append(f"{rel} ({t}): " + (f"the source has it as a {have}" if have else "not in the bundle source"))
+    return bad
+
+
+def deployed_by_this_install(before: dict | None, after: dict | None) -> str | None:
+    """None if `after` (read right after a deploy) can only be the record that deploy wrote, else why not."""
+    if after is None:
+        return "no bundle deployment record after the deploy"
+    if before is not None:
+        if after["deployment_id"] != before["deployment_id"]:
+            return (f"the deployment ID changed across the deploy ({before['deployment_id']} -> "
+                    f"{after['deployment_id']})")
+        if not isinstance(after.get("seq"), int) or not isinstance(before.get("seq"), int) or \
+                after["seq"] <= before["seq"]:
+            return f"the deployment record's seq didn't advance with this deploy ({before.get('seq')} -> {after.get('seq')})"
+    return None
+
+
+def delete_order(item: tuple) -> tuple:
+    """Files first; the bundle's state files after them (deployment.json last of those); the runner's own records
+    after that (generation.json last); then folders deepest first, the root last."""
+    path, otype = item
+    if otype == "DIRECTORY":
+        return (9, -path.count("/"), path)
+    base = posixpath.basename(path)
+    if "/state/" in path:
+        return (5 if base == "deployment.json" else 4, 0, path)
+    if "/runner/" in path:
+        return (7 if base == "generation.json" else 6, 0, path)
+    return (1, 0, path)
+
+
+def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict, dirs=None) -> tuple:
+    """Decide every object in a deployment folder BEFORE anything is deleted. Location is never ownership: an object
+    is deleted only if a record names it.
+    objs        [(workspace path, object type, resource_id)] of everything under root, recursively
+    recorded    {root-relative path: object type} the bundle recorded for this deployment (deployed_objects)
+    dashboards  {dashboard ID: root-relative path or None} the bundle state or the runner recorded
+    The runner's own record files (runner/<RUNNER_FILES>) are recorded by name. A folder is deleted only if its path
+    is expected (EXPECTED_DIRS, or a parent of a recorded path) and, as everything else must be proven too, it is
+    empty by then. -> (delete [(path, type)]: files first, then folders deepest first, the root last;
+                       manual [why]: anything else; with any manual item the caller deletes nothing)"""
+    root = ws_path(root).rstrip("/")
+    owned = dict(recorded)
+    owned.update({f"runner/{n}": "FILE" for n in RUNNER_FILES})
+    want_dirs = set(EXPECTED_DIRS) if dirs is None else set(dirs)
+    for rel in list(owned) + [r for r in dashboards.values() if r]:
+        parts = rel.split("/")[:-1]
+        if dirs is None or rel.startswith("runner/"):
+            want_dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    files, dirs_, manual = [], [], []
+    for path, otype, rid in objs:
+        path = ws_path(str(path)).rstrip("/")
+        otype = str(otype or "")
+        if not path.startswith(root + "/"):
+            manual.append(f"{path}: outside the deployment folder")
+            continue
+        rel = path[len(root) + 1:]
+        if otype == "DIRECTORY":
+            if rel in want_dirs:
+                dirs_.append(path)
+            else:
+                manual.append(f"{path} (folder): not on the lab's expected paths")
+        elif otype == "DASHBOARD" and rel.endswith(".lvdash.json") and owned.get(rel) == "FILE":
+            # a synced .lvdash.json file: the Workspace presents it as a dashboard object (seen live); the sealed
+            # inventory names exactly this path as a file the bundle deployed
+            files.append((path, otype))
+        elif otype == "DASHBOARD":
+            rid = str(rid or "")
+            if rid in dashboards and dashboards[rid] in (None, rel):
+                files.append((path, otype))
+            else:
+                manual.append(f"{path} (dashboard {rid or '?'}): not a dashboard the lab recorded")
+        elif owned.get(rel) == otype:
+            files.append((path, otype))
+        else:
+            manual.append(f"{path} ({otype or 'unknown type'}): not recorded as deployed by the lab"
+                          + (f" (recorded as {owned[rel]})" if rel in owned else ""))
+    out = sorted(files, key=delete_order) + sorted(((d, "DIRECTORY") for d in set(dirs_)), key=delete_order)
+    return out + [(root, "DIRECTORY")], manual
+
+
+def dashboard_title(prefix: str, target: str) -> str:
+    return f"GenAI governance lab – results ({prefix}, {target})"
+
+
+def dashboard_decision(found: list, record: dict | None, title: str) -> tuple:
+    """What to do with the results dashboard BEFORE creating anything.
+    found   dashboards named exactly `title` in the deployment folder: [{'id', 'path'}]
+    record  this generation's dashboard record, or None
+    -> ('create', None) | ('reuse', id) | ('manual', why)"""
+    if record and record.get("id"):
+        ids = {d["id"] for d in found}
+        if record["id"] in ids and len(found) == 1:
+            return "reuse", record["id"]
+        if not found:
+            return "manual", "the recorded dashboard is gone; uninstall and install again to recreate it"
+        return "manual", "the dashboard in the deployment folder isn't the one this generation recorded"
+    if found:
+        return "manual", f"{len(found)} dashboard(s) named {title!r} exist without a record: never adopted"
+    return "create", None
+
+
+# --------------------------------------------------------------------------------------------
+# SQL backends: Spark in a notebook, the Statement Execution API on a SQL warehouse from the shell. Both run one
+# statement with named parameters (:name) and return rows as dicts.
+# --------------------------------------------------------------------------------------------
+class SparkSql:
+    def __init__(self, spark):
+        self.spark = spark
+
+    def run(self, statement: str, args: dict | None = None, catalog: str | None = None,
+            schema: str | None = None) -> list:
+        if catalog:
+            self.spark.sql(f"USE CATALOG {q(catalog)}")
+        if schema:
+            self.spark.sql(f"USE SCHEMA {q(schema)}")
+        df = self.spark.sql(statement, args=args) if args else self.spark.sql(statement)
+        return [r.asDict() for r in df.collect()]
+
+    def exists(self, full: str) -> bool:
+        return self.spark.catalog.tableExists(full)
+
+
+class SqlError(Exception):
+    """A failed statement. error_code is the warehouse's structured code (e.g. TABLE_OR_VIEW_NOT_FOUND)."""
+
+    def __init__(self, error_code: str, message: str):
+        super().__init__(f"[{error_code}] {message}")
+        self.error_code = error_code
+
+
+def sql_param(name_: str, value) -> dict:
+    """Statement Execution parameter for one Python value (typed, so INT and TIMESTAMP columns accept it)."""
+    if value is None:
+        return {"name": name_, "value": None, "type": "STRING"}
+    if isinstance(value, bool):
+        return {"name": name_, "value": "true" if value else "false", "type": "BOOLEAN"}
+    if isinstance(value, int):
+        return {"name": name_, "value": str(value), "type": "INT"}
+    if isinstance(value, _dt.datetime):
+        return {"name": name_, "value": value.isoformat(), "type": "TIMESTAMP"}
+    return {"name": name_, "value": str(value), "type": "STRING"}
+
+
+_INT_TYPES = {"INT", "LONG", "SHORT", "BYTE", "BIGINT", "SMALLINT", "TINYINT", "INTEGER"}
+
+
+def sql_rows(columns: list, data: list) -> list:
+    """Rows of a JSON_ARRAY result (every value a string) as dicts, integers and booleans converted."""
+    out = []
+    for row in data or []:
+        d = {}
+        for c, v in zip(columns, row):
+            t = str(c.get("type_name") or "").upper()
+            if v is not None and t in _INT_TYPES:
+                v = int(v)
+            elif v is not None and t == "BOOLEAN":
+                v = str(v).lower() == "true"
+            d[c["name"]] = v
+        out.append(d)
+    return out
+
+
+class WarehouseSql:
+    """The shell path's SQL: one statement at a time on the lab's serverless SQL warehouse, results inline."""
+
+    def __init__(self, w, warehouse_id, sleep=time.sleep, timeout_s: int = 900):
+        self.w, self._wh, self.sleep, self.timeout_s = w, warehouse_id, sleep, timeout_s
+
+    def warehouse(self) -> str:
+        return self._wh() if callable(self._wh) else self._wh
+
+    def run(self, statement: str, args: dict | None = None, catalog: str | None = None,
+            schema: str | None = None) -> list:
+        body = {"statement": statement, "warehouse_id": self.warehouse(), "wait_timeout": "30s",
+                "on_wait_timeout": "CONTINUE", "disposition": "INLINE", "format": "JSON_ARRAY"}
+        if catalog:
+            body["catalog"] = catalog
+        if schema:
+            body["schema"] = schema
+        if args:
+            body["parameters"] = [sql_param(k, v) for k, v in args.items()]
+        r = self.w.api_client.do("POST", "/api/2.0/sql/statements", body=body) or {}
+        deadline = time.time() + self.timeout_s
+        while (r.get("status") or {}).get("state") in ("PENDING", "RUNNING"):
+            if time.time() > deadline:
+                self.w.api_client.do("POST", f"/api/2.0/sql/statements/{r['statement_id']}/cancel")
+                raise SqlError("TIMEOUT", f"statement didn't finish in {self.timeout_s} s")
+            self.sleep(2)
+            r = self.w.api_client.do("GET", f"/api/2.0/sql/statements/{r['statement_id']}") or {}
+        st = r.get("status") or {}
+        if st.get("state") != "SUCCEEDED":
+            err = st.get("error") or {}
+            raise SqlError(str(err.get("error_code") or st.get("state") or "FAILED"),
+                           str(err.get("message") or "statement failed")[:2000])
+        cols = ((r.get("manifest") or {}).get("schema") or {}).get("columns") or []
+        res = r.get("result") or {}
+        data = list(res.get("data_array") or [])
+        while res.get("next_chunk_internal_link"):
+            res = self.w.api_client.do("GET", res["next_chunk_internal_link"]) or {}
+            data += res.get("data_array") or []
+        return sql_rows(cols, data)
+
+    def exists(self, full: str) -> bool:
+        try:
+            self.w.tables.get(full)
+            return True
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return False
+            raise
 
 
 # --------------------------------------------------------------------------------------------
@@ -722,8 +1361,8 @@ _PROP_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 
 
 class Tables:
-    def __init__(self, spark):
-        self.spark = spark
+    def __init__(self, sql):
+        self.sql = sql if hasattr(sql, "run") else SparkSql(sql)
 
     @staticmethod
     def _q(full: str) -> str:
@@ -734,7 +1373,7 @@ class Tables:
 
     def exists(self, full: str) -> bool:
         self._q(full)
-        return self.spark.catalog.tableExists(full)
+        return self.sql.exists(full)
 
     def create(self, full: str, columns: str, comment: str, props: dict):
         """CREATE TABLE without IF NOT EXISTS: fails if the table already exists."""
@@ -744,30 +1383,30 @@ class Tables:
         if not re.fullmatch(r"[A-Za-z0-9 ,:._()-]{1,300}", comment):
             raise ValueError("invalid comment")
         tp = ", ".join(f"'{k}' = '{v}'" for k, v in props.items())
-        self.spark.sql(f"CREATE TABLE {self._q(full)} ({columns}) COMMENT '{comment}' TBLPROPERTIES ({tp})")
+        self.sql.run(f"CREATE TABLE {self._q(full)} ({columns}) COMMENT '{comment}' TBLPROPERTIES ({tp})")
 
     def props(self, full: str) -> dict:
-        return {r.key: r.value for r in self.spark.sql(f"SHOW TBLPROPERTIES {self._q(full)}").collect()}
+        return {r["key"]: r["value"] for r in self.sql.run(f"SHOW TBLPROPERTIES {self._q(full)}")}
 
     def rows(self, full: str, where: dict | None = None) -> list:
         where = where or {}
         cond = " AND ".join(f"{q(k)} = :w_{k}" for k in where) or "TRUE"
-        return [r.asDict() for r in self.spark.sql(f"SELECT * FROM {self._q(full)} WHERE {cond}",
-                                                   args={f"w_{k}": v for k, v in where.items()}).collect()]
+        return self.sql.run(f"SELECT * FROM {self._q(full)} WHERE {cond}",
+                            args={f"w_{k}": v for k, v in where.items()})
 
     def insert(self, full: str, row: dict):
         cols = list(row)
-        self.spark.sql(f"INSERT INTO {self._q(full)} ({', '.join(q(c) for c in cols)}) VALUES "
-                       f"({', '.join(':v_' + c for c in cols)})", args={f"v_{c}": row[c] for c in cols})
+        self.sql.run(f"INSERT INTO {self._q(full)} ({', '.join(q(c) for c in cols)}) VALUES "
+                     f"({', '.join(':v_' + c for c in cols)})", args={f"v_{c}": row[c] for c in cols})
 
     def update(self, full: str, where: dict, values: dict):
         sets = ", ".join(f"{q(k)} = :s_{k}" for k in values)
         cond = " AND ".join(f"{q(k)} = :w_{k}" for k in where)
-        self.spark.sql(f"UPDATE {self._q(full)} SET {sets} WHERE {cond}",
-                       args={**{f"s_{k}": v for k, v in values.items()}, **{f"w_{k}": v for k, v in where.items()}})
+        self.sql.run(f"UPDATE {self._q(full)} SET {sets} WHERE {cond}",
+                     args={**{f"s_{k}": v for k, v in values.items()}, **{f"w_{k}": v for k, v in where.items()}})
 
     def drop(self, full: str):
-        self.spark.sql(f"DROP TABLE {self._q(full)}")
+        self.sql.run(f"DROP TABLE {self._q(full)}")
 
 
 RECEIPT_COLS = ("kind STRING, role STRING, display_name STRING, scim_id STRING, application_id STRING, "
@@ -813,8 +1452,10 @@ class IdentityStore:
                        "state can't be proven, not used")
         return rec
 
-    def open(self, create: bool) -> bool:
-        """True if the store is usable (verified). create=True creates it when neither record nor tables exist."""
+    def open(self, create: bool, verify_protection: bool = True) -> bool:
+        """True if the store is usable (verified). create=True creates it when neither record nor tables exist.
+        verify_protection=False (uninstall only) opens a store that others can write, marked untrusted: its receipts
+        are then never used to delete anything."""
         rec = self._load_record()
         exists = {k: self.r.tables.exists(f) for k, f in self.full.items()}
         if rec is None:
@@ -830,7 +1471,7 @@ class IdentityStore:
             props = {STORE_PROP: store_id, BINDING_PROP: sha256(self.binding)[:32]}
             for k, cols in (("receipts", RECEIPT_COLS), ("bindings", BINDING_COLS)):
                 props_k = {**props, KIND_PROP: k}
-                self.r.tables.create(self.full[k], cols, "GenAI governance lab: 00_run_lab identity store. Owner only",
+                self.r.tables.create(self.full[k], cols, "GenAI governance lab: runner identity store. Owner only",
                                      props_k)
             ids = {k: self.r.table_id(f) for k, f in self.full.items()}
             self.record = {"binding": self.binding, "generation": self.generation, "store_id": store_id, "tables": ids,
@@ -849,7 +1490,14 @@ class IdentityStore:
                 if p.get(STORE_PROP) != rec["store_id"] or p.get(BINDING_PROP) != sha256(self.binding)[:32]:
                     raise Stop(f"{f} doesn't carry this runner's store marker: not trusted")
             self.record = rec
-        self.check_protected()
+        self.untrusted = False
+        if verify_protection:
+            self.check_protected()
+        else:
+            try:
+                self.check_protected()
+            except Unprotected:
+                self.untrusted = True
         return True
 
     def check_protected(self):
@@ -861,12 +1509,12 @@ class IdentityStore:
                 eff = self.r.api("GET", f"{UC}/effective-permissions/table/{f}")
             except Exception as e:  # noqa: BLE001
                 raise Stop(f"can't read the effective permissions of {f} ({first_line(e, 120)}): protection unproven")
-            problems += [f"{f}: {x}" for x in unexpected_writers(eff, {me})]
+            problems += [f"{f}: {x}" for x in unexpected_writers(eff, self.r.trusted_writers())]
             owner = self.r.table_owner(f)
             if owner != me:
                 problems.append(f"{f}: owned by {owner}, not {me}")
         if problems:
-            raise Stop("identity store is writable by others; not trusted:\n  " + "\n  ".join(problems))
+            raise Unprotected("identity store is writable by others; not trusted:\n  " + "\n  ".join(problems))
 
     # -- records ---------------------------------------------------------------------------------
     def _same_generation(self, rows: list, what: str) -> list:
@@ -923,21 +1571,30 @@ class IdentityStore:
 # The runner (talks to Databricks)
 # --------------------------------------------------------------------------------------------
 class Runner:
-    def __init__(self, w, spark, cfg: Config, log=print, display=None, read_text=None, write_text=None,
-                 sleep=time.sleep, tables=None, list_dir=None):
+    """spark: a Spark session (notebook) or None (shell: SQL goes to the warehouse through the Statement Execution
+    API). confirm: callable(text) -> bool (shell prompt); None = the `confirm` setting (notebook widget)."""
+
+    def __init__(self, w, spark=None, cfg: Config = None, log=print, display=None, read_text=None, write_text=None,
+                 sleep=time.sleep, tables=None, list_dir=None, sql=None, confirm=None, docs_dir=None):
         self.w, self.spark, self.cfg, self.log = w, spark, cfg, log
-        self.display = display or (lambda df: self.log(df))
+        self.display = display or self._print_rows
         # Synchronous Workspace API, not the /Workspace FUSE mount: FUSE writes are flushed asynchronously, so a
         # checkpoint written just before its folder is deleted can be lost or recreate the folder (seen live).
         self.read_text = read_text or self._ws_read
         self.write_text = write_text or self._ws_write
         self.list_dir = list_dir or self._ws_list
         self.sleep = sleep
-        self.tables = tables or Tables(spark)
+        self.sql = sql or (SparkSql(spark) if spark is not None else WarehouseSql(w, self.warehouse, sleep=sleep))
+        self.tables = tables or Tables(self.sql)
+        self.confirm = confirm
+        self.source_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+        self.docs_dir = docs_dir or os.path.join(self.source_dir, "docs")
         self.host = w.config.host.rstrip("/")
         self._me = None
         self._dep = None
         self._ws = None
+        self._wh = None
+        self._endpoints = None
         self._gen = {}                                   # deployment root -> generation ID (verified)
         self.names = lab_names(cfg.resource_prefix)
         self.T = f"{q(cfg.catalog)}.{q(cfg.schema)}"
@@ -1005,12 +1662,57 @@ class Runner:
     def deployment(self) -> Deployment:
         if self._dep is None:
             self._dep = find_deployment(self.w, self.cfg, self.read_text)
-        check_mode(self.cfg.action, self.cfg.mode, self._dep)      # every time, also for a cached deployment
+        check_target(self.cfg, self._dep)          # every time, also for a cached deployment
         return self._dep
+
+    def account_id(self) -> str:
+        """The account ID (lab target: identities are account identities): the setting, else the CLI profile's."""
+        v = self.cfg.account_id or str(getattr(self.w.config, "account_id", "") or "").strip()
+        if v and not _ACCOUNT_RE.fullmatch(v):
+            raise Stop(f"account_id {v!r} is not a lowercase UUID")
+        return v
 
     def binding(self, dep: Deployment | None = None) -> str:
         d = dep or self.deployment()
-        return make_binding(self.cfg.account_id, self.workspace_id(), d.target, d.root, self.cfg, d.mode)
+        return make_binding(self.account_id(), self.workspace_id(), d.target, d.root, self.cfg, d.mode)
+
+    def warehouse(self) -> str:
+        """The SQL warehouse of this run: the configured one (checked), else the first available serverless one."""
+        if self._wh is None:
+            try:
+                whs = list(self.w.warehouses.list())
+            except Exception as e:  # noqa: BLE001
+                raise Stop(f"couldn't list SQL warehouses ({first_line(e, 150)}): set warehouse_id")
+            wid, note = pick_warehouse(whs, self.cfg.warehouse_id)
+            if not wid:
+                raise Stop(note)
+            self._wh = (wid, note)
+        return self._wh[0]
+
+    def endpoints(self) -> dict:
+        """Discovered optional endpoints {key: (name, reason)} (see pick_endpoints)."""
+        if self._endpoints is None:
+            vs = sv = None
+            if self.cfg.target == "lab":
+                try:
+                    vs = list(self.w.vector_search_endpoints.list_endpoints())
+                except Exception:  # noqa: BLE001 - reported as a SKIP reason
+                    vs = None
+            try:
+                sv = list(self.w.serving_endpoints.list())
+            except Exception:  # noqa: BLE001
+                sv = None
+            self._endpoints = pick_endpoints(self.cfg.target, vs, sv)
+        return self._endpoints
+
+    def _print_rows(self, rows: list):
+        if rows and "test_id" not in rows[0]:              # any other table: every row and column, untruncated
+            self.log(render_dicts(rows))
+            return
+        cols = ("test_id", "persona", "status", "observed")
+        for r in rows:
+            self.log("  " + "  ".join(str(r.get(c) or "")[:110 if c == "observed" else 22].ljust(
+                {"test_id": 6, "persona": 10, "status": 7}.get(c, 0)) for c in cols))
 
     # ---- deployment generation -----------------------------------------------------------------
     def generation_path(self, dep: Deployment) -> str:
@@ -1039,7 +1741,10 @@ class Runner:
         if not create:
             return None
         gen = new_generation_id()
+        # Nothing is sealed here: the first seal is bound to the inventory a confirmed preflight / uninstall plan
+        # showed, or to what ./lab install itself just deployed (reseal_inventory).
         self.write_text(p, seal({"generation": gen, "deployment_key": key, "audit_job": dep.jobs.get("lab_audit"),
+                                 "bundle_inventory": None, "inventory_history": [],
                                  "created_by": self.me.user_name, "created_at": str(now()), "actions": []}))
         back = self._read_optional(p, "generation record")
         if back is None or unseal(back, f"generation record {p}").get("generation") != gen:
@@ -1129,7 +1834,7 @@ class Runner:
         if drift:
             raise Stop("couldn't verify protected results tables against this generation's record; "
                        "nothing was run or written: " + "; ".join(drift)
-                       + ". Inspect the tables and run teardown-plan to check what needs manual review.")
+                       + ". Inspect the tables and run uninstall-plan to check what needs manual review.")
 
     def sealed_results_ids(self, dep: Deployment, proofs: dict | None = None) -> str:
         """Compact job parameter sourced only from the verified, sealed generation record."""
@@ -1275,103 +1980,224 @@ class Runner:
 
     # ---- preflight ---------------------------------------------------------------------------
     def preflight(self) -> dict:
-        cfg, rep = self.cfg, {}
-        self.log(f"signed in as {self.me.user_name}")
-        try:
-            import databricks.sdk
-            rep["sdk"] = databricks.sdk.version.__version__
-        except Exception:  # noqa: BLE001
-            rep["sdk"] = "unknown"
-        rep["workspace_admin"] = self.is_admin()
-        self.log(f"[{'ok' if rep['workspace_admin'] else 'STOP'}] workspace admin ('admins' group): {rep['workspace_admin']}")
+        """The table of what `run` would do. Reads only; never raises for a finding (STOP rows block `run`)."""
+        cfg, rows = self.cfg, []
+
+        def add(status, item, detail):
+            rows.append((status, item, str(detail)))
+        rep = {"target": cfg.target}
+        me = self.me.user_name
+        admin = self.is_admin()
+        add(ST_RUN if admin else ST_STOP, "workspace admin",
+            me if admin else f"{me} is not in 'admins': ask a workspace admin to run the lab (checklist item 4)")
         try:
             self.w.catalogs.get(cfg.catalog)
-            self.log(f"[ok] catalog {cfg.catalog} exists")
+            add(ST_RUN, "catalog", f"{cfg.catalog} (schema {cfg.schema})")
+            if cfg.target == "lab":
+                why = self.catalog_writers_check()
+                if why:
+                    add(ST_STOP, "catalog write access", why)
         except Exception as e:  # noqa: BLE001
-            raise Stop(f"catalog {cfg.catalog} is not readable: {first_line(e, 200)}")
-        if cfg.warehouse_id:
-            wh = self.w.warehouses.get(cfg.warehouse_id)
-            serverless = bool(getattr(wh, "enable_serverless_compute", False))
-            self.log(f"[{'ok' if serverless else 'WARN'}] warehouse {wh.name}: {getattr(wh.state, 'value', wh.state)}, "
-                     f"serverless={serverless}")
-        else:
-            self.log("[WARN] warehouse_id is empty: required for action=run")
-        dep = None
+            add(ST_STOP, "catalog", f"{cfg.catalog} is not readable: {first_line(e, 150)}")
+        try:
+            self.warehouse()
+            add(ST_RUN, "SQL warehouse", f"{self._wh[0]}: {self._wh[1]}")
+        except Stop as e:
+            add(ST_STOP, "SQL warehouse", e)
+        dep = gen = None
         try:
             dep = self.deployment()
-            rep["deployment"] = {"root": dep.root, "target": dep.target, "mode": dep.mode, "jobs": len(dep.jobs),
-                                 "source_root": dep.source_root}
-            self.log(f"[ok] deployment found: target {dep.target}, mode {dep.mode}, {len(dep.jobs)} jobs, notebooks in "
-                     f"{dep.source_root}")
+            add(ST_RUN, "installed target", f"{cfg.target} at {dep.root} ({len(dep.jobs)} jobs)")
             try:
                 self.require_deployed_files(dep)
-                rep["deployed_files"] = "present"
-            except Stop as e2:
-                rep["deployed_files"] = f"STOP: {e2}"
-                self.log(f"[STOP] {e2}")
+            except Stop as e:
+                add(ST_STOP, "deployed notebooks", e)
+            gen = self.generation(dep)
         except Stop as e:
-            rep["deployment"] = None
-            self.log(f"[STOP] {e}")
+            add(ST_STOP, "installed target", e)
+            dep = None
+        acc = ""
+        if cfg.target == "lab":
+            try:
+                acc = self.account_id()
+            except Stop as e:
+                add(ST_STOP, "account_id", e)
+            if not acc:
+                add(ST_STOP, "account_id", "required for the lab target (personas are account identities): Account "
+                    "console > your profile menu")
+            if dep is not None and acc:
+                rep["personas"] = self._persona_plan(dep, add)
+            add(ST_RUN, "run-time bindings", "USE SCHEMA and table grants, EXECUTE and the clinicians' rate limit on "
+                f"{self.names['chat']}, run_as of the persona jobs, CAN_READ on the notebooks")
+            if self._wh is not None:
+                why = self.warehouse_acl_check()
+                add(ST_STOP if why else ST_RUN, "warehouse access",
+                    f"{why}: pick a warehouse you manage (warehouse_id), or ask its owner" if why else
+                    f"CAN_USE on {self._wh[0]} for the persona groups (added only where absent; removed by uninstall)")
+        if dep is not None:                    # also on a fresh install: the first seal needs a confirmed preview
+            try:
+                prop = self.proposed_inventory(dep)
+            except Stop as e:
+                prop = {"state": "missing", "detail": str(e), "delta": [], "refused": [], "sha256": None}
+            ist, idetail = prop["state"], prop["detail"]
+            rep["inventory"] = ist
+            rep["proposed_inventory_sha"] = prop["sha256"]
+            if ist == "tampered":
+                add(ST_STOP, "bundle inventory", f"{idetail}: an unexplained change; inspect the deployment folder")
+            elif ist == "seq_only" and not prop["refused"]:
+                add(ST_RUN, "bundle inventory", f"{idetail}: re-sealed without asking")
+            elif ist == "seq_only":
+                add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never sealed, "
+                    "manual review): " + "; ".join(prop["refused"]))
+            elif ist in ("redeploy", "unsealed"):
+                if prop["refused"]:
+                    add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never "
+                        "re-sealed, manual review): " + "; ".join(prop["refused"]))
+                elif ist == "unsealed":
+                    add(ST_RUN, "bundle inventory", f"seal the initial inventory {prop['sha256'][:12]} after "
+                        f"confirmation: {idetail} (every entry listed below)")
+                else:
+                    add(ST_RUN, "bundle inventory", f"re-seal inventory {prop['sha256'][:12]} after confirmation: "
+                        f"{idetail}")
+                rep["inventory_delta"] = prop["delta"]
+            elif ist == "missing":
+                add(ST_MANUAL, "bundle inventory", f"{idetail}: uninstall will leave the deployment folder for review")
         if dep is not None:
             try:
-                rep["generation"] = self.generation(dep) or "none yet (created by personas, run/resume or teardown-apply)"
-                self.log(f"[ok] deployment generation: {rep['generation']}")
+                act, x = self.dashboard_state(dep, gen)
+                add(ST_RUN if act != "manual" else ST_MANUAL, "results dashboard",
+                    {"create": f"create {dashboard_title(cfg.prefix, cfg.target)!r} in {dep.root}",
+                     "reuse": f"reuse {x}, bound to the run's warehouse"}.get(act, f"not created: {x}"))
             except Stop as e:
-                rep["generation"] = f"STOP: {e}"
-                self.log(f"[STOP] deployment generation: {e}")
+                add(ST_MANUAL, "results dashboard", f"not created: {e}")
+        for key, (n, why) in self.endpoints().items():
+            add(ST_RUN if n else ST_SKIP, ENDPOINT_TESTS[key], f"{n} ({why})" if n else why)
         try:
             from checks import ENFORCE_GATEWAY_KEY
             v = self.w.workspace_settings_v2.get_public_workspace_setting(ENFORCE_GATEWAY_KEY).as_dict()
             on = ((v.get("effective_boolean_val") or v.get("boolean_val") or {}).get("value"))
-            rep["enforce_unity_gateway"] = on
-            self.log(f"[info] Enforce Unity Gateway = {on}" + (": V-01/V-02, S-01 and F-02 are expected to SKIP "
-                     "(legacy serving routes are disabled)" if on else ""))
-        except Exception as e:  # noqa: BLE001
-            self.log(f"[info] Enforce Unity Gateway not readable ({first_line(e, 120)})")
-        try:
-            ra = self.w.settings.restrict_workspace_admins.get().restrict_workspace_admins.status
-            ra = getattr(ra, "value", ra)
-        except Exception:  # noqa: BLE001
-            ra = None
-        rep["restrict_workspace_admins"] = ra
-        self.log("Before you start (docs/workspace-setup.md):")
-        for n, text in CHECKLIST:
-            if n == 4:
-                self.log(f"  {n}. verified: workspace admin = {rep['workspace_admin']}")
-            elif n == 5:
-                self.log(f"  {n}. {restrict_admins_note(ra)}; group naming convention / reserved prefixes: confirm "
-                         f"manually (persona_prefix '{cfg.persona_prefix}')")
-            else:
-                self.log(f"  {n}. confirm manually: {text}")
-        if cfg.mode == "demo" and dep is not None:
-            receipts = {}
+            if on and cfg.target == "lab":
+                add(ST_SKIP, "V-01, V-02, S-01, F-02", "Enforce Unity Gateway is on: legacy serving routes are disabled")
+        except Exception:  # noqa: BLE001 - informational only
+            pass
+        plan = run_plan(cfg.mode)
+        if dep is not None:
             try:
-                st = self.store(dep)
-                if st.open(create=False):
-                    receipts = {(r["kind"], r["role"]): r for r in st.receipts() if r["state"] == "active"}
-                    rep["identity_store"] = "verified"
-                else:
-                    rep["identity_store"] = "not created yet"
+                resume, done = self.resume_point(dep, gen)
             except Stop as e:
-                rep["identity_store"] = f"STOP: {e}"
-                self.log(f"[STOP] identity store: {e}")
-            ids = persona_identities(cfg.persona_prefix)
-            plan = {}
-            for kind, scim, names in (("service_principal", "ServicePrincipals", ids["service_principals"]),
-                                      ("group", "Groups", ids["groups"])):
-                for role, n in names.items():
-                    try:
-                        act, why = decide_identity(self.account_lookup(scim, n), receipts.get((kind, role)), n)
-                    except Exception as e:  # noqa: BLE001
-                        act, why = "unknown", first_line(e, 150)
-                    plan[n] = act if act not in ("refuse", "unknown") else f"{act.upper()}: {why}"
-            rep["identity_plan"] = plan
-            self.log("identity plan: " + json.dumps(plan, indent=1))
-            if any(v.startswith("REFUSE") for v in plan.values()):
-                self.log("[STOP] some persona names are taken by identities the lab didn't create: use another persona_prefix")
-        if not rep["workspace_admin"]:
-            raise Stop(f"{self.me.user_name} is not a workspace admin: the lab can't create personas or bind run_as.")
+                resume, done = None, set()
+                add(ST_STOP, "suite", e)
+            rep["resume"] = resume
+            add(ST_RUN, "suite", f"resume {resume} (finished: {', '.join(sorted(done)) or 'none'})" if resume
+                else "start a new suite")
+            add(ST_RUN, "steps", " -> ".join(s_ for s_, _ in pending_steps(plan, done)))
+        if cfg.target == "lab":
+            add(ST_RUN, "evidence", f"one run of {self.names['jobs']['lab_evidence']} about {EVIDENCE_DELAY_H} h after "
+                "the suite (O-01 … O-03, G-04 PENDING until then); uninstall removes the schedule")
+            try:
+                ra = _v(self.w.settings.restrict_workspace_admins.get().restrict_workspace_admins.status)
+            except Exception:  # noqa: BLE001
+                ra = None
+            add(ST_MANUAL, "identity policy", "confirm with your identity team: checklist in docs/workspace-setup.md "
+                f"(IdP clean-up jobs, lab identities allowed); {restrict_admins_note(ra)}")
+        add(ST_MANUAL, "manual steps", f"{', '.join(m for m, _, _ in self.manual_steps_index()) or 'M-01 … M-14'} "
+            "(docs/manual-steps.md): never block the run, listed again with the results")
+        rep["rows"] = rows
+        rep["blockers"] = [r for r in rows if r[0] == ST_STOP]
+        self.log(f"PREFLIGHT ({cfg.target} target, {cfg.full_schema}, prefix {cfg.prefix}): nothing changed\n"
+                 + render_table(rows))
+        if rep.get("inventory_delta"):
+            self.log(f"Bundle inventory change, every entry ({len(rep['inventory_delta'])}); confirming run re-seals "
+                     f"exactly inventory {rep['proposed_inventory_sha']}:")
+            self.display([{"change": c, "path": p_, "sealed": a_ or "-", "live": b_ or "-"}
+                          for c, p_, a_, b_ in rep["inventory_delta"]])
         return rep
+
+    def _persona_plan(self, dep: Deployment, add) -> str:
+        """'bound' (personas already bound: the step is skipped), 'manual' (bind the provided identities) or 'create'
+        (create / reuse per name); adds the table rows."""
+        try:
+            st = self.store(dep)
+            receipts = {}
+            if st.open(create=False):
+                try:
+                    self.personas(st)
+                    add(ST_RUN, "personas", "already bound for this deployment: step skipped")
+                    return "bound"
+                except Stop:
+                    receipts = {(r["kind"], r["role"]): r for r in st.receipts() if r["state"] == "active"}
+        except Stop as e:
+            add(ST_STOP, "personas", f"identity store: {e}")
+            return "stop"
+        if self.cfg.manual_app_ids:
+            add(ST_RUN, "personas", "bind the provided identities (manual_app_ids / manual_groups; never deleted)")
+            return "manual"
+        ids = persona_identities(self.cfg.persona_prefix)
+        acts = {}
+        for kind, scim, names in (("service_principal", "ServicePrincipals", ids["service_principals"]),
+                                  ("group", "Groups", ids["groups"])):
+            for role, n in names.items():
+                try:
+                    act, why = decide_identity(self.account_lookup(scim, n), receipts.get((kind, role)), n)
+                except Exception as e:  # noqa: BLE001
+                    act, why = "unknown", first_line(e, 120)
+                acts.setdefault(act, []).append(n if act in ("create", "reuse") else f"{n}: {why}")
+        if acts.get("refuse") or acts.get("unknown"):
+            add(ST_STOP, "personas", "; ".join(acts.get("refuse", []) + acts.get("unknown", [])) +
+                " (use another prefix, or the manual_app_ids / manual_groups fallback)")
+            return "stop"
+        add(ST_RUN, "personas", "; ".join(f"{k} {', '.join(v)}" for k, v in sorted(acts.items())))
+        return "create"
+
+    def trusted_writers(self) -> set:
+        """Who may hold write privileges where the lab keeps its records: you, and the catalog's owner if it is a
+        single identity (a user or a service principal). A catalog owner can always write in its catalog whatever the
+        grants say (like a metastore admin), so refusing it would only rule out every catalog you don't own. A group
+        owner is not trusted: every other member of it could write. Cached per run."""
+        if getattr(self, "_trusted", None) is None:
+            trusted = {self.me.user_name}
+            try:
+                owner = str(self.w.catalogs.get(self.cfg.catalog).owner or "")
+            except Exception:  # noqa: BLE001 - unknown owner: trust nobody else
+                owner = ""
+            kind = owner_identity_kind(self.w, owner) if owner and owner != self.me.user_name else None
+            if kind in ("user", "service_principal"):
+                trusted.add(owner)
+            self._trusted, self._owner_kind = trusted, kind
+        return self._trusted
+
+    def catalog_writers_check(self) -> str | None:
+        """lab target: None if only the caller can write in the catalog (directly or inherited), else why not. The lab's
+        manifest (what uninstall may delete) and its identity receipts live in the lab schema, so nobody else may be
+        able to write there; schema privileges inherit from the catalog."""
+        try:
+            eff = self.api("GET", f"{UC}/effective-permissions/catalog/{self.cfg.catalog}")
+        except Exception as e:  # noqa: BLE001
+            return f"can't read the effective permissions of {self.cfg.catalog} ({first_line(e, 120)})"
+        others = unexpected_writers(eff, self.trusted_writers())
+        if not others:
+            return None
+        who = sorted({o.split(":")[0] for o in others})
+        owner_note = {"group": " (its owner is a group: every member of it could write)",
+                      None: ""}.get(getattr(self, "_owner_kind", None), "")
+        return (f"{len(who)} other principal(s) can write in {self.cfg.catalog} (MODIFY / MANAGE / ALL PRIVILEGES, directly "
+                f"or inherited), e.g. {', '.join(who[:3])}{owner_note}. The lab's manifest and identity receipts must be "
+                "writable only by you and the catalog's owner: use a catalog nobody else can write (a metastore admin "
+                "can create one for the lab). The audit target has no such records and works here")
+
+    def manual_steps_index(self) -> list:
+        try:
+            with open(os.path.join(self.docs_dir, "manual-steps.md")) as f:
+                return manual_index(f.read())
+        except OSError:
+            return []
+
+    def require_confirmation(self, what: str):
+        """Nothing is changed unless the caller confirmed the preflight table (shell prompt / confirm widget)."""
+        ok = self.confirm(f"{what}: make the changes listed above?") if self.confirm else self.cfg.confirm
+        if not ok:
+            raise NotConfirmed(f"{what} not confirmed: nothing was changed. Review the table above, then confirm "
+                               "(shell: answer y; notebook: confirm=yes) and run again.")
 
     # ---- personas ----------------------------------------------------------------------------
     def setup_personas(self) -> dict:
@@ -1502,7 +2328,10 @@ class Runner:
 
     def _grant_sp_user(self, app, spname):
         from databricks.sdk.service.iam import GrantRule, RuleSetUpdateRequest
-        rs_name = f"accounts/{self.cfg.account_id}/servicePrincipals/{app}/ruleSets/default"
+        acc = self.account_id()
+        if not acc:
+            raise Stop("account_id is needed to grant the Service Principal User role")
+        rs_name = f"accounts/{acc}/servicePrincipals/{app}/ruleSets/default"
         who = f"users/{self.me.user_name}"
         acp = self.w.account_access_control_proxy
 
@@ -1566,13 +2395,13 @@ class Runner:
         """{'apps': {persona: app ID}, 'groups': {role: group name}} from this binding's bindings."""
         st = st or self.store()
         if not st.open(create=False):
-            raise Stop("no identity store for this deployment yet: run action=personas first")
+            raise Stop("no identity store for this deployment yet: `run` creates the personas first")
         b = st.bindings()
         apps = {r["role"]: r["application_id"] for r in b if r["kind"] == "service_principal"}
         groups = {r["role"]: r["display_name"] for r in b if r["kind"] == "group"}
         if set(apps) != set(PERSONAS) or set(groups) != set(GROUP_ROLES):
             raise Stop(f"personas not bound for this deployment ({len(apps)} service principals, {len(groups)} groups). "
-                       "Run action=personas first.")
+                       "`run` creates them first.")
         return {"apps": apps, "groups": groups}
 
     # ---- run-time bindings -------------------------------------------------------------------
@@ -1589,7 +2418,7 @@ class Runner:
 
     def require_deployed_files(self, dep: Deployment, job_keys: list | None = None):
         """Every notebook the given jobs (default: all of the deployment's jobs) run must exist before any of them
-        starts. After a teardown-apply, a CLI deploy that reuses its local bundle cache (.databricks/bundle/<target>)
+        starts. After an uninstall, a CLI deploy that reuses its local bundle cache (.databricks/bundle/<target>)
         skips uploading files the cache still lists, and the jobs then fail on a missing notebook."""
         keys = list(job_keys) if job_keys is not None else sorted(dep.jobs)
         paths = []
@@ -1628,14 +2457,63 @@ class Runner:
 
     def sp_direct_levels(self, otype, oid, app):
         """The SP's direct (non-inherited) permission levels on an object; None after a structured 404."""
+        return self.principal_levels(otype, oid, "service_principal", app)
+
+    def principal_levels(self, otype, oid, ptype, who):
+        """A principal's direct (non-inherited) permission levels on an object; None after a structured 404."""
         try:
             acl = self.w.permissions.get(otype, oid).access_control_list or []
         except Exception as e:  # noqa: BLE001
             if is_not_found(e):
                 return None
             raise
-        return [getattr(p.permission_level, "value", str(p.permission_level)) for a in acl
-                if a.service_principal_name == app for p in (a.all_permissions or []) if not p.inherited]
+        return direct_levels(acl, ptype, who)
+
+    def grant_warehouse_use(self, groups: dict, st: IdentityStore) -> list:
+        """CAN_USE on the run's SQL warehouse for the persona groups (Genie, the DBSQL MCP test and the probes run SQL
+        as the personas). Added only where the group has no direct entry yet, each with a before/after receipt that
+        uninstall uses to remove exactly that entry."""
+        from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        wid = self.warehouse()
+        added = []
+        for role in WAREHOUSE_ROLES:
+            g = groups[role]
+            before = self.principal_levels("warehouses", wid, "group", g)
+            if before is None:
+                raise Stop(f"warehouse {wid} not found while granting CAN_USE")
+            if before:
+                continue                                  # an entry the lab didn't add: kept as it is, not recorded
+            named = groups_named(self.w, g)
+            if len(named) != 1:
+                raise Stop(f"{len(named)} workspace groups are named {g}: the CAN_USE entry can't be tied to one")
+            gid = named[0][0]
+            self.w.permissions.update("warehouses", wid, access_control_list=[
+                AccessControlRequest(group_name=g, permission_level=PermissionLevel.CAN_USE)])
+            after = sorted(retry(lambda g=g: self.principal_levels("warehouses", wid, "group", g) or [],
+                                 sleep=self.sleep, ok=lambda v: v == ["CAN_USE"]))
+            if after != ["CAN_USE"]:
+                raise Stop(f"CAN_USE on warehouse {wid} for {g} not visible as exactly CAN_USE (got {after})")
+            st.add_receipt("acl", f"warehouses|{wid}|{role}", g, gid, "",
+                           {"confirmed_absent_before": True, "before": [], "after": ["CAN_USE"], "level": "CAN_USE",
+                            "principal_type": "group", "principal": g, "principal_id": gid,
+                            "object": f"warehouse {wid}", "created_at": str(now())})
+            added.append(g)
+        return added
+
+    def warehouse_acl_check(self) -> str | None:
+        """None if the caller can manage the run's warehouse ACL (needed to grant the personas CAN_USE), else why not."""
+        wid = self.warehouse()
+        try:
+            acl = self.w.permissions.get("warehouses", wid).access_control_list or []
+        except Exception as e:  # noqa: BLE001
+            return f"can't read the permissions of warehouse {wid} ({first_line(e, 120)})"
+        if self.is_admin():
+            return None
+        mine = {getattr(p.permission_level, "value", str(p.permission_level)) for a in acl
+                if getattr(a, "user_name", None) == self.me.user_name for p in (a.all_permissions or [])}
+        if mine & {"CAN_MANAGE", "IS_OWNER"}:
+            return None
+        return f"you can't manage the permissions of warehouse {wid} (need CAN_MANAGE)"
 
     def grant_source_read(self, apps: dict, st: IdentityStore) -> list:
         """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt."""
@@ -1698,7 +2576,7 @@ class Runner:
             if self.tables.props(t).get(KIND_PROP) != "steps":
                 raise Stop(f"{t} exists but wasn't created by this runner: not used")
             return
-        self.tables.create(t, STEPS_COLS, "GenAI governance lab: 00_run_lab step log", {KIND_PROP: "steps"})
+        self.tables.create(t, STEPS_COLS, "GenAI governance lab: runner step log", {KIND_PROP: "steps"})
 
     def record_step(self, run_id, step, key, job_run_id, state, detail=""):
         dep = self.deployment()
@@ -1723,18 +2601,14 @@ class Runner:
         return ""
 
     def base_params(self, suite: str, groups: dict | None) -> dict:
-        cfg = self.cfg
         g = groups or {}
-        return {"suite_run_id": suite, "warehouse_id": cfg.warehouse_id, "vs_endpoint": cfg.vs_endpoint,
-                "agent_endpoint": cfg.agent_endpoint, "ka_endpoint": cfg.ka_endpoint,
-                "expected_policy": cfg.expected_policy,
-                "approved_builders": list_param(cfg.approved_builders,
-                                                self.deployed_param_default("lab_audit", "approved_builders"),
+        ep = {k: n for k, (n, _) in self.endpoints().items()}
+        return {"suite_run_id": suite, "warehouse_id": self.warehouse(), "vs_endpoint": ep.get("vs_endpoint", ""),
+                "agent_endpoint": ep.get("agent_endpoint", ""), "ka_endpoint": ep.get("ka_endpoint", ""),
+                "approved_builders": list_param((), self.deployed_param_default("lab_audit", "approved_builders"),
                                                 g.get("clinicians", "")),
-                "cleartext_groups": list_param(cfg.cleartext_groups,
-                                               self.deployed_param_default("lab_audit", "cleartext_groups"),
+                "cleartext_groups": list_param((), self.deployed_param_default("lab_audit", "cleartext_groups"),
                                                g.get("pii_readers", "")),
-                "usage_lookback_days": cfg.usage_lookback_days,
                 "clinicians_group": g.get("clinicians"), "pii_readers_group": g.get("pii_readers"),
                 "all_facilities_group": g.get("all_facilities"), "outsiders_group": g.get("outsiders")}
 
@@ -1747,29 +2621,70 @@ class Runner:
             self.guarded_results_insert(dep, t, {c: r[c] for c in RESULTS_COLS})  # typed: layer INT, ts TIMESTAMP
         return len(rows)
 
+    def resume_point(self, dep: Deployment, gen: str | None = None) -> tuple:
+        """(unfinished suite of this generation to resume, its finished steps) or (None, set())."""
+        gen = gen if gen is not None else self.generation(dep)
+        t = self.steps_table()
+        if not gen or not self.tables.exists(t):
+            return None, set()
+        if self.tables.props(t).get(KIND_PROP) != "steps":
+            raise Stop(f"{t} exists but wasn't created by this runner: not used")
+        return resume_decision(self.tables.rows(t), run_plan(dep.mode), gen)
+
     def run(self, resume_id: str = "") -> str:
+        """preflight -> confirm -> (lab: personas) -> suite steps -> (lab: evidence schedule) -> results."""
+        pf = self.preflight()
+        if pf["blockers"]:
+            raise Stop("preflight found blockers (STOP rows above); nothing was changed:\n  "
+                       + "\n  ".join(f"{i}: {d}" for _, i, d in pf["blockers"]))
+        self.require_confirmation("run" + (f" (and re-seal bundle inventory {pf['proposed_inventory_sha']})"
+                                           if pf.get("inventory") in ("redeploy", "unsealed") else ""))
         self.require_admin()
         dep = self.deployment()
         mode = dep.mode
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
-        st = self.store() if mode == "demo" else None
-        ident = self.personas(st) if mode == "demo" else None
-        suite = resume_id or new_suite_id()
+        # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
+        # that changed after the preview stops the run here, with nothing sealed and nothing else done.
+        if pf.get("inventory") in ("redeploy", "unsealed", "seq_only"):
+            self.generation(dep)
+            self.generation(dep, create=True)
+            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] == "unsealed" else
+                                  "redeploy confirmed with run" if pf["inventory"] == "redeploy" else
+                                  "deployed again with identical content",
+                                  confirmed_sha=pf.get("proposed_inventory_sha"))
+        st = ident = None
+        if mode == "demo":
+            if pf.get("personas") != "bound":
+                self.setup_personas()
+            st = self.store(dep)
+            ident = self.personas(st)
         self.generation(dep)              # verify an existing record is bound to this deployment
         self.generation(dep, create=True)
         before = self.generation_record(dep) or {}
+        if not resume_id:
+            resume_id = self.resume_point(dep)[0] or ""
+        suite = resume_id or new_suite_id()
         retry = bool(resume_id or any(a.get("action") == "run" for a in before.get("actions", [])))
         self.record_results_absence(dep)
         sealed = self.create_and_seal_results_tables(dep, retry=retry)
         self.ensure_steps_table()
         self.mark_generation(dep, "run", suite)
-        return self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
+        notes = []
+        self.ensure_dashboard(dep, notes)
+        self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
+        if mode == "demo":
+            self.schedule_evidence(dep, suite, ident, sealed, notes)
+        self.results(dep=dep)
+        for n in notes:
+            self.log(f"[manual] {n}")
+        return suite
 
     def _run_steps(self, dep, mode, suite, resume_id, ident, st, sealed: str) -> str:
         plan = run_plan(mode)
         done = self.done_steps(suite) if resume_id else set()
         todo = pending_steps(plan, done)
-        self.log(f"== suite run {suite} ({mode}); steps: {[s for s, _ in plan]}; rerunning: {[s for s, _ in todo]}")
+        self.log(f"== suite run {suite} ({'lab' if mode == 'demo' else 'audit'} target); steps: {[s for s, _ in plan]}; "
+                 f"running: {[s for s, _ in todo]}")
         if resume_id and not todo:
             self.log("nothing left to run for this suite")
             return suite
@@ -1779,6 +2694,8 @@ class Runner:
         if mode == "demo":
             added = self.grant_source_read(ident["apps"], st)
             self.log(f"notebook read access for the personas: {len(added)} added")
+            wadded = self.grant_warehouse_use(ident["groups"], st)
+            self.log(f"CAN_USE on warehouse {self.warehouse()} for the persona groups: {len(wadded)} added")
         for step, key in todo:
             p = dict(params)
             persona = key[len("lab_persona_"):] if key.startswith("lab_persona_") else None
@@ -1794,68 +2711,370 @@ class Runner:
                 reason = (r["error"].split(GUARD_MARK, 1)[1].strip(" :") or "wrong identity")[:500]
                 n = self.record_guard_skips(persona, f"persona job refused to run: {reason}", suite)
                 raise Stop(f"{key} refused to run as the wrong identity ({reason}); the runner recorded {n} SKIP "
-                           f"result(s). Fix run_as, then action=resume run_id={suite} ({r['url']})")
-            raise Stop(f"{key} ended {r['state']}; later steps (collect, audit) were not run. Fix it, then "
-                       f"action=resume run_id={suite} ({r['url']})")
-        self.log(f"== done: suite {suite}. action=results shows it; action=evidence the next day.")
+                           f"result(s). Fix run_as, then run again: it resumes suite {suite} ({r['url']})")
+            raise Stop(f"{key} ended {r['state']}; later steps (collect, audit) were not run. Fix it, then run again: "
+                       f"it resumes suite {suite} at this step ({r['url']})")
+        self.log(f"== done: suite {suite}.")
         return suite
 
-    # ---- results / evidence ------------------------------------------------------------------
+    # ---- results dashboard (created by the runner, recorded in the generation record) ---------
+    def _dashboards_named(self, folder: str, title: str) -> list:
+        out = []
+        for o in self._ls(folder):
+            base = posixpath.basename(str(getattr(o, "path", "") or ""))
+            if str(_v(getattr(o, "object_type", ""))) == "DASHBOARD" and base in (title, title + ".lvdash.json"):
+                out.append({"id": str(getattr(o, "resource_id", "") or ""), "path": o.path})
+        return out
+
+    def _walk(self, root: str) -> list:
+        """[(path, object type, resource_id)] of everything under root (depth first), via the Workspace API."""
+        out, todo = [], [root]
+        while todo:
+            folder = todo.pop()
+            for o in self._ls(folder):
+                t = str(_v(getattr(o, "object_type", "")) or "")
+                out.append((o.path, t, getattr(o, "resource_id", None)))
+                if t == "DIRECTORY":
+                    todo.append(o.path)
+        return out
+
+    def deployment_record(self, root: str) -> dict | None:
+        """The bundle's own record of this deployment (state/deployment.json), None if missing or not JSON."""
+        text = self._read_optional(f"{root}/state/deployment.json", "bundle deployment record")
+        try:
+            return json.loads(text) if text is not None else None
+        except ValueError:
+            return None
+
+    def live_inventory(self, root: str) -> dict | None:
+        return inventory_from(self.deployment_record(root))
+
+    def inventory_status(self, dep: Deployment, gen_rec: dict | None = None) -> tuple:
+        """(state, detail, live inventory): the sealed inventory of this generation vs the live deployment record."""
+        rec = gen_rec if gen_rec is not None else (self.generation_record(dep) or {})
+        live = self.live_inventory(dep.root)
+        state, detail = inventory_change(rec.get("bundle_inventory"), live)
+        return state, detail, live
+
+    def source_kind_of(self, source_dir: str | None):
+        """How the source-counterpart check classifies a path: the Workspace API for a source in the workspace
+        (Git folder), the file system for a local checkout."""
+        if source_dir and (source_dir.startswith("/Workspace/") or source_dir.startswith("/Users/")):
+            return lambda rel: workspace_kind(self.w, source_dir, rel)
+        return None
+
+    def check_source(self, dep: Deployment) -> str | None:
+        """The bundle source the runner runs from (Git folder or local checkout), for the source-counterpart check;
+        None if the runner runs from inside the deployment folder (its synced copy proves nothing)."""
+        src = ws_path(self.source_dir).rstrip("/")
+        root = ws_path(dep.root).rstrip("/")
+        return None if src == root or src.startswith(root + "/") else self.source_dir
+
+    def proposed_inventory(self, dep: Deployment) -> dict:
+        """What a re-seal would seal now: {state, detail, live, delta (complete), refused (no source counterpart)}."""
+        state, detail, live = self.inventory_status(dep)
+        delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep))) if live and state in (
+            "redeploy", "unsealed", "seq_only") else []
+        return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
+                "sha256": (live or {}).get("sha256")}
+
+    def reseal_inventory(self, dep: Deployment, why: str, confirmed_sha: str | None = None,
+                         by_install: bool = False) -> dict | None:
+        """Seal the live deployment record's inventory into the generation record.
+        * seq only (identical content): re-sealed, nothing to confirm.
+        * a content change: only as an authorized redeploy (./lab install: by_install; or `run`, bound to the
+          checksum preflight showed and the caller confirmed: if the live record no longer has exactly that
+          checksum, STOP, nothing re-sealed), and only if every synced entry has a counterpart of the same type in
+          the bundle source the runner runs from (entries without one: refused, even when confirmed).
+        * same ID and seq with other content: never."""
+        prop = self.proposed_inventory(dep)
+        state, detail, live = prop["state"], prop["detail"], prop["live"]
+        if state == "tampered":
+            raise Stop(f"bundle inventory: {detail}. Not re-sealed: inspect the deployment folder")
+        if state in ("ok", "missing"):
+            # ok: nothing to seal. The sealed inventory was source-checked when it was sealed; it is not checked
+            # against today's source, which may have moved on (a pulled update) without changing what is deployed.
+            return live
+        if state != "seq_only":                    # the first seal (unsealed) and every content change
+            src = "the inventory ./lab install read right after its deploy" if by_install else "preflight"
+            if not confirmed_sha:
+                raise Stop(f"bundle inventory: sealing needs the checksum {src} showed; nothing sealed")
+            if live["sha256"] != confirmed_sha:
+                raise Stop(f"bundle inventory changed after {src} (expected {confirmed_sha[:12]}, now "
+                           f"{live['sha256'][:12]}): nothing sealed. Run preflight again, review the complete list, "
+                           "and confirm again")
+        # every seal decision, seq-only included, re-checks the source counterparts
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)))
+        if refused:
+            raise Stop("bundle inventory not sealed: entries without a counterpart in the bundle source "
+                       "(manual review):\n  " + "\n  ".join(refused))
+        self.update_generation(dep, lambda r: (r.__setitem__("bundle_inventory", live), r.setdefault(
+            "inventory_history", []).append({"sealed": live["sha256"], "why": why, "change": detail,
+                                             "confirmed": confirmed_sha, "by": self.me.user_name, "at": str(now())})))
+        self.log(f"bundle inventory re-sealed ({why}): {detail}")
+        return live
+
+    def installed_inventory(self) -> dict | None:
+        """The live inventory of this target's deployment (None if not deployed yet or no record), read fresh."""
+        self._dep, self._gen = None, {}
+        try:
+            dep = self.deployment()
+        except NoDeployment:
+            return None
+        return self.live_inventory(dep.root)
+
+    def reseal_after_install(self, deployed: dict | None, before: dict | None = None) -> str:
+        """Called by ./lab install right after a successful deploy. Seals (first seal: creates the generation) or
+        re-seals only the inventory THIS deploy produced: `deployed` is the deployment record read immediately after
+        the deploy, `before` the one read before it. It must be the same deployment (ID) with an advanced seq, and the
+        live record must still have exactly that checksum; the source-counterpart check applies."""
+        why = deployed_by_this_install(before, deployed)
+        if why:
+            raise Stop(f"{why}: not sealed")
+        dep = self.deployment()                     # found fresh by installed_inventory() right before
+        self.generation(dep, create=True)
+        live = self.reseal_inventory(dep, "./lab install", confirmed_sha=deployed["sha256"], by_install=True)
+        return f"inventory {deployed['sha256'][:12]} sealed ({len((live or {}).get('objects') or {})} objects)"
+
+    def recorded_dashboards(self, cp_dashboard: dict | None, gen_rec: dict | None, bundle_dashboards) -> dict:
+        dash = {str(x): None for x in (bundle_dashboards or [])}
+        d = cp_dashboard or (gen_rec or {}).get("dashboard") or {}
+        if d.get("id"):
+            dash[str(d["id"])] = f"{d.get('title')}.lvdash.json" if d.get("title") else None
+        return dash
+
+    def _ls(self, folder: str) -> list:
+        try:
+            return list(self.w.workspace.list(ws_path(folder)))
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return []
+            raise Stop(f"can't list {folder}: {first_line(e, 150)}")
+
+    def dashboard_state(self, dep: Deployment, gen: str | None = None) -> tuple:
+        rec = (self.generation_record(dep) or {}).get("dashboard") if (gen or self._gen.get(dep.root)) else None
+        title = dashboard_title(self.cfg.prefix, self.cfg.target)
+        return dashboard_decision(self._dashboards_named(dep.root, title), rec, title)
+
+    def ensure_dashboard(self, dep: Deployment, notes: list) -> str | None:
+        """Create (once per generation) or rebind the results dashboard to the run's warehouse. Never blocks the run:
+        a dashboard that can't be created or proven is a manual note (./lab results shows the same rows)."""
+        from databricks.sdk.service.dashboards import Dashboard
+        title = dashboard_title(self.cfg.prefix, self.cfg.target)
+        wh = self.warehouse()
+        try:
+            act, x = self.dashboard_state(dep)
+            if act == "manual":
+                notes.append(f"results dashboard: {x}")
+                return None
+            if act == "create":
+                self.update_generation(dep, lambda r: r.__setitem__("dashboard", {
+                    "title": title, "parent": dep.root, "absent_before": True, "id": None, "at": str(now())}))
+                d = self.w.lakeview.create(Dashboard(display_name=title, parent_path=ws_path(dep.root),
+                                                     serialized_dashboard=json.dumps(self.dashboard_json()),
+                                                     warehouse_id=wh),
+                                           dataset_catalog=self.cfg.catalog, dataset_schema=self.cfg.schema)
+                did = str(d.dashboard_id)
+                self.update_generation(dep, lambda r: r["dashboard"].update({"id": did}))
+                self.log(f"results dashboard created (recorded): {did}")
+            else:
+                did = x
+                if str(getattr(self.w.lakeview.get(did), "warehouse_id", "") or "") != wh:
+                    self.w.lakeview.update(did, Dashboard(warehouse_id=wh), dataset_catalog=self.cfg.catalog,
+                                           dataset_schema=self.cfg.schema)
+            self.w.lakeview.publish(did, warehouse_id=wh, embed_credentials=False)
+            return did
+        except Stop:
+            raise
+        except Exception as e:  # noqa: BLE001 - never blocks the run
+            notes.append(f"results dashboard not created/updated ({first_line(e, 150)}); ./lab results or the RUN "
+                         "notebook's results action show the same rows")
+            return None
+
+    def dashboard_url(self, dep: Deployment) -> str | None:
+        rec = (self.generation_record(dep) or {}).get("dashboard") or {}
+        did = rec.get("id")
+        return f"{self.host}/dashboardsv3/{did}/published" if did else None
+
+    # ---- one-off evidence run ------------------------------------------------------------------
+    def schedule_evidence(self, dep: Deployment, suite: str, ident: dict, sealed: str, notes: list):
+        """Point <prefix>_evidence at this suite and schedule it once, ~24 h from now: two separate job updates, each
+        verified by reading the job back. Only the LATEST suite has a scheduled evidence run; scheduling replaces a
+        pending one for an earlier suite (warned). The schedule is recorded in the generation record only once it
+        reads back as set; uninstall removes it first. Never blocks the run: anything that didn't verify becomes a
+        note pointing at the `evidence` action."""
+        from databricks.sdk.service.jobs import CronSchedule, JobParameterDefinition, JobSettings, PauseStatus
+        key = "lab_evidence"
+        jid = dep.jobs.get(key)
+        job_name = self.names["jobs"][key]
+        fallback = "tomorrow, run `./lab evidence` (RUN notebook: action=evidence) for this suite"
+        if not jid:
+            notes.append(f"{job_name} isn't deployed: O-01 … O-03 and G-04 stay PENDING")
+            return
+        prior = (self.generation_record(dep) or {}).get("evidence_schedule") or {}
+        replaces = bool(prior.get("suite") and prior["suite"] != suite and
+                        str(prior.get("at") or "") > now().isoformat())
+        at = evidence_at(now())
+        cron = evidence_cron(at)
+        values = {"evidence_run_id": suite, "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
+                  "sealed_table_ids": sealed}
+        params_ok = sched_ok = False
+        why = ""
+        try:
+            job = self.w.jobs.get(int(jid))
+            params = [JobParameterDefinition(name=p.name, default=values.get(p.name, p.default or ""))
+                      for p in (job.settings.parameters or [])]
+            self.w.jobs.update(int(jid), new_settings=JobSettings(parameters=params))
+            back = {p.name: p.default for p in (self.w.jobs.get(int(jid)).settings.parameters or [])}
+            params_ok = all(back.get(k) == v for k, v in values.items())
+            if not params_ok:
+                why = "its parameters didn't read back as set"
+        except Exception as e:  # noqa: BLE001
+            why = f"setting its parameters failed: {first_line(e, 150)}"
+        if params_ok:
+            try:
+                self.w.jobs.update(int(jid), new_settings=JobSettings(schedule=CronSchedule(
+                    quartz_cron_expression=cron, timezone_id="UTC", pause_status=PauseStatus.UNPAUSED)))
+                sch = getattr(self.w.jobs.get(int(jid)).settings, "schedule", None)
+                sched_ok = bool(sch) and getattr(sch, "quartz_cron_expression", None) == cron and \
+                    str(getattr(sch, "timezone_id", "")) == "UTC" and \
+                    str(_v(getattr(sch, "pause_status", "")) or "") == "UNPAUSED"
+                if not sched_ok:
+                    why = "the schedule didn't read back as set"
+            except Exception as e:  # noqa: BLE001
+                why = f"the schedule was rejected: {first_line(e, 150)}"
+        if sched_ok:
+            if replaces:
+                notes.append(f"the evidence run pending for the earlier suite {prior['suite']} ({prior.get('at')} UTC) "
+                             f"was replaced: only the latest suite gets one. For {prior['suite']}, its results stay "
+                             "PENDING")
+            self.update_generation(dep, lambda r: r.__setitem__("evidence_schedule", {
+                "job_id": str(jid), "suite": suite, "at": at.isoformat(), "cron": cron, "verified": True}))
+            self.log(f"evidence: {job_name} scheduled once for {at:%Y-%m-%d %H:%M} UTC (suite {suite}; parameters "
+                     "and schedule verified)")
+            return
+        # The prior verified record stays: this run never removed that schedule. Say what is live now.
+        notes.append(f"{job_name} not scheduled for suite {suite} ({why}). Active now: "
+                     f"{self.live_evidence_state(int(jid), prior)}. {fallback[0].upper() + fallback[1:]}"
+                     + (f". Its parameters were verified to point at suite {suite}, so the job's Run now works too "
+                        "until the next deploy" if params_ok else ""))
+
+    def live_evidence_state(self, jid: int, prior: dict) -> str:
+        """What the evidence job will actually do, read from the job now (schedule and the suite its parameters name)."""
+        try:
+            st = self.w.jobs.get(jid).settings
+        except Exception as e:  # noqa: BLE001
+            return f"unknown (couldn't read the job: {first_line(e, 100)})"
+        sch = getattr(st, "schedule", None)
+        target = next((p.default for p in (st.parameters or []) if p.name == "evidence_run_id"), "") or "(none)"
+        if not sch:
+            return "no evidence run is scheduled"
+        cron = getattr(sch, "quartz_cron_expression", None)
+        if prior and cron == prior.get("cron"):
+            return (f"the verified schedule ({prior.get('at')} UTC, recorded for suite {prior.get('suite')}); "
+                    f"the job's parameters name suite {target}, so that run collects evidence for {target}")
+        return f"a schedule the lab didn't verify ({cron}), for suite {target}"
+
+    def latest_finished_suite(self, dep: Deployment) -> str | None:
+        """The latest suite of this generation whose every step succeeded (the one an evidence run belongs to)."""
+        gen = self.generation(dep)
+        t = self.steps_table()
+        if not gen or not self.tables.exists(t):
+            return None
+        return finished_suite(self.tables.rows(t), run_plan(dep.mode), gen)
+
+    def evidence(self) -> dict:
+        """Run <prefix>_evidence now for the latest finished suite, with that suite's persona application IDs and
+        the generation's sealed table IDs (the fallback when the scheduled run didn't happen)."""
+        self.require_admin()
+        dep = self.deployment()
+        if dep.mode != "demo":
+            raise Stop("the audit target has no evidence run (it has no personas)")
+        self.require_deployed_files(dep, ["lab_evidence"])
+        ident = self.personas()
+        suite = self.latest_finished_suite(dep)
+        if not suite:
+            raise Stop("no finished suite in this deployment yet: run first")
+        sealed = self.require_sealed_results_ids(dep)
+        self.log(f"EVIDENCE: run {self.names['jobs']['lab_evidence']} now for suite {suite} (writes only its own "
+                 "evidence results)")
+        self.require_confirmation("evidence")
+        r = self.run_job("lab_evidence", {"suite_run_id": new_suite_id(), "evidence_run_id": suite,
+                                          "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
+                                          "sealed_table_ids": sealed})
+        if r["state"] != "SUCCESS":
+            raise Stop(f"{self.names['jobs']['lab_evidence']} ended {r['state']} ({r['url']})")
+        return self.results(dep=dep)
+
+    def unschedule_evidence(self, dep: Deployment) -> str:
+        jid = dep.jobs.get("lab_evidence")
+        if not jid:
+            return "no evidence job"
+        try:
+            job = self.w.jobs.get(int(jid))
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return "evidence job already gone"
+            raise Stop(f"couldn't read the evidence job {jid}: {first_line(e, 150)}")
+        if not getattr(job.settings, "schedule", None):
+            return "no schedule"
+        from databricks.sdk.service.jobs import JobSettings
+        self.w.jobs.update(int(jid), new_settings=JobSettings(), fields_to_remove=["schedule"])
+        if getattr(self.w.jobs.get(int(jid)).settings, "schedule", None):
+            raise Stop(f"the evidence job {jid} still has a schedule after removing it")
+        return "schedule removed (verified)"
+
+    # ---- results -------------------------------------------------------------------------------
     def dashboard_json(self) -> dict:
         here = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(here, "..", "dashboards", "results.lvdash.json")) as f:
             return json.load(f)
 
-    def result_rows(self):
+    def result_rows(self) -> list:
         if not self.tables.exists(f"{self.cfg.full_schema}.suite_runs"):
-            raise Stop(f"no suite has run in {self.cfg.full_schema} yet (action=run)")
-        self.spark.sql(f"USE CATALOG {q(self.cfg.catalog)}")
-        self.spark.sql(f"USE SCHEMA {q(self.cfg.schema)}")
-        return self.spark.sql(results_query(self.dashboard_json()))
+            raise Stop(f"no suite has run in {self.cfg.full_schema} yet (run first)")
+        return self.sql.run(results_query(self.dashboard_json()), catalog=self.cfg.catalog, schema=self.cfg.schema)
 
-    def results(self) -> dict:
-        dep = self.deployment()                    # deployment and mode are checked before anything is read
-        df = self.result_rows()
-        rows = [r.asDict() for r in df.collect()]
+    def results(self, dep: Deployment | None = None) -> dict:
+        dep = dep or self.deployment()             # deployment and target are checked before anything is read
+        rows = self.result_rows()
         s = summarize_results(rows)
-        self.log(f"latest suite {s['suite']} ({s['mode']}): " + ", ".join(f"{k} {v}" for k, v in s["counts"].items()))
+        s["rows"] = rows
+        self.display([{k: r.get(k) for k in ("test_id", "persona", "status", "expected", "observed", "title",
+                                              "suite_run_id")} for r in rows])
+        self.log(f"latest suite {s['suite']} ({self.cfg.target} target): "
+                 + ", ".join(f"{k} {v}" for k, v in s["counts"].items()))
         self.log(f"MISSING ({len(s['missing'])}): {', '.join(s['missing']) or 'none'}")
-        self.log(f"PENDING ({len(s['pending'])}): {', '.join(s['pending']) or 'none'} (evidence arrives the next day)")
-        self.display(df.select("test_id", "persona", "status", "expected", "observed", "title", "suite_run_id"))
-        dash = dep.dashboards.get("lab_results")
-        if dash:
-            s["dashboard"] = f"{self.host}/dashboardsv3/{dash}/published"
+        self.log(f"PENDING ({len(s['pending'])}): {', '.join(s['pending']) or 'none'}"
+                 + (" (the scheduled evidence run fills these in)" if s["pending"] else ""))
+        s["manual"] = manual_results(rows)
+        if s["manual"]:
+            self.log("MANUAL (never blocks the run; do these and record them in docs/evidence-template.md):")
+            for tp, how in s["manual"]:
+                self.log(f"  {tp}: {how}")
+        idx = self.manual_steps_index()
+        if idx:
+            self.log("Manual steps (docs/manual-steps.md): " + "; ".join(f"{m} {c}" for m, c, _ in idx))
+        sched = (self.generation_record(dep) or {}).get("evidence_schedule") or {}
+        if dep.mode == "demo" and dep.jobs.get("lab_evidence"):
+            # What the job will actually do, read now: the recorded suite alone can be stale (for example when a
+            # later suite set the parameters but its schedule was rejected).
+            s["evidence"] = self.live_evidence_state(int(dep.jobs["lab_evidence"]), sched)
+            self.log(f"evidence (live): {s['evidence']}" + (f"; last verified schedule: {sched.get('at')} UTC for "
+                                                            f"suite {sched.get('suite')}" if sched else ""))
+        s["dashboard"] = self.dashboard_url(dep)
+        if s["dashboard"]:
             self.log(f"dashboard: {s['dashboard']}")
         return s
 
-    def evidence(self) -> dict:
-        self.require_admin()
-        ident = self.personas()
-        dep = self.deployment()
-        self.require_deployed_files(dep, ["lab_evidence"])
-        sealed = self.require_sealed_results_ids(dep)
-        params = {"suite_run_id": new_suite_id(), "evidence_run_id": self.cfg.run_id,
-                  "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
-                  "sealed_table_ids": sealed}
-        r = self.run_job("lab_evidence", params)
-        if r["state"] != "SUCCESS":
-            raise Stop(f"lab_evidence ended {r['state']} ({r['url']})")
-        return self.results()
-
     # ---- export ------------------------------------------------------------------------------
     def export(self, dep: Deployment) -> dict:
-        rows = self.result_rows().collect()
+        rows = self.result_rows()
         if not rows:
             raise Stop("the results query returned no rows; nothing to export")
-        cols = list(rows[0].asDict().keys())
-        buf = io.StringIO()
-        wr = csv.writer(buf)
-        wr.writerow(cols)
-        for r in rows:
-            d = r.asDict()
-            wr.writerow(["" if d[c] is None else d[c] for c in cols])
-        text = buf.getvalue()
-        suites = sorted({r.suite_run_id for r in rows if r.suite_run_id})
+        text = rows_csv(rows)
+        suites = sorted({r["suite_run_id"] for r in rows if r.get("suite_run_id")})
         folder = f"/Workspace/Users/{self.me.user_name}/{EXPORT_DIR}"
         base = f"{folder}/results-{self.cfg.full_schema}-{suites[0] if len(suites) == 1 else 'mixed'}"
         out, n = base + ".csv", 1
@@ -1909,10 +3128,21 @@ class Runner:
         return None
 
     def save_checkpoint(self, cp: dict, dep: Deployment, root_too: bool = True):
+        """The home-folder copy always; the deployment-folder copy only while that folder is still there. Once it is
+        recorded as destroyed (or no longer exists), writing the copy would recreate the folder (seen live: a resumed
+        uninstall left runner/teardown_checkpoint.json behind)."""
         cp["updated_at"] = str(now())
         text = seal(cp)
-        for p in self.checkpoint_paths(dep, cp["generation"])[(0 if root_too else 1):]:
-            self.write_text(p, text)
+        folder_gone = f"bundle_folder:{dep.root}" in ((cp.get("phases") or {}).get("destroyed") or [])
+        if root_too and not folder_gone:
+            try:
+                folder_gone = self._absent(lambda: self.w.workspace.get_status(ws_path(dep.root)))
+            except Exception:  # noqa: BLE001 - unknown: keep writing the copy (it is only a duplicate)
+                folder_gone = False
+        root_path, home_path = self.checkpoint_paths(dep, cp["generation"])
+        if root_too and not folder_gone:
+            self.write_text(root_path, text)
+        self.write_text(home_path, text)
 
     def home_checkpoints(self) -> list:
         """[(path, checkpoint)] of this binding's generation-named checkpoints in the home folder."""
@@ -1950,7 +3180,7 @@ class Runner:
 
     def _teardown_context(self, apply: bool):
         """(deployment, checkpoint, generation).
-        * Live deployment: its generation (created now for teardown-apply if it has none); only a checkpoint of that
+        * Live deployment: its generation (created now for uninstall if it has none); only a checkpoint of that
           generation and binding is reused, anything else stops.
         * No deployment found any more (its jobs are already gone): resume the single unfinished checkpoint of this
           binding in the home folder, unless a newer generation exists; otherwise stop."""
@@ -1965,7 +3195,7 @@ class Runner:
                            + ", ".join(p for p, _ in open_cps) + ". Resolve by hand.")
             path, cp = open_cps[0]
             dep = Deployment(**cp["deployment"])
-            if cp.get("binding") != make_binding(self.cfg.account_id, self.workspace_id(), dep.target, dep.root,
+            if cp.get("binding") != make_binding(self.account_id(), self.workspace_id(), dep.target, dep.root,
                                                  self.cfg, dep.mode):
                 raise Stop(f"teardown checkpoint {path} belongs to another binding: not used")
             newer = self._newer_generation(cp)
@@ -1991,12 +3221,16 @@ class Runner:
         return dep, cp, gen
 
     # ---- teardown ----------------------------------------------------------------------------
-    def bundle_resources(self, dep: Deployment) -> list:
-        """[(kind, id)] this deployment recorded, in deletion order. The audit job (used to find the deployment) is the
-        last job, the deployment folder (holding the checkpoint) the very last item."""
+    def bundle_resources(self, dep: Deployment, gen_rec: dict | None = None) -> list:
+        """[(kind, id)] this deployment (bundle state) and the runner (generation record) recorded, in deletion order.
+        The audit job (used to find the deployment) is the last job, the deployment folder (holding the checkpoint)
+        the very last item."""
         cfg = self.cfg
         out = [("model_service", v) for v in dep.model_services.values() if v.startswith(cfg.full_schema + ".")]
         out += [("dashboard", v) for v in dep.dashboards.values()]
+        dash = (gen_rec or {}).get("dashboard") or {}
+        if dash.get("id"):
+            out.append(("runner_dashboard", str(dash["id"])))
         out += [("runner_tables", cfg.full_schema)]
         for key in ("lab_tools", "lab"):
             v = dep.schemas.get(key)
@@ -2017,11 +3251,13 @@ class Runner:
         store_ok = False
         if st is not None:
             try:
-                store_ok = st.open(create=False)
+                store_ok = st.open(create=False, verify_protection=False)
             except Stop:
                 if not (cp and cp.get("phases", {}).get("identities") == "done"):
                     raise
-        if store_ok:
+            if store_ok and st.untrusted:
+                self.log("NOTE: the identity store can be written by others: no identity is deleted from its receipts")
+        if store_ok and not st.untrusted:
             try:
                 groups = self.personas(st)["groups"]
             except Stop:
@@ -2038,16 +3274,47 @@ class Runner:
                                                   "sealed_table_ids": self.sealed_results_ids(dep, proofs)}))
             receipts = (st.receipts() if store_ok else (cp or {}).get("receipts", []))
             report["identities"] = [(r["kind"], r["display_name"], *self._receipt_decision(r))
-                                    for r in receipts if r["state"] == "active"]
+                                    for r in receipts if r["state"] in OPEN_RECEIPT_STATES]
             if dep.mode == "audit":
                 proofs = (cp or {}).get("results_tables") or ((self.generation_record(dep) or {}).get("results_tables")
                                                              or {})
                 report["audit_results"] = self.audit_results_decisions(proofs)
-            report["bundle_resources"] = self.bundle_resources(dep)
-            self.log("TEARDOWN PLAN (nothing changed):\n" + json.dumps(report, indent=1, default=str))
+            gen_rec = (self.generation_record(dep) or {}) if gen else {}
+            report["bundle_resources"] = self.bundle_resources(dep, gen_rec)
+            if gen_rec.get("evidence_schedule"):
+                report["evidence_schedule"] = f"removed first: {gen_rec['evidence_schedule'].get('at')} UTC"
+            try:
+                sealed = gen_rec.get("bundle_inventory") or {}
+                ist, idetail, _ = self.inventory_status(dep, gen_rec)
+                if ist == "unsealed":
+                    prop = self.proposed_inventory(dep)
+                    if not prop["refused"] and prop["live"]:
+                        # never ran: the confirmed uninstall seals exactly this inventory first (every entry shown)
+                        report["proposed_inventory_sha"] = prop["sha256"]
+                        self.log(f"Bundle inventory, sealed when you confirm the uninstall ({prop['sha256']}), "
+                                 f"every entry ({len(prop['delta'])}):")
+                        self.display([{"change": c, "path": p_, "sealed": a_ or "-", "live": b_ or "-"}
+                                      for c, p_, a_, b_ in prop["delta"]])
+                        sealed, ist = prop["live"], "ok"
+                    else:
+                        idetail = "; ".join(prop["refused"]) or idetail
+                dash = self.recorded_dashboards(None, gen_rec, (dep.dashboards or {}).values())
+                _, keep = folder_decisions(self._walk(dep.root), dep.root, sealed.get("objects") or {}, dash,
+                                           sealed.get("dirs"))
+                if ist != "ok":
+                    keep = [f"bundle inventory: {idetail}"] + keep
+                report["deployment_folder"] = ("everything in it is the lab's: removed last" if not keep else
+                                               {"kept for manual review (uninstall stops before the folder)": keep})
+            except Stop as e:
+                report["deployment_folder"] = f"not listable: {e}"
+            report["personas"] = ("identities with a creation receipt are deleted (exact match only); provided or "
+                                  "lab-marked ones without a receipt are kept") if dep.mode == "demo" else "none"
+            self.log("UNINSTALL PLAN (nothing changed):\n" + json.dumps(report, indent=1, default=str))
             return report
-        cp = cp or {"version": 2, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
-                    "receipts": [], "bundle_resources": self.bundle_resources(dep)}
+        gen_rec = self.generation_record(dep) or {}
+        cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
+                    "receipts": [], "bundle_resources": self.bundle_resources(dep, gen_rec),
+                    "dashboard": gen_rec.get("dashboard"), "bundle_inventory": gen_rec.get("bundle_inventory")}
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -2069,6 +3336,11 @@ class Runner:
         if store_ok:
             cp["receipts"] = st.receipts()
         self.save_checkpoint(cp, dep)
+        # 1b. the evidence job's one-off schedule, so it can't fire while the lab is being removed
+        if dep.mode == "demo" and phases.get("schedule") != "done":
+            self.log(f"evidence schedule: {self.unschedule_evidence(dep)}")
+            phases["schedule"] = "done"
+            self.save_checkpoint(cp, dep)
         # 2. the deployment's own teardown job (manifest items)
         if dep.mode == "demo" and phases.get("lab_teardown") != "done":
             self.require_deployed_files(dep, ["lab_teardown"])
@@ -2078,7 +3350,7 @@ class Runner:
             cp["lab_teardown"] = self._notebook_result(r)
             if r["state"] != "SUCCESS":
                 self.save_checkpoint(cp, dep)
-                raise Stop(f"lab_teardown ended {r['state']}: nothing else removed. Fix and rerun ({r['url']})")
+                raise Stop(f"lab_teardown ended {r['state']}: nothing else removed. Fix it, then uninstall again ({r['url']})")
             phases["lab_teardown"] = "done"
             self.save_checkpoint(cp, dep)
         # 2b. audit-only deployments: the results tables the audit job created (proven by UC table ID), resumable
@@ -2092,19 +3364,23 @@ class Runner:
                 self.save_checkpoint(cp, dep)
                 raise Stop("audit results tables without exact creation proof are kept (manual review); nothing else "
                            "was removed:\n  " + "\n  ".join(manual) + "\nReview them, drop them by hand if they are "
-                           "the lab's, then rerun teardown-apply.")
+                           "the lab's, then uninstall again.")
             phases["audit_results"] = "done"
             self.save_checkpoint(cp, dep)
         # 3. ACL entries and identities from the receipts (live store, or the checkpoint copy)
+        pending = []
         if dep.mode == "demo" and phases.get("identities") != "done":
-            unresolved = self.teardown_identities(st if store_ok else None, cp)
+            unresolved = self.teardown_identities(st if store_ok else None, cp, pending)
             cp["identities_unresolved"] = unresolved
+            cp["identities_pending_account_admin"] = pending
+            if store_ok:
+                cp["receipts"] = st.receipts()            # the states just recorded, kept with the checkpoint
             if unresolved:
                 phases["identities"] = "unresolved"
                 self.save_checkpoint(cp, dep)
                 raise Stop(f"{len(unresolved)} receipt(s) unresolved and kept: {unresolved}. Schemas, jobs and the "
-                           "checkpoint are kept; resolve them and rerun teardown-apply.")
-            phases["identities"] = "done"
+                           "checkpoint are kept; resolve them and uninstall again.")
+            phases["identities"] = "pending_account_admin" if pending else "done"
             self.save_checkpoint(cp, dep)
         # 4. the deployment's bundle resources (only those its bundle state recorded)
         done = phases.setdefault("destroyed", [])
@@ -2115,14 +3391,40 @@ class Runner:
             self._destroy(kind, rid, cp, st if store_ok else None)
             done.append(key)
             if kind == "bundle_folder":
-                cp["complete"] = True                          # only after the folder is verifiably gone
+                # complete only after the folder is verifiably gone AND no identity waits for an account admin
+                cp["complete"] = phases.get("identities", "done") == "done" or dep.mode != "demo"
                 self.save_checkpoint(cp, dep, root_too=False)  # the root copy went with the folder; home copy remains
             else:
                 self.save_checkpoint(cp, dep)
             self.log(f"deleted (verified): {kind} {rid}")
-        self.log("TEARDOWN DONE:\n" + json.dumps({"export": cp["export"], "phases": phases}, indent=1, default=str))
+        if not cp.get("complete") and all(f"{k}:{r}" in done for k, r in cp["bundle_resources"]) and \
+                phases.get("identities", "done") == "done":
+            cp["complete"] = True                              # a resume that only had identities left
+            self.save_checkpoint(cp, dep, root_too=False)
+        if phases.get("identities") == "pending_account_admin":
+            waiting = cp.get("identities_pending_account_admin") or []
+            raise PendingAccountAdmin(
+                "uninstall removed everything else, but these account service principals can only be deleted by an "
+                "account admin (their workspace access is already removed):\n  " + "\n  ".join(waiting) +
+                "\nAsk an account admin to delete them (Account console > User management > Service principals), then "
+                "run uninstall again: it verifies each is gone (structured 404) and completes. The receipts are kept "
+                "in the sealed uninstall checkpoint in your home folder.")
+        self.log("UNINSTALL DONE:\n" + json.dumps({"export": cp["export"], "phases": phases}, indent=1, default=str))
         return {"export": cp["export"], "phases": phases, "lab_teardown": cp.get("lab_teardown"),
                 "identities_unresolved": cp.get("identities_unresolved", [])}
+
+    def uninstall(self) -> dict:
+        """The plan first (changes nothing), then confirmation, then the removal. A deployment that never ran has
+        no sealed inventory yet: the plan shows the initial one and its checksum, and the confirmed uninstall seals
+        exactly that one (else STOP) before anything is removed."""
+        plan = self.teardown(apply=False)
+        sha = plan.get("proposed_inventory_sha")
+        self.require_confirmation("uninstall" + (f" (and seal bundle inventory {sha})" if sha else ""))
+        if sha:
+            dep = self.deployment()
+            self.generation(dep, create=True)
+            self.reseal_inventory(dep, "initial inventory confirmed with uninstall", confirmed_sha=sha)
+        return self.teardown(apply=True)
 
     def suite_may_have_run(self, dep: Deployment, gen: str | None) -> str | None:
         """None only with POSITIVE evidence that no suite ran in this generation: its generation record exists and
@@ -2168,16 +3470,29 @@ class Runner:
         if rec["kind"] == "acl":
             otype, oid, _ = rec["role"].split("|")
             try:
-                return acl_teardown_action(rec, self.sp_direct_levels(otype, oid, rec["application_id"]))
+                why = self.acl_owner_check(rec)          # before anything is read as "the lab's entry"
+                if why:
+                    return "unresolved", f"{why}: manual review"
+                return acl_teardown_action(rec, self.principal_levels(otype, oid, *acl_principal(rec)))
             except Exception as e:  # noqa: BLE001
                 return "unresolved", f"couldn't read the ACL: {first_line(e, 120)}"
         return identity_teardown_action(rec, self.account_get(self._identity_kind(rec), rec["scim_id"]))
 
-    def teardown_identities(self, st: IdentityStore | None, cp: dict) -> list:
-        """ACL entries first, then identities, from the receipts. Only exact matches are removed (verified)."""
+    def teardown_identities(self, st: IdentityStore | None, cp: dict, pending: list | None = None) -> list:
+        """ACL entries first, then identities, from the receipts. Only exact matches are removed (verified).
+        Every receipt not yet verified gone is processed, including ones an earlier attempt left unresolved or
+        pending. `pending` collects service principals whose account deletion was refused for lack of permission
+        (a workspace admin can't delete account service principals in every account): their workspace assignment is
+        removed instead (verified) and they wait, recorded, for an account admin; they don't block the rest."""
         receipts = st.receipts() if st else cp.get("receipts", [])
-        order = sorted((r for r in receipts if r["state"] == "active"), key=lambda r: r["kind"] != "acl")
+        if st is not None and getattr(st, "untrusted", False):
+            # Others can write the store: a receipt there proves nothing, so nothing is deleted from it. An empty
+            # store (nothing was ever created) leaves nothing to do; anything else is manual review.
+            return [f"{r['kind']} {r['display_name']}: receipt in an identity store others can write; not deleted, "
+                    "check and remove by hand" for r in receipts if r["state"] in OPEN_RECEIPT_STATES]
+        order = sorted((r for r in receipts if r["state"] in OPEN_RECEIPT_STATES), key=lambda r: r["kind"] != "acl")
         unresolved = []
+        pending = pending if pending is not None else []
 
         def mark(rec, state, note):
             rec["state"], rec["note"] = state, note
@@ -2194,7 +3509,7 @@ class Runner:
             elif act == "remove":
                 ok, why2 = self._remove_acl_entry(rec)
                 if ok:
-                    mark(rec, "deleted", why2); self.log(f"removed CAN_READ entry (verified): {label}")
+                    mark(rec, "deleted", why2); self.log(f"removed {acl_level(rec)} entry (verified): {label}")
                 else:
                     mark(rec, "unresolved", why2); unresolved.append(f"{label}: {why2}")
             elif act == "delete":
@@ -2203,6 +3518,18 @@ class Runner:
                     self.api("DELETE", f"{ACCOUNT_SCIM}/{kind}/{rec['scim_id']}")
                 except Exception as e:  # noqa: BLE001
                     if not is_not_found(e):
+                        if kind == "ServicePrincipals" and is_denied(e):
+                            note = self._unassign_service_principal(rec)
+                            if note.startswith("unassigned"):
+                                mark(rec, "pending_account_admin", f"{note}; account deletion refused "
+                                     f"({first_line(e, 100)}): an account admin must delete it")
+                                pending.append(f"{label} (account ID {rec['scim_id']}, application ID "
+                                               f"{rec['application_id']})")
+                                self.log(f"PENDING {label}: {note}; an account admin must delete the account service "
+                                         "principal")
+                                continue
+                            mark(rec, "unresolved", f"delete refused and {note}")
+                            unresolved.append(f"{label}: delete refused, {note}"); continue
                         mark(rec, "unresolved", f"delete failed: {first_line(e, 150)}")
                         unresolved.append(f"{label}: delete failed"); continue
                 after = retry(lambda: self.account_get(kind, rec["scim_id"]), tries=12, sleep=self.sleep,
@@ -2217,35 +3544,101 @@ class Runner:
                 unresolved.append(f"{label}: {why}")
         return unresolved
 
+    def _unassign_service_principal(self, rec) -> str:
+        """Remove the workspace assignment of a receipted service principal (workspace SCIM delete), only after the
+        live workspace identity matches the receipt (ID, displayName, applicationId); verified by a stable not-found.
+        -> 'unassigned …' on success, else why not."""
+        sid = str(rec.get("scim_id") or "")
+        try:
+            live = self.w.service_principals.get(sid)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return "unassigned (no longer in this workspace)"
+            return f"couldn't read its workspace identity ({first_line(e, 100)})"
+        if live.display_name != rec.get("display_name") or live.application_id != rec.get("application_id"):
+            return "its workspace identity no longer matches the receipt: manual review"
+        try:
+            self.w.service_principals.delete(sid)
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
+                return f"couldn't remove its workspace assignment ({first_line(e, 100)})"
+        # Workspace SCIM is eventually consistent and flaps for a while after the delete (seen live: found / not found
+        # alternating for minutes). Verified only by three not-founds in a row; if it shows up again, the (idempotent)
+        # delete is repeated. Bounded: about five minutes.
+        gone = 0
+        for _ in range(60):
+            if self._absent(lambda: self.w.service_principals.get(sid)):
+                gone += 1
+                if gone >= 3:
+                    return "unassigned from this workspace (verified)"
+            else:
+                gone = 0
+                try:
+                    self.w.service_principals.delete(sid)
+                except Exception as e:  # noqa: BLE001
+                    if not is_not_found(e):
+                        return f"couldn't remove its workspace assignment ({first_line(e, 100)})"
+            self.sleep(5)
+        return "its workspace assignment didn't verifiably go away"
+
+    def _group_by_id(self, gid: str):
+        """(id, displayName) of the live workspace group, None after a structured not-found, else {'error': ...}."""
+        try:
+            g = self.w.groups.get(str(gid))
+            return str(g.id), g.display_name
+        except Exception as e:  # noqa: BLE001
+            return None if is_not_found(e) else {"error": first_line(e, 120)}
+
+    def acl_owner_check(self, rec) -> str | None:
+        """Group ACL receipts: None only if the group the ACL entry names is still exactly the group recorded at grant
+        time (same ID, same name, the only group with that name). Service principal receipts key on the immutable
+        application ID, so they need no lookup."""
+        ptype, who = acl_principal(rec)
+        if ptype != "group":
+            return None
+        gid = _proof(rec).get("principal_id") or rec.get("scim_id")
+        try:
+            named = groups_named(self.w, who)
+        except Exception as e:  # noqa: BLE001
+            return f"couldn't look up group {who}: {first_line(e, 120)}"
+        return group_identity_verdict(gid, who, named, self._group_by_id(gid) if gid else None)
+
     def _remove_acl_entry(self, rec) -> tuple:
-        """Remove exactly the recorded CAN_READ entry (PUT of every other direct entry, unchanged), then verify the SP
+        """Remove exactly the recorded entry (PUT of every other direct entry, unchanged), then verify the principal
         has no direct entry and every other direct entry is still there."""
         from databricks.sdk.service.iam import AccessControlRequest
         otype, oid, _ = rec["role"].split("|")
-        app = rec["application_id"]
+        ptype, who = acl_principal(rec)
+        why = self.acl_owner_check(rec)                  # re-checked right before the ACL is changed
+        if why:
+            return False, f"{why}: manual review"
+        field_ = PRINCIPAL_FIELD[ptype]
+        want = acl_level(rec)
         acl = self.w.permissions.get(otype, oid).access_control_list or []
-        mine = sorted(getattr(p.permission_level, "value", "") for a in acl if a.service_principal_name == app
-                      for p in (a.all_permissions or []) if not p.inherited)
-        if mine != ["CAN_READ"]:
+        mine = sorted(direct_levels(acl, ptype, who))
+        if mine != [want]:
             return False, f"live entry changed to {mine} before removal"
-        keep = [(a, p) for a in acl for p in (a.all_permissions or [])
-                if not p.inherited and a.service_principal_name != app]
-        others = [(a.user_name, a.group_name, a.service_principal_name, getattr(p.permission_level, "value", ""))
-                  for a, p in keep]
+
+        def entries(acl_):
+            return [(a, p) for a in acl_ for p in (a.all_permissions or [])
+                    if not p.inherited and getattr(a, field_, None) != who]
+
+        def key(a, p):      # "" for the absent names: an ACL mixes user, group and service principal entries
+            return (a.user_name or "", a.group_name or "", a.service_principal_name or "",
+                    str(getattr(p.permission_level, "value", p.permission_level) or ""))
+        keep = entries(acl)
+        others = sorted(key(a, p) for a, p in keep)
         self.w.permissions.set(otype, oid, access_control_list=[
             AccessControlRequest(user_name=a.user_name, group_name=a.group_name,
                                  service_principal_name=a.service_principal_name, permission_level=p.permission_level)
             for a, p in keep])
         acl2 = self.w.permissions.get(otype, oid).access_control_list or []
-        left = [getattr(p.permission_level, "value", "") for a in acl2 if a.service_principal_name == app
-                for p in (a.all_permissions or []) if not p.inherited]
-        others2 = sorted((a.user_name, a.group_name, a.service_principal_name, getattr(p.permission_level, "value", ""))
-                         for a in acl2 for p in (a.all_permissions or []) if not p.inherited and a.service_principal_name != app)
+        left = direct_levels(acl2, ptype, who)
         if left:
             return False, f"entry still present after removal: {left}"
-        if others2 != sorted(others):
+        if sorted(key(a, p) for a, p in entries(acl2)) != others:
             return False, "other direct entries changed during the removal: manual review"
-        return True, "exact CAN_READ entry removed; other entries unchanged (verified)"
+        return True, f"exact {want} entry removed; other entries unchanged (verified)"
 
     def schema_inventory(self, full: str) -> dict:
         """Everything still inside a schema: tables/views, functions, volumes, models, AI services, connections."""
@@ -2320,6 +3713,23 @@ class Runner:
             state = getattr(self.w.lakeview.get(rid).lifecycle_state, "value", None)
             if state != "TRASHED":
                 raise Stop(f"dashboard {rid} is {state} after trash")
+        elif kind == "runner_dashboard":
+            # Created by the runner: trashed only if it is still exactly the recorded dashboard (ID, name, folder).
+            rec = cp.get("dashboard") or {}
+            try:
+                live = self.w.lakeview.get(rid)
+            except Exception as e:  # noqa: BLE001
+                if is_not_found(e):
+                    return
+                raise Stop(f"couldn't read dashboard {rid}: {first_line(e, 150)}")
+            if str(_v(getattr(live, "lifecycle_state", "")) or "") == "TRASHED":
+                return
+            why = dashboard_trash_check(rec, rid, live)
+            if why:
+                raise Stop(f"dashboard {rid} is not trashed ({why}): manual review, then uninstall again")
+            self.w.lakeview.trash(rid)
+            if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
+                raise Stop(f"dashboard {rid} isn't TRASHED after trash")
         elif kind == "runner_tables":
             # The runner's own tables, each only if it is provably the runner's: step log (marker), identity store
             # (creation record), the model service's inference table (read from the service before it was deleted).
@@ -2343,9 +3753,9 @@ class Runner:
                 raise Stop(f"couldn't list the contents of {rid} ({first_line(e, 150)}): not dropped")
             if left:
                 raise Stop(f"schema {rid} is not empty after the scoped cleanup; not dropped. Review and remove by "
-                           "hand, then rerun teardown-apply:\n  " + "\n  ".join(left[:50]))
+                           "hand, then uninstall again:\n  " + "\n  ".join(left[:50]))
             c, s = rid.split(".")
-            self.spark.sql(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
+            self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
             self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
         elif kind == "job":
             self._delete(lambda: self.w.jobs.delete(int(rid)), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
@@ -2363,8 +3773,61 @@ class Runner:
                 raise
             if getattr(info.object_type, "value", str(info.object_type)) != "DIRECTORY":
                 raise Stop(f"refusing to delete {rid}: it is a {info.object_type}, not the bundle's own folder")
-            self.w.workspace.delete(root, recursive=True)
+            # Never a recursive delete, and only the SEALED inventory proves ownership: every object must be in it;
+            # each is deleted on its own (the bundle's and runner's record files last), then the folders bottom-up.
+            fi = self.folder_inventory(rid, cp)
+            dashboards = self.recorded_dashboards(cp.get("dashboard"), None,
+                                                  ((cp.get("deployment") or {}).get("dashboards") or {}).values())
+            objs = self._walk(root)
+            delete, manual = folder_decisions(objs, root, fi["objects"], dashboards, fi["dirs"])
+            if manual:
+                raise Stop(f"the deployment folder {rid} holds content the lab can't prove it created; nothing in it "
+                           "was deleted and it is kept (manual review). Remove or move these by hand, then run "
+                           "uninstall again:\n  " + "\n  ".join(manual[:50]))
+            for path, otype in delete:
+                try:
+                    self.w.workspace.delete(path)
+                except Exception as e:  # noqa: BLE001
+                    if not (is_not_found(e) or self._absent(lambda p=path: self.w.workspace.get_status(p))):
+                        raise Stop(f"couldn't delete {path} ({first_line(e, 150)}): uninstall again to resume")
             self._gone(lambda: self.w.workspace.get_status(root), f"folder {rid}")
+
+    def folder_inventory(self, rid: str, cp: dict) -> dict:
+        """The inventory the folder cleanup may use. First time: the generation's SEALED inventory (copied into the
+        checkpoint when uninstall started), only if the live deployment record still matches it exactly; it is then
+        persisted in the checkpoint BEFORE anything is deleted. On resume: that checkpoint copy (sealed checkpoint),
+        checked against the generation record while it still exists and against the live deployment record if it is
+        still there; never re-derived from a possibly half-deleted folder."""
+        dep = Deployment(**cp["deployment"])
+        fi = cp.get("folder_inventory")
+        if fi:
+            if inventory_sha(fi) != fi.get("sha256"):
+                raise Stop("the folder inventory in the uninstall checkpoint doesn't match its checksum: manual review")
+            rec = None
+            try:
+                rec = self.generation_record(dep)
+            except Stop:
+                rec = None
+            if rec and rec.get("generation") == cp.get("generation") and \
+                    (rec.get("bundle_inventory") or {}).get("sha256") != fi["sha256"]:
+                raise Stop("the generation record's sealed inventory changed during uninstall: manual review")
+            live = self.live_inventory(rid)
+            if live is not None and inventory_change(fi, live)[0] not in ("ok", "seq_only"):
+                raise Stop("the bundle's deployment record changed during uninstall "
+                           f"({inventory_change(fi, live)[1]}): manual review, nothing more deleted")
+            return fi
+        sealed = cp.get("bundle_inventory")
+        live = self.live_inventory(rid)
+        state, detail = inventory_change(sealed, live)
+        if state not in ("ok", "seq_only"):                # seq only: identical content, the sealed inventory holds
+            every = "".join(f"\n  {c} {p_} ({a_ or '-'} -> {b_ or '-'})" for c, p_, a_, b_ in
+                            inventory_delta(sealed, live)) if live and sealed else ""
+            raise Stop(f"bundle inventory: {detail}. The deployment folder {rid} is kept and nothing in it was deleted "
+                       f"(manual review; a redeploy is re-sealed by ./lab install or a confirmed run){every}")
+        cp["folder_inventory"] = {**sealed, "verified_against": "sealed generation record and live deployment record",
+                                  "at": str(now())}
+        self.save_checkpoint(cp, dep)               # persisted (home folder too) before the first deletion
+        return cp["folder_inventory"]
 
 
 def _fuse(path: str, root: str = "/Workspace") -> str:
