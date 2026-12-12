@@ -1641,3 +1641,36 @@ def test_si_unassign_tolerates_flapping_reads_but_needs_three_not_founds_in_a_ro
     # never three in a row within the bound: not verified (fail closed)
     w.service_principals = NS(get=lambda sid: sp, delete=lambda sid: None)
     assert "didn't verifiably go away" in r._unassign_service_principal(rec)
+
+
+def test_si_checkpoint_never_recreates_a_destroyed_deployment_folder():
+    """Live finding: a resumed uninstall saved the deployment-folder copy of its checkpoint after the folder was gone,
+    leaving <root>/runner/teardown_checkpoint.json behind."""
+    r, w, tables, fs, _ = make()
+    gen = r.generation(r._dep, create=True)
+    root_cp = f"{ROOT}/runner/teardown_checkpoint.json"
+    cp = {"generation": gen, "phases": {"destroyed": []}}
+    w.workspace = NS(get_status=lambda p: NS(object_type=NS(value="DIRECTORY")))
+    r.save_checkpoint(cp, r._dep)
+    assert root_cp in fs.files                                                  # folder there: both copies
+    del fs.files[root_cp]
+    cp["phases"]["destroyed"].append(f"bundle_folder:{ROOT}")
+    r.save_checkpoint(cp, r._dep)                                               # recorded destroyed: home only
+    assert root_cp not in fs.files and any("teardown-checkpoint-" in p for p in fs.files)
+    cp["phases"]["destroyed"] = []
+    w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)))
+    r.save_checkpoint(cp, r._dep)                                               # folder gone (404): home only
+    assert root_cp not in fs.files
+
+
+def test_si_resume_after_account_admin_does_not_recreate_the_folder():
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    raises(lambda: r.teardown(apply=True), R.PendingAccountAdmin)
+    del live["501"]
+    r2, w2, *_ = make(fs=fs, tables=tables)
+    r2.api, r2.w.service_principals = r.api, w.service_principals
+    r2._dep = None
+    r2.w.jobs = NS(list=lambda name=None: [])
+    r2.w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)))
+    r2.teardown(apply=True)
+    assert not [p for p in fs.files if p.startswith(ROOT + "/")]                # nothing written under the folder

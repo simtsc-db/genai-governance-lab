@@ -3128,10 +3128,21 @@ class Runner:
         return None
 
     def save_checkpoint(self, cp: dict, dep: Deployment, root_too: bool = True):
+        """The home-folder copy always; the deployment-folder copy only while that folder is still there. Once it is
+        recorded as destroyed (or no longer exists), writing the copy would recreate the folder (seen live: a resumed
+        uninstall left runner/teardown_checkpoint.json behind)."""
         cp["updated_at"] = str(now())
         text = seal(cp)
-        for p in self.checkpoint_paths(dep, cp["generation"])[(0 if root_too else 1):]:
-            self.write_text(p, text)
+        folder_gone = f"bundle_folder:{dep.root}" in ((cp.get("phases") or {}).get("destroyed") or [])
+        if root_too and not folder_gone:
+            try:
+                folder_gone = self._absent(lambda: self.w.workspace.get_status(ws_path(dep.root)))
+            except Exception:  # noqa: BLE001 - unknown: keep writing the copy (it is only a duplicate)
+                folder_gone = False
+        root_path, home_path = self.checkpoint_paths(dep, cp["generation"])
+        if root_too and not folder_gone:
+            self.write_text(root_path, text)
+        self.write_text(home_path, text)
 
     def home_checkpoints(self) -> list:
         """[(path, checkpoint)] of this binding's generation-named checkpoints in the home folder."""
