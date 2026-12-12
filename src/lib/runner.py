@@ -146,6 +146,10 @@ class Unprotected(Stop):
     """The identity store can be written by others: its receipts are never trusted to delete anything."""
 
 
+class PendingAccountAdmin(Stop):
+    """Uninstall removed everything it could; some receipted service principals wait for an account admin."""
+
+
 class NoDeployment(Stop):
     """No bundle deployment matches (as opposed to an ambiguous or inconsistent one): only then may teardown resume
     from a home-folder checkpoint."""
@@ -586,6 +590,8 @@ def receipt_proof_ok(rec: dict) -> bool:
 # ACL entries the runner adds, each with a before/after receipt: CAN_READ for a persona service principal on the
 # notebooks' folder, CAN_USE for a persona group on the run's SQL warehouse.
 ACL_LEVELS = ("CAN_READ", "CAN_USE")
+# Receipt states uninstall still has to resolve (an earlier attempt may have left them unresolved or pending).
+OPEN_RECEIPT_STATES = ("active", "unresolved", "pending_account_admin")
 PRINCIPAL_FIELD = {"service_principal": "service_principal_name", "group": "group_name"}
 
 
@@ -3232,7 +3238,7 @@ class Runner:
                                                   "sealed_table_ids": self.sealed_results_ids(dep, proofs)}))
             receipts = (st.receipts() if store_ok else (cp or {}).get("receipts", []))
             report["identities"] = [(r["kind"], r["display_name"], *self._receipt_decision(r))
-                                    for r in receipts if r["state"] == "active"]
+                                    for r in receipts if r["state"] in OPEN_RECEIPT_STATES]
             if dep.mode == "audit":
                 proofs = (cp or {}).get("results_tables") or ((self.generation_record(dep) or {}).get("results_tables")
                                                              or {})
@@ -3326,15 +3332,19 @@ class Runner:
             phases["audit_results"] = "done"
             self.save_checkpoint(cp, dep)
         # 3. ACL entries and identities from the receipts (live store, or the checkpoint copy)
+        pending = []
         if dep.mode == "demo" and phases.get("identities") != "done":
-            unresolved = self.teardown_identities(st if store_ok else None, cp)
+            unresolved = self.teardown_identities(st if store_ok else None, cp, pending)
             cp["identities_unresolved"] = unresolved
+            cp["identities_pending_account_admin"] = pending
+            if store_ok:
+                cp["receipts"] = st.receipts()            # the states just recorded, kept with the checkpoint
             if unresolved:
                 phases["identities"] = "unresolved"
                 self.save_checkpoint(cp, dep)
                 raise Stop(f"{len(unresolved)} receipt(s) unresolved and kept: {unresolved}. Schemas, jobs and the "
                            "checkpoint are kept; resolve them and uninstall again.")
-            phases["identities"] = "done"
+            phases["identities"] = "pending_account_admin" if pending else "done"
             self.save_checkpoint(cp, dep)
         # 4. the deployment's bundle resources (only those its bundle state recorded)
         done = phases.setdefault("destroyed", [])
@@ -3345,11 +3355,24 @@ class Runner:
             self._destroy(kind, rid, cp, st if store_ok else None)
             done.append(key)
             if kind == "bundle_folder":
-                cp["complete"] = True                          # only after the folder is verifiably gone
+                # complete only after the folder is verifiably gone AND no identity waits for an account admin
+                cp["complete"] = phases.get("identities", "done") == "done" or dep.mode != "demo"
                 self.save_checkpoint(cp, dep, root_too=False)  # the root copy went with the folder; home copy remains
             else:
                 self.save_checkpoint(cp, dep)
             self.log(f"deleted (verified): {kind} {rid}")
+        if not cp.get("complete") and all(f"{k}:{r}" in done for k, r in cp["bundle_resources"]) and \
+                phases.get("identities", "done") == "done":
+            cp["complete"] = True                              # a resume that only had identities left
+            self.save_checkpoint(cp, dep, root_too=False)
+        if phases.get("identities") == "pending_account_admin":
+            waiting = cp.get("identities_pending_account_admin") or []
+            raise PendingAccountAdmin(
+                "uninstall removed everything else, but these account service principals can only be deleted by an "
+                "account admin (their workspace access is already removed):\n  " + "\n  ".join(waiting) +
+                "\nAsk an account admin to delete them (Account console > User management > Service principals), then "
+                "run uninstall again: it verifies each is gone (structured 404) and completes. The receipts are kept "
+                "in the sealed uninstall checkpoint in your home folder.")
         self.log("UNINSTALL DONE:\n" + json.dumps({"export": cp["export"], "phases": phases}, indent=1, default=str))
         return {"export": cp["export"], "phases": phases, "lab_teardown": cp.get("lab_teardown"),
                 "identities_unresolved": cp.get("identities_unresolved", [])}
@@ -3419,16 +3442,21 @@ class Runner:
                 return "unresolved", f"couldn't read the ACL: {first_line(e, 120)}"
         return identity_teardown_action(rec, self.account_get(self._identity_kind(rec), rec["scim_id"]))
 
-    def teardown_identities(self, st: IdentityStore | None, cp: dict) -> list:
-        """ACL entries first, then identities, from the receipts. Only exact matches are removed (verified)."""
+    def teardown_identities(self, st: IdentityStore | None, cp: dict, pending: list | None = None) -> list:
+        """ACL entries first, then identities, from the receipts. Only exact matches are removed (verified).
+        Every receipt not yet verified gone is processed, including ones an earlier attempt left unresolved or
+        pending. `pending` collects service principals whose account deletion was refused for lack of permission
+        (a workspace admin can't delete account service principals in every account): their workspace assignment is
+        removed instead (verified) and they wait, recorded, for an account admin; they don't block the rest."""
         receipts = st.receipts() if st else cp.get("receipts", [])
         if st is not None and getattr(st, "untrusted", False):
             # Others can write the store: a receipt there proves nothing, so nothing is deleted from it. An empty
             # store (nothing was ever created) leaves nothing to do; anything else is manual review.
             return [f"{r['kind']} {r['display_name']}: receipt in an identity store others can write; not deleted, "
-                    "check and remove by hand" for r in receipts if r["state"] == "active"]
-        order = sorted((r for r in receipts if r["state"] == "active"), key=lambda r: r["kind"] != "acl")
+                    "check and remove by hand" for r in receipts if r["state"] in OPEN_RECEIPT_STATES]
+        order = sorted((r for r in receipts if r["state"] in OPEN_RECEIPT_STATES), key=lambda r: r["kind"] != "acl")
         unresolved = []
+        pending = pending if pending is not None else []
 
         def mark(rec, state, note):
             rec["state"], rec["note"] = state, note
@@ -3445,7 +3473,7 @@ class Runner:
             elif act == "remove":
                 ok, why2 = self._remove_acl_entry(rec)
                 if ok:
-                    mark(rec, "deleted", why2); self.log(f"removed CAN_READ entry (verified): {label}")
+                    mark(rec, "deleted", why2); self.log(f"removed {acl_level(rec)} entry (verified): {label}")
                 else:
                     mark(rec, "unresolved", why2); unresolved.append(f"{label}: {why2}")
             elif act == "delete":
@@ -3454,6 +3482,18 @@ class Runner:
                     self.api("DELETE", f"{ACCOUNT_SCIM}/{kind}/{rec['scim_id']}")
                 except Exception as e:  # noqa: BLE001
                     if not is_not_found(e):
+                        if kind == "ServicePrincipals" and is_denied(e):
+                            note = self._unassign_service_principal(rec)
+                            if note.startswith("unassigned"):
+                                mark(rec, "pending_account_admin", f"{note}; account deletion refused "
+                                     f"({first_line(e, 100)}): an account admin must delete it")
+                                pending.append(f"{label} (account ID {rec['scim_id']}, application ID "
+                                               f"{rec['application_id']})")
+                                self.log(f"PENDING {label}: {note}; an account admin must delete the account service "
+                                         "principal")
+                                continue
+                            mark(rec, "unresolved", f"delete refused and {note}")
+                            unresolved.append(f"{label}: delete refused, {note}"); continue
                         mark(rec, "unresolved", f"delete failed: {first_line(e, 150)}")
                         unresolved.append(f"{label}: delete failed"); continue
                 after = retry(lambda: self.account_get(kind, rec["scim_id"]), tries=12, sleep=self.sleep,
@@ -3467,6 +3507,32 @@ class Runner:
                 mark(rec, "unresolved", why); self.log(f"UNRESOLVED {label}: {why}")
                 unresolved.append(f"{label}: {why}")
         return unresolved
+
+    def _unassign_service_principal(self, rec) -> str:
+        """Remove the workspace assignment of a receipted service principal (workspace SCIM delete), only after the
+        live workspace identity matches the receipt (ID, displayName, applicationId); verified by a stable not-found.
+        -> 'unassigned …' on success, else why not."""
+        sid = str(rec.get("scim_id") or "")
+        try:
+            live = self.w.service_principals.get(sid)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return "unassigned (no longer in this workspace)"
+            return f"couldn't read its workspace identity ({first_line(e, 100)})"
+        if live.display_name != rec.get("display_name") or live.application_id != rec.get("application_id"):
+            return "its workspace identity no longer matches the receipt: manual review"
+        try:
+            self.w.service_principals.delete(sid)
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
+                return f"couldn't remove its workspace assignment ({first_line(e, 100)})"
+        gone = 0
+        for _ in range(24):                               # eventually consistent: three not-founds in a row
+            gone = gone + 1 if self._absent(lambda: self.w.service_principals.get(sid)) else 0
+            if gone >= 3:
+                return "unassigned from this workspace (verified)"
+            self.sleep(5)
+        return "its workspace assignment didn't verifiably go away"
 
     def _group_by_id(self, gid: str):
         """(id, displayName) of the live workspace group, None after a structured not-found, else {'error': ...}."""

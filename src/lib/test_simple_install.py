@@ -1473,3 +1473,112 @@ def test_si_live_evidence_state_wording():
     w.jobs = NS(get=lambda jid: NS(settings=NS(schedule=NS(quartz_cron_expression="c1"),
                                                parameters=[NS(name="evidence_run_id", default="s1")])))
     assert R.Runner.live_evidence_state(r, 8, {"cron": "c1", "suite": "s1", "at": "t"}).startswith("the verified schedule")
+
+
+def _pending_setup(deny=True):
+    """A lab deployment with one receipted service principal and one receipted group; the account refuses deleting
+    service principals (deny=True), as a workspace admin sees it in some accounts (seen live)."""
+    from test_runner import PermissionDenied, _generation_lifecycle  # noqa: F401
+    r, w, tables, fs, calls = make()
+    live = {"501": {"id": "501", "displayName": "labtest-outsider", "applicationId": "app-501"},
+            "601": {"id": "601", "displayName": "labtest_outsiders"}}
+
+    def api(method, path, query=None, body=None):
+        if path.startswith(R.ACCOUNT_SCIM):
+            sid = path.rsplit("/", 1)[1]
+            if method == "DELETE":
+                if deny and "/ServicePrincipals/" in path:
+                    raise PermissionDenied("Either missing permissions to delete app-501 or deleting own account")
+                live.pop(sid, None)
+                return {}
+            if sid not in live:
+                raise NotFound("SCIM_404")
+            return live[sid]
+        return {}
+    r.api = api
+    ws_sps = {"501": NS(id="501", display_name="labtest-outsider", application_id="app-501")}
+
+    def sp_get(sid):
+        if sid not in ws_sps:
+            raise NotFound(f"SP {sid}")
+        return ws_sps[sid]
+    w.service_principals = NS(get=sp_get, delete=lambda sid: ws_sps.pop(sid, None))
+    st = r.store(create_generation=True)
+    st.open(create=True)
+    st.add_receipt("service_principal", "outsider", "labtest-outsider", "501", "app-501",
+                   {"confirmed_absent_before": True, "marker": "genie-governance-lab:labtest-outsider"})
+    st.add_receipt("group", "outsiders", "labtest_outsiders", "601", "",
+                   {"confirmed_absent_before": True, "marker": "genie-governance-lab:labtest_outsiders"})
+    exp = "/Workspace/Users/someone/genai_governance_lab_exports/export.csv"
+    fs.files[exp] = "a\r\n1\r\n"
+    r.export = lambda dep: {"path": exp, "sha256": R.sha256(fs.files[exp])}
+    r.run_job = lambda key, params: {"state": "SUCCESS", "run_id": 1, "url": "u"}
+    r._notebook_result = lambda res: {"state": res["state"]}
+    destroyed = []
+
+    def destroy(kind, rid, cp, st_):
+        destroyed.append((kind, rid))
+        if kind == "runner_tables" and st_:
+            st_.drop()
+        if kind == "bundle_folder":
+            for p in [p for p in fs.files if p.startswith(ROOT + "/")]:
+                del fs.files[p]
+    r._destroy = destroy
+    return r, w, tables, fs, live, ws_sps, destroyed
+
+
+def test_si_uninstall_finishes_everything_else_while_service_principals_wait_for_an_account_admin():
+    """Live finding: a workspace admin can delete the lab's account groups but not its account service principals.
+    Everything else proven is removed; the service principals lose their workspace assignment and wait, recorded."""
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    msg = raises(lambda: r.teardown(apply=True), R.PendingAccountAdmin)
+    assert "labtest-outsider" in msg and "account admin" in msg and "app-501" in msg
+    assert "601" not in live and "501" in live                                 # group deleted, SP waits
+    assert "501" not in ws_sps                                                  # its workspace access is removed
+    assert [k for k, _ in destroyed][-1] == "bundle_folder"                     # the rest was removed
+    home = [p for p in fs.files if "teardown-checkpoint-" in p]
+    cp = R.unseal(fs.files[home[0]], "cp")
+    assert not cp["complete"] and cp["phases"]["identities"] == "pending_account_admin"
+    assert {x["state"] for x in cp["receipts"] if x["kind"] == "service_principal"} == {"pending_account_admin"}
+    # an account admin deletes it; the next uninstall resumes from the home checkpoint and completes
+    del live["501"]
+    r2, w2, *_ = make(fs=fs, tables=tables)
+    r2.api, r2.w.service_principals = r.api, w.service_principals
+    r2._dep = None
+    r2.w.jobs = NS(list=lambda name=None: [])                                    # the deployment is gone
+    r2._destroy = lambda *a: (_ for _ in ()).throw(AssertionError("nothing left to destroy"))
+    out = r2.teardown(apply=True)
+    assert out["phases"]["identities"] == "done"
+    cp = R.unseal(fs.files[home[0]], "cp")
+    assert cp["complete"] and {x["state"] for x in cp["receipts"]} == {"deleted"}
+
+
+def test_si_still_present_service_principal_keeps_the_checkpoint_open():
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    raises(lambda: r.teardown(apply=True), R.PendingAccountAdmin)
+    home = [p for p in fs.files if "teardown-checkpoint-" in p]
+    r2, w2, *_ = make(fs=fs, tables=tables)
+    r2.api, r2.w.service_principals = r.api, w.service_principals
+    r2._dep = None
+    r2.w.jobs = NS(list=lambda name=None: [])
+    assert "account admin" in raises(lambda: r2.teardown(apply=True), R.PendingAccountAdmin)    # not yet deleted
+    assert not R.unseal(fs.files[home[0]], "cp")["complete"]
+
+
+def test_si_unresolved_receipts_are_retried_on_the_next_uninstall():
+    """Live finding: a receipt an earlier attempt marked unresolved was skipped on the rerun (only 'active' ones were
+    processed), so the identity phase would have counted as done and the identity been left untracked."""
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup(deny=False)
+    st = r.store()
+    st.open(create=False)
+    for rec in st.receipts():
+        st.set_receipt_state(rec, "unresolved", "delete failed: an earlier attempt")
+    r.teardown(apply=True)
+    assert "501" not in live and "601" not in live                               # both retried and deleted
+
+
+def test_si_unassign_refuses_a_workspace_identity_that_no_longer_matches():
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    ws_sps["501"] = NS(id="501", display_name="renamed", application_id="app-501")
+    msg = raises(lambda: r.teardown(apply=True))
+    assert "no longer matches the receipt" in msg and "501" in ws_sps and not destroyed
