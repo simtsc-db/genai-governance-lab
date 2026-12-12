@@ -1619,3 +1619,25 @@ def test_si_git_folder_notebooks_are_classified_through_the_workspace_api():
     # a DASHBOARD that isn't a .lvdash.json, or any other object type, is no counterpart
     w3, src3 = _git_folder({"databricks.yml": "FILE", "x": "DASHBOARD", "y": "DIRECTORY"})
     assert R.workspace_kind(w3, src3, "x") is None and R.workspace_kind(w3, src3, "y") is None
+
+
+def test_si_unassign_tolerates_flapping_reads_but_needs_three_not_founds_in_a_row():
+    """Live finding: right after a workspace SCIM delete the service principal is reported found / not found
+    alternately for minutes, so the first verification (24 reads) failed."""
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    sp = ws_sps["501"]
+    reads = iter([True, False, True, True, False, False, True, False, False, False])   # True = still found
+    deletes = []
+
+    def get(sid):
+        if next(reads, False):
+            return sp
+        raise NotFound(sid)
+    w.service_principals = NS(get=lambda sid: sp if sid == "501" and not deletes else get(sid),
+                              delete=lambda sid: deletes.append(sid))
+    rec = {"scim_id": "501", "display_name": "labtest-outsider", "application_id": "app-501"}
+    assert r._unassign_service_principal(rec) == "unassigned from this workspace (verified)"
+    assert len(deletes) >= 2                                                    # repeated when it reappeared
+    # never three in a row within the bound: not verified (fail closed)
+    w.service_principals = NS(get=lambda sid: sp, delete=lambda sid: None)
+    assert "didn't verifiably go away" in r._unassign_service_principal(rec)

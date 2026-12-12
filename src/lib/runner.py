@@ -3551,11 +3551,22 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             if not is_not_found(e):
                 return f"couldn't remove its workspace assignment ({first_line(e, 100)})"
+        # Workspace SCIM is eventually consistent and flaps for a while after the delete (seen live: found / not found
+        # alternating for minutes). Verified only by three not-founds in a row; if it shows up again, the (idempotent)
+        # delete is repeated. Bounded: about five minutes.
         gone = 0
-        for _ in range(24):                               # eventually consistent: three not-founds in a row
-            gone = gone + 1 if self._absent(lambda: self.w.service_principals.get(sid)) else 0
-            if gone >= 3:
-                return "unassigned from this workspace (verified)"
+        for _ in range(60):
+            if self._absent(lambda: self.w.service_principals.get(sid)):
+                gone += 1
+                if gone >= 3:
+                    return "unassigned from this workspace (verified)"
+            else:
+                gone = 0
+                try:
+                    self.w.service_principals.delete(sid)
+                except Exception as e:  # noqa: BLE001
+                    if not is_not_found(e):
+                        return f"couldn't remove its workspace assignment ({first_line(e, 100)})"
             self.sleep(5)
         return "its workspace assignment didn't verifiably go away"
 
