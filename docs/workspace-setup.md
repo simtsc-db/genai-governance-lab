@@ -11,7 +11,7 @@ identical.
 | run | `./lab run` (asks before it changes anything) | `RUN` notebook, **Run all** (the run cell runs only what the preflight cell showed, never after STOP rows) |
 | results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `RUN` notebook: the results cell |
 | evidence now (`lab`) | `./lab evidence` | `EVIDENCE` notebook, Run all |
-| uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `UNINSTALL` notebook: Run all shows the plan; set `CONFIRM = True` in its last cell and run that cell to remove |
+| uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `UNINSTALL` notebook: Run all with the `confirm` widget at `false` (default) shows the plan; set `confirm` to `true` to remove, then back to `false` |
 
 ```
 install (deploy: schema, jobs, model service; no identities) -> run: preflight -> [lab: personas] -> setup ->
@@ -161,7 +161,7 @@ Three notebooks at the top of the Git folder, each a column of cells run top to 
 | notebook | cells | Run all does |
 |---|---|---|
 | `RUN` | setup → detect → preflight → run → results | the normal thing: detect, preflight, then the run only if preflight had no STOP rows, then the results |
-| `UNINSTALL` | setup → detect → plan → uninstall | shows the plan; the uninstall cell prints it again and removes nothing until you set `CONFIRM = True` in it |
+| `UNINSTALL` | confirm widget → setup → detect → plan → uninstall | shows the plan; the uninstall cell prints it again and removes nothing while the `confirm` widget is `false` (its default) |
 | `EVIDENCE` | setup → detect → check → evidence | `lab` only, the next day, if the scheduled evidence run didn't happen: runs it for the suite the check cell showed |
 
 **No settings to fill in.** The detect cell finds your deployment of this bundle: the bundle folder Deploy writes,
@@ -193,10 +193,15 @@ deployment still says the same (the same rows, the same inventory state and chec
 anything changed (for example a redeploy in between), it stops and changes nothing: run the preflight cell again. A
 re-seal of the bundle inventory is bound to the checksum the preflight cell showed, so nothing it didn't show is ever
 sealed. A preflight from an earlier session, another notebook or a typed-in copy is never accepted. Uninstall and the
-evidence run are not in `RUN` at all. The `UNINSTALL` notebook's uninstall cell starts with `CONFIRM = False`; edit
-it to `CONFIRM = True` and run that cell to remove exactly what the plan cell showed in the same session (it stops if
-the deployment's resources or inventory changed since). Set it back to `False` afterwards: a committed `True` would
-make Run all remove the lab.
+evidence run are not in `RUN` at all. The `UNINSTALL` notebook's first cell creates its one setting, the **`confirm`**
+dropdown (`false` / `true`, default `false`); RUN and EVIDENCE have no such widget. With `confirm` = `true` the uninstall
+cell removes exactly what the plan cell showed in the same session (it stops if the deployment's resources or inventory
+changed since, and refuses without a plan from this session). With the default widget setting (*Run Accessed
+Commands*), selecting `true` re-runs the uninstall cell right away, because that cell reads the widget. **Set it back to
+`false` afterwards**: while it is `true`, Run all removes the lab. After a successful uninstall the notebook resets it
+itself: a widget value can't be set from code, so the uninstall cell removes the widget and the next cell re-creates it
+at `false` (a widget can't be re-created in the cell that removed it). The widget's value isn't part of the notebook
+source, so it never ends up in a Git commit.
 
 ## Run
 `run` starts with **preflight**: a short table with one row per item and a status:
@@ -294,8 +299,8 @@ uninstall still removes those. You still need the Service Principal User role on
 * The plan (`./lab uninstall --plan`; the `UNINSTALL` notebook's plan cell) changes nothing: it runs the teardown job
   as a dry run and lists the identities, the dashboard, the evidence schedule and the bundle resources that would be
   removed.
-* `uninstall` shows the same plan, asks for confirmation (shell: `y`; `UNINSTALL` notebook: `CONFIRM = True` set in
-  its uninstall cell, which then removes only what the plan cell showed, and stops if the deployment changed since),
+* `uninstall` shows the same plan, asks for confirmation (shell: `y`; `UNINSTALL` notebook: the `confirm` widget set to
+  `true`; the uninstall cell then removes only what the plan cell showed, and stops if the deployment changed since),
   then (resumable: run it again after fixing whatever stopped it):
   1. exports the latest suite to your home folder (`genai_governance_lab_exports/`, CSV + checksum metadata). If no
      results table exists, it skips the export only with positive evidence that no suite ran in this generation: the

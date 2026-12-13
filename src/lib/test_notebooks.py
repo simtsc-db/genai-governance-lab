@@ -1,7 +1,8 @@
 """Tests for the Git-folder notebooks (RUN, UNINSTALL, EVIDENCE) and notebook_steps.py: the deployment is detected
 (none / one / both targets / databricks.yml mismatch / account ID inference), the notebooks have no action, target,
 catalog, prefix, warehouse or confirm setting (the one exception: a `target` widget when both targets are deployed),
-Run all runs only what the preflight cell showed, and the uninstall cell removes nothing without CONFIRM = True.
+Run all runs only what the preflight cell showed, and the uninstall cell removes nothing unless the UNINSTALL notebook's
+`confirm` widget (default false) is true.
 Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
 import functools
 import json
@@ -310,27 +311,39 @@ def _cells(nb: str) -> list:
     return out
 
 
-def test_nb_notebooks_have_no_action_target_or_confirm_widget():
+CONFIRM_CELL = 'dbutils.widgets.dropdown("confirm", "false", ["false", "true"], "confirm: true = remove what the plan cell shows")'
+
+
+def test_nb_notebooks_have_no_action_or_target_widget_and_only_uninstall_has_confirm():
     for nb in NOTEBOOKS:
         text = open(os.path.join(REPO, nb)).read()
-        assert "widgets." not in text, nb                   # no notebook creates or reads a widget itself
-        for gone in ("action", "confirm=yes", "WIDGETS", "ACTIONS", "dbutils.widgets"):
-            assert gone not in text, (nb, gone)
+        for gone in ("action", "confirm=yes", "WIDGETS", "ACTIONS", "CONFIRM ="):
+            assert gone not in text, (nb, gone)                # no action widget, no CONFIRM-edit mechanism left
         assert 'purpose="' in text and "steps.detect(" in text, nb
+        if nb != "UNINSTALL.py":
+            assert "widgets." not in text, nb                  # RUN and EVIDENCE: no widget of their own
+    # UNINSTALL: exactly one widget call, in its first code cell: the confirm dropdown, default false
+    text = open(os.path.join(REPO, "UNINSTALL.py")).read()
+    assert text.count("dbutils.widgets.") == 1 and _cells("UNINSTALL.py")[0].splitlines()[-1] == CONFIRM_CELL
+    assert (S.CONFIRM_WIDGET, S.CONFIRM_CHOICES, S.CONFIRM_LABEL) == (
+        "confirm", ("false", "true"), "confirm: true = remove what the plan cell shows")      # the same widget
+    assert S.CONFIRM_CHOICES[0] == "false"                     # the default
     src = open(os.path.join(REPO, "src", "lib", "notebook_steps.py")).read()
     made = re.findall(r"dbutils\.widgets\.(text|dropdown)\(\s*([A-Z_]+|k)", src)
-    assert sorted(made) == [("dropdown", "TARGET_WIDGET"), ("text", "ACCOUNT_WIDGET"), ("text", "k")], made
+    assert sorted(made) == [("dropdown", "CONFIRM_WIDGET"), ("dropdown", "TARGET_WIDGET"), ("text", "ACCOUNT_WIDGET"),
+                            ("text", "k")], made
     assert S.MANUAL_WIDGETS == ("manual_app_ids", "manual_groups") and S.TARGET_WIDGET == "target"
     # the step order of each notebook
     order = {"RUN.py": ["steps.detect(", "steps.preflight(", "steps.run(", "steps.results(", "exit"],
-             "UNINSTALL.py": ["steps.detect(", "steps.uninstall_plan(", "CONFIRM = False", "steps.uninstall(", "exit"],
+             "UNINSTALL.py": ['dbutils.widgets.dropdown("confirm"', "steps.detect(", "steps.uninstall_plan(",
+                              "steps.confirmed(dbutils)", "steps.confirm_widget(dbutils)", "exit"],
              "EVIDENCE.py": ["steps.detect(", "steps.evidence_check(", "steps.evidence(", "exit"]}
     for nb, want in order.items():
         cells = _cells(nb)
         pos = [next(i for i, c in enumerate(cells) if w in c) for w in want]
         assert pos == sorted(pos), (nb, pos)
-    confirm_cell = next(c for c in _cells("UNINSTALL.py") if "steps.uninstall(" in c)
-    assert confirm_cell.startswith("CONFIRM = False") and "CONFIRM = True" not in confirm_cell.split("#")[0]
+    cell = next(c for c in _cells("UNINSTALL.py") if "steps.uninstall(" in c)
+    assert cell == 'UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutils), dbutils=dbutils)'
     assert "uninstall" not in " ".join(_cells("RUN.py")) and "evidence" not in " ".join(_cells("RUN.py"))
 
 
@@ -338,7 +351,29 @@ class _Exit(Exception):
     pass
 
 
-def _run_all(nb: str, lab, edit=None) -> dict:
+class Widgets:
+    """The notebook's widget panel: values survive Run all and restartPython; creating an existing widget keeps its
+    value (as in a notebook); a removed widget can be created again (later cell) at its default. No setter."""
+
+    def __init__(self):
+        self.values, self.log = {}, []
+
+    def dropdown(self, name, default, choices, label=""):
+        assert default in choices
+        self.log.append(("create", name))
+        self.values.setdefault(name, default)
+
+    def get(self, name):
+        if name not in self.values:
+            raise ValueError(f"InputWidgetNotDefined: {name}")
+        return self.values[name]
+
+    def remove(self, name):
+        self.log.append(("remove", name))
+        self.values.pop(name)
+
+
+def _run_all(nb: str, lab, edit=None, widgets=None) -> dict:
     """Run all: every code cell of the notebook in order, like a notebook session; the detect cell gets `lab`.
     Stops at the first failing cell (as Run all does). Returns the session's globals."""
     steps = NS(**{k: getattr(S, k) for k in dir(S) if not k.startswith("__")})
@@ -346,7 +381,7 @@ def _run_all(nb: str, lab, edit=None) -> dict:
     exits = []
     g = {"dbutils": NS(library=NS(restartPython=lambda: None),
                        notebook=NS(exit=lambda v: (exits.append(v), (_ for _ in ()).throw(_Exit()))),
-                       entry_point=None),
+                       widgets=widgets if widgets is not None else Widgets(), entry_point=None),
          "spark": None, "display": lambda x: None, "__name__": "__nb__"}
     for c in _cells(nb):
         if c.startswith("# Setup"):
@@ -459,16 +494,56 @@ def test_nb_uninstall_cell_refuses_without_confirm():
     r, st = _plan_runner()
     logs = []
     r.log = logs.append
-    g = _run_all("UNINSTALL.py", r)                           # Run all, CONFIRM = False as committed
-    assert g["CONFIRM"] is False and g["UNINSTALLED"] == {"removed": False} and not st["applied"]
+    panel = Widgets()
+    g = _run_all("UNINSTALL.py", r, widgets=panel)            # Run all, the confirm widget at its default
+    assert panel.values == {"confirm": "false"} and g["UNINSTALLED"] == {"removed": False} and not st["applied"]
     assert any("NOT CONFIRMED: nothing was removed" in str(x) and "bundle_folder" in str(x) for x in logs)
     assert json.loads(g["_exits"][0])["uninstall"] == {"removed": False}
+    assert ("remove", "confirm") not in panel.log              # nothing removed: the widget isn't touched either
     for not_true in (None, "True", 1, "yes"):                 # only the literal True removes
         assert S.uninstall(r, g["PLAN"], not_true) == {"removed": False}
+    for value in ("TRUE", "yes", "1", ""):                    # the widget confirms only with exactly "true"
+        assert S.confirmed(NS(widgets=NS(get=lambda n, v=value: v))) is False
+    assert S.confirmed(NS(widgets=NS(get=lambda n: (_ for _ in ()).throw(ValueError(n))))) is False   # no widget
     assert not st["applied"]
-    # the explicit edit in that cell: CONFIRM = True
-    g = _run_all("UNINSTALL.py", r, edit=lambda c: c.replace("CONFIRM = False", "CONFIRM = True"))
-    assert g["UNINSTALLED"]["removed"] is True and st["applied"] == [True]
+
+
+def test_nb_uninstall_with_confirm_true_removes_and_resets_the_widget():
+    r, st = _plan_runner()
+    panel = Widgets()
+    _run_all("UNINSTALL.py", r, widgets=panel)                # a first Run all creates the widget at false
+    panel.values["confirm"] = "true"                          # the user selects true in the widget panel
+    g = _run_all("UNINSTALL.py", r, widgets=panel)            # Run all again (or the cell re-runs on the change)
+    assert g["UNINSTALLED"]["removed"] is True and st["applied"] == [True] and g["UNINSTALLED"]["confirm_reset"]
+    # reset: the uninstall cell removed the widget, the next cell re-created it at its default
+    assert panel.values == {"confirm": "false"} and panel.log[-2:] == [("remove", "confirm"), ("create", "confirm")]
+    _run_all("UNINSTALL.py", r, widgets=panel)                # the next Run all only shows the plan again
+    assert st["applied"] == [True]
+    # a run where the widget can't be removed (e.g. a job run): the uninstall is done, the report says so
+    logs = []
+    r.log = logs.append
+    stuck = NS(get=lambda n: "true", remove=lambda n: (_ for _ in ()).throw(RuntimeError("not supported")),
+               dropdown=lambda *a: None)
+    out = S.uninstall(r, S.uninstall_plan(r), S.confirmed(NS(widgets=stuck)), dbutils=NS(widgets=stuck))
+    assert out["removed"] is True and out["confirm_reset"] is False and any("set it back to false" in x for x in logs)
+
+
+def test_nb_uninstall_widget_true_still_needs_this_sessions_plan():
+    r, st = _plan_runner()
+    panel = Widgets()
+    panel.values["confirm"] = "true"                          # already true when the notebook is opened
+    # without the plan cell: refused (the plan cell is what the removal is bound to)
+    g = _run_all("UNINSTALL.py", r, widgets=panel, edit=lambda c: "" if "steps.uninstall_plan(" in c else c)
+    assert "plan cell first" in g["_stopped"] and not st["applied"]
+    # a plan of another session (another runner) or a hand-made one: refused
+    other, _ = _plan_runner()
+    assert "no uninstall plan shown" in _stops(lambda: S.uninstall(r, S.uninstall_plan(other), True))
+    assert "no uninstall plan shown" in _stops(lambda: S.uninstall(r, {"token": "x" * 32}, True))
+    # the deployment changed after the plan cell: stops, nothing removed
+    plan = S.uninstall_plan(r)
+    st["resources"].insert(0, ("job", "99"))
+    assert "has changed since" in _stops(lambda: S.uninstall(r, plan, S.confirmed(NS(widgets=panel))))
+    assert not st["applied"] and panel.values["confirm"] == "true"   # not reset: nothing was uninstalled
 
 
 def test_nb_uninstall_removes_only_what_the_plan_cell_showed():
@@ -510,8 +585,10 @@ def test_nb_docs_describe_the_step_notebooks():
     readme = open(os.path.join(REPO, "README.md")).read()
     setup = open(os.path.join(REPO, "docs", "workspace-setup.md")).read()
     for doc in (readme, setup):
-        assert "UNINSTALL" in doc and "EVIDENCE" in doc and "CONFIRM = True" in doc
-        assert "action=" not in doc and "confirm=yes" not in doc and "confirm` widget" not in doc
+        assert "UNINSTALL" in doc and "EVIDENCE" in doc and "`confirm`" in doc and "`false`" in doc
+        assert "action=" not in doc and "confirm=yes" not in doc and "CONFIRM" not in doc
+    flat = " ".join(setup.replace("**", "").split())
+    assert "Run Accessed Commands" in flat and "Set it back to `false` afterwards" in flat
 
 
 # ---------------------------------------------------------------------------------------------- bound deployment root

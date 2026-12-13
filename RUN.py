@@ -16,8 +16,8 @@
 # MAGIC | run | only if the preflight above has no STOP rows, and only what it showed: the whole suite (finished steps are skipped, an unfinished suite resumes). `lab` also creates the personas and schedules one evidence run about 24 h later |
 # MAGIC | results | the latest suite: MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard link |
 # MAGIC
-# MAGIC Not here, on purpose: removing the lab is the **UNINSTALL** notebook (it removes only after you set
-# MAGIC `CONFIRM = True` in its last cell); the next-day evidence run (`lab` target, only if the scheduled one didn't
+# MAGIC Not here, on purpose: removing the lab is the **UNINSTALL** notebook (it removes only while its `confirm`
+# MAGIC widget is `true`; the default is `false`); the next-day evidence run (`lab` target, only if the scheduled one didn't
 # MAGIC happen) is the **EVIDENCE** notebook. The same runner (`src/lib/runner.py`) drives `./lab` in a shell.
 
 # COMMAND ----------

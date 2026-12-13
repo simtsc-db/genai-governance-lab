@@ -10,8 +10,11 @@ No notebook has a target, catalog, prefix, warehouse, action or confirm setting:
 * RUN       detect -> preflight -> run -> results. `run` acts only on the preflight report the preflight cell of
             this notebook session showed (no STOP rows, single use, re-checked unchanged; a re-seal is bound to its
             checksum), so Run all does the normal thing and nothing else.
-* UNINSTALL detect -> plan -> uninstall: the uninstall cell removes only after CONFIRM = True is set in that cell,
-            and only what the plan cell showed; otherwise it prints the plan again and removes nothing.
+* UNINSTALL detect -> plan -> uninstall: the uninstall cell removes only while the notebook's `confirm` widget
+            (created by its first cell, default false) is true, and only what the plan cell showed in this session;
+            otherwise it prints the plan again and removes nothing. After a successful uninstall it removes the
+            widget and the next cell re-creates it at false (a widget can't be re-created in the cell that removed
+            it, and dbutils.widgets has no setter).
 * EVIDENCE  (lab target, the next day) detect -> check -> evidence.
 """
 from __future__ import annotations
@@ -28,6 +31,10 @@ PURPOSES = {"run": "run", "uninstall": "uninstall", "evidence": "evidence"}     
 # The only widgets a notebook may create: `target` only when both targets are deployed, `account_id` only for the lab
 # target when the account ID can't be inferred, the two optional manual_* settings only for the lab target.
 TARGET_WIDGET, ACCOUNT_WIDGET, MANUAL_WIDGETS = "target", "account_id", ("manual_app_ids", "manual_groups")
+# The UNINSTALL notebook's one confirmation: a dropdown, default false. Its first cell creates it with exactly these
+# values (it runs before this module can be imported); confirm_widget re-creates it after a successful uninstall.
+CONFIRM_WIDGET, CONFIRM_CHOICES, CONFIRM_LABEL = "confirm", ("false", "true"), \
+    "confirm: true = remove what the plan cell shows"
 ACCOUNT_HELP = "the Account console: your profile menu, top right, shows the account ID"
 ACCOUNT_SQL = ("SELECT DISTINCT account_id FROM system.access.workspaces_latest "
                "WHERE CAST(workspace_id AS STRING) = :ws")
@@ -183,21 +190,49 @@ def results(lab) -> dict:
 def uninstall_plan(lab) -> dict:
     """The plan cell: what uninstall would remove. Changes nothing."""
     plan = lab.teardown(apply=False)
-    lab.log("Nothing changed. To remove all of this: in the next cell set CONFIRM = True, then run that cell.")
+    lab.log("Nothing changed. To remove all of this: set the `confirm` widget at the top to true (with the default "
+            "widget setting that runs the uninstall cell right away; else run that cell), then set it back to false.")
     return plan
 
 
+def confirmed(dbutils) -> bool:
+    """The `confirm` widget is exactly 'true'. Anything else (false, missing, unreadable) is not a confirmation."""
+    try:
+        return dbutils.widgets.get(CONFIRM_WIDGET) == "true"
+    except Exception:  # noqa: BLE001 - no widget: not confirmed
+        return False
+
+
+def confirm_widget(dbutils):
+    """(Re-)create the `confirm` dropdown at its default, false, if it doesn't exist (the cell after the uninstall
+    cell: the widget that cell removed after a successful uninstall comes back as false)."""
+    try:
+        dbutils.widgets.get(CONFIRM_WIDGET)
+    except Exception:  # noqa: BLE001 - absent: create it
+        dbutils.widgets.dropdown(CONFIRM_WIDGET, CONFIRM_CHOICES[0], list(CONFIRM_CHOICES), CONFIRM_LABEL)
+
+
 @_cell
-def uninstall(lab, plan, confirm) -> dict:
-    """The uninstall cell: removes only with confirm is True, and only what `plan` (the plan cell's report) showed."""
+def uninstall(lab, plan, confirm, dbutils=None) -> dict:
+    """The uninstall cell: removes only with confirm is True (the `confirm` widget, see confirmed), and only what
+    `plan` (the plan cell's report of this session) showed. After a successful uninstall the widget is removed, so
+    the next cell re-creates it at false."""
     if plan is None:
         raise NotConfirmed("run the plan cell first (it shows what this cell would remove)")
     if confirm is not True:
         lab.log("NOT CONFIRMED: nothing was removed. This is what the uninstall would remove:\n"
                 + json.dumps({k: v for k, v in plan.items() if k != "token"}, indent=1, default=str)
-                + "\nTo remove it: set CONFIRM = True in this cell, then run this cell.")
+                + "\nTo remove it: set the `confirm` widget at the top to true, then set it back to false.")
         return {"removed": False}
-    return {"removed": True, **lab.uninstall(shown=plan)}
+    out = {"removed": True, **lab.uninstall(shown=plan)}
+    if dbutils is not None:
+        try:
+            dbutils.widgets.remove(CONFIRM_WIDGET)        # the next cell re-creates it at false
+            out["confirm_reset"] = True
+        except Exception as e:  # noqa: BLE001 - e.g. a job run: say so, the uninstall itself is done
+            out["confirm_reset"] = False
+            lab.log(f"couldn't reset the confirm widget ({first_line(e, 100)}): set it back to false by hand")
+    return out
 
 
 @_cell

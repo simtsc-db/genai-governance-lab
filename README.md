@@ -59,8 +59,9 @@ Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and P
    The run cell runs only if that preflight had no STOP rows, and only what it showed. It stops instead if nothing
    is deployed (Deploy first) or `databricks.yml` no longer matches the deployment (Deploy again); a `target`
    dropdown appears only if both targets are deployed.
-4. At the end, the **`UNINSTALL`** notebook: Run all shows the plan and removes nothing; to remove, set
-   `CONFIRM = True` in its last cell and run that cell. **`EVIDENCE`** (`lab`, the next day) runs the evidence job
+4. At the end, the **`UNINSTALL`** notebook: Run all with its **`confirm`** widget at `false` (the default) shows
+   the plan and removes nothing; to remove, set `confirm` to `true` (it removes exactly what the plan showed in that
+   session), then back to `false` (after a successful uninstall the notebook resets it itself). **`EVIDENCE`** (`lab`, the next day) runs the evidence job
    by hand if the scheduled run didn't happen.
 
 Both paths use the same runner (`src/lib/runner.py`), the same checks and the same safety rules. Details:

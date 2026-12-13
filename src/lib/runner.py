@@ -15,7 +15,8 @@
   uninstall-plan  what uninstall would remove (changes nothing).
   uninstall       export -> everything the lab created, incl. personas, schedule, dashboard, jobs, schemas.
                   Shell: plan, prompt, removal. UNINSTALL notebook: the plan cell, then the uninstall cell, which
-                  removes only after CONFIRM = True is set in it and only what that plan showed.
+                  removes only while the notebook's `confirm` widget (default false) is true, and only what
+                  that plan showed.
 
 Git folder: the notebooks (RUN, UNINSTALL, EVIDENCE; helpers in notebook_steps.py) have no target, catalog, prefix
 or warehouse setting: detect_deployments() reads them from this bundle's deployment(s) by the current user
@@ -4298,7 +4299,7 @@ class Runner:
     def uninstall(self, shown: dict | None = None) -> dict:
         """The plan first (changes nothing), then confirmation, then the removal. A deployment that never ran has
         no sealed inventory yet: the plan shows the initial one and its checksum, and the confirmed uninstall seals
-        exactly that one (else STOP) before anything is removed. shown (UNINSTALL notebook, after CONFIRM = True):
+        exactly that one (else STOP) before anything is removed. shown (UNINSTALL notebook, `confirm` widget true):
         the plan its plan cell displayed in this session; it is the confirmation, used once, and the removal stops
         if the deployment's resources or its inventory checksum differ from what it showed."""
         if shown is not None:
