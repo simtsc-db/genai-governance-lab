@@ -46,6 +46,8 @@ if WH:
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
 w = WorkspaceClient()
+from checks import load_person_names
+print("personal-name redaction:", load_person_names(lambda p, q: w.api_client.do("GET", p, query=q)))
 SEALED = sealed_table_ids(dbutils)
 register_suite(spark, C, S, RUN, MODE, SEALED, w)
 rec = Recorder(spark, C, S, persona="admin", run_id=RUN, ids=SEALED, workspace=w)

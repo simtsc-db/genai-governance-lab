@@ -15,10 +15,8 @@ Inventory checks are INFO rows (no expected value, no PASS / FAIL) in the existi
   attributes       further observed facts (JSON)
 
 Unknown stays null: nothing is guessed. Personal data is never recorded: users appear only as their type ('user'),
-platform groups by name, service principals by application ID. Free text that can carry names is withheld: object
-and group names users choose are stored as a stable short hash (name_ref / name_hash), hosts as a class, Genie
-folders as a class, error messages not at all (class and code only); settings holding recipients or free text keep
-only whether a value is set. Values and attributes also pass the backstop checks.redact (e-mails, /Users/, secrets).
+groups by name, service principals by application ID; every stored string passes checks.redact (e-mail addresses,
+/Users/ paths, tokens, the account's users' name parts); settings holding recipients or free text keep no value.
 
 Workspace checks run in the audit job (notebook, the caller's credentials). Account checks need an account login and
 run only from the shell (`./lab run --account-profile <profile>`); without it they are recorded as not_collected.
@@ -27,14 +25,13 @@ Every read is a GET or a SELECT: the collectors below never change anything.
 from __future__ import annotations
 
 import datetime as _dt
-import hashlib
 import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
-from checks import error_info, redact
+from checks import error_info, person_names_status, redact
 
 DETAIL_TABLE = "test_results_detail"
 DETAIL_COLS = ["run_id", "test_id", "seq", "scope", "object_type", "object_id", "api", "key", "explicit_value",
@@ -68,11 +65,6 @@ BUILDER_PRIVS = ("CREATE_CATALOG", "CREATE_SCHEMA", "CREATE_SERVICE", "CREATE_CO
 EVERYONE = ("account users", "users")
 GENIE_SETTING_RE = re.compile(r"genie|databricks_one|dbone", re.I)
 MCP_SETTING_RE = re.compile(r"mcp", re.I)
-# Names the platform gives its own objects and groups: stored as they are. Every other object or group name (users
-# choose them, and they can carry personal names) is stored as a stable short hash (name_ref).
-PLATFORM_PREFIXES = ("system.", "samples.", "databricks-", "__databricks")
-PLATFORM_NAMES = frozenset(("system", "samples", "hive_metastore", "account users", "users", "admins"))
-DATABRICKS_DOMAINS = ("databricks.com", "databricks.net", "databricksapps.com")
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -84,31 +76,15 @@ def jv(v):
     return None if v is None else json.dumps(v, default=str, sort_keys=True)
 
 
-def name_hash(name) -> str | None:
-    """A stable short hash of a free-text name (the same name gives the same hash in every run); None stays None."""
-    if name in (None, ""):
-        return None
-    return "h:" + hashlib.sha256(str(name).encode("utf-8")).hexdigest()[:12]
-
-
-def name_ref(name) -> str | None:
-    """An object or group name as stored: platform names as they are, anything users name as name_hash."""
-    n = str(name or "")
-    if not n:
-        return None
-    if n.lower() in PLATFORM_NAMES or n.startswith(PLATFORM_PREFIXES) or _UUID_RE.fullmatch(n):
-        return n
-    return name_hash(n)
-
-
 def record(scope, object_type, object_id="", api="", key="", explicit=None, effective=None, inheritance=None,
            state="observed", attrs=None) -> dict:
-    """One record. Names users choose are withheld by the collectors (name_ref / name_hash); the values and the
-    attributes also pass the backstop sanitizer (checks.redact: e-mails, /Users/ paths, secrets). Scope, object type,
-    object ID, API and key are platform identifiers or already withheld and are stored as they are."""
+    """One record. Every stored string goes through the sanitizer (checks.redact); platform-defined fields (scope,
+    object type, API, setting keys) only through its e-mail / path / token part."""
     if state not in STATES:
         raise ValueError(f"unknown collection_state {state!r}")
-    return {"scope": scope, "object_type": object_type, "object_id": str(object_id or ""), "api": api, "key": key,
+    platform_key = object_type in ("setting", "workspace_conf", "privilege", "warehouse_config", "system_table")
+    return {"scope": scope, "object_type": object_type, "object_id": redact(str(object_id or "")),
+            "api": redact(api, names=False), "key": redact(key, names=not platform_key) if key else key,
             "explicit_value": jv(redact(explicit)), "effective_value": jv(redact(effective)),
             "inheritance": inheritance, "collection_state": state, "attributes": jv(redact(attrs or None))}
 
@@ -135,15 +111,14 @@ def failed_record(scope, object_type, e, api="", key="", object_id="") -> dict:
 
 def principal_ref(name=None, kind=None) -> dict:
     """A principal without personal data: users as {'type': 'user'}, service principals by application ID, groups by
-    name (platform groups) or name hash. kind: user | group | service_principal when the API says so; else inferred
-    ('@' = user, UUID = SP)."""
+    name. kind: user | group | service_principal when the API says so; else inferred ('@' = user, UUID = SP)."""
     n = str(name or "")
     k = kind or ("user" if "@" in n else "service_principal" if _UUID_RE.fullmatch(n) else "group" if n else None)
     if k == "user":
         return {"type": "user"}
     if k is None:
         return {"type": None}
-    return {"type": k, "name": n if k == "service_principal" else name_ref(n)}
+    return {"type": k, "name": n}
 
 
 def acl_summary(acl: dict | None) -> list:
@@ -170,7 +145,7 @@ def grants_summary(assignments: list | None) -> list:
             if isinstance(p, str):
                 out.append({**who, "privilege": p, "inherited_from": None})
             else:
-                src = (f"{p.get('inherited_from_type')}:{name_ref(p.get('inherited_from_name'))}"
+                src = (f"{p.get('inherited_from_type')}:{p.get('inherited_from_name')}"
                        if p.get("inherited_from_type") else None)
                 out.append({**who, "privilege": p.get("privilege"), "inherited_from": src})
     return out
@@ -203,27 +178,21 @@ def setting_values(resp: dict | None) -> tuple:
     return explicit, effective, inh
 
 
-def host_class(url: str) -> str:
-    """loopback | databricks | other | custom_scheme | invalid: the class of a URL's host, never the host itself."""
+def host_class(url: str) -> dict:
+    """{'class': loopback | remote | custom_scheme | invalid, 'host': host or None}. Hosts only, never paths or query
+    strings (they can hold IDs)."""
     try:
         u = urlparse(str(url or ""))
     except ValueError:
-        return "invalid"
+        return {"class": "invalid", "host": None}
     host = (u.hostname or "").lower()
     if u.scheme in ("http", "https"):
         if host in ("localhost", "::1") or host.startswith("127.") or host == "0.0.0.0":
-            return "loopback"
-        if any(host == d or host.endswith("." + d) for d in DATABRICKS_DOMAINS):
-            return "databricks"
-        return "other" if host else "invalid"
-    return "custom_scheme" if u.scheme else "invalid"
-
-
-def _host(url: str) -> str:
-    try:
-        return (urlparse(str(url or "")).hostname or "").lower()
-    except ValueError:
-        return ""
+            return {"class": "loopback", "host": host}
+        return {"class": "remote", "host": host or None}
+    if u.scheme:
+        return {"class": "custom_scheme", "host": u.scheme}
+    return {"class": "invalid", "host": None}
 
 
 def ai_hints(*texts) -> list:
@@ -238,15 +207,13 @@ def ai_assistant_app(name: str) -> str | None:
 
 
 def integration_record(it: dict, published: bool, assistant_setting) -> dict:
-    """One OAuth app connection. Published integrations keep their (platform) name; a custom integration's name is
-    withheld (a stable hash), its AI-assistant / MCP hints are taken from the name and redirect hosts first. Redirect
-    URLs are kept only as host classes."""
+    """One OAuth app connection (published or custom integration), without personal data or full URLs."""
     pol = it.get("token_access_policy") or {}
     redirects = it.get("redirect_urls") or []
+    hosts = [host_class(u) for u in redirects]
     scopes = it.get("scopes")
     name = it.get("name") or ""
     covered = ai_assistant_app(name) if published else None
-    hints = ai_hints(name, *[_host(u) for u in redirects])
     attrs = {
         "kind": "published" if published else "custom",
         "ai_assistant_integration": covered,
@@ -254,17 +221,17 @@ def integration_record(it: dict, published: bool, assistant_setting) -> dict:
         "scopes": scopes, "all_apis": None if scopes is None else "all-apis" in scopes,
         "user_authorized_scopes": it.get("user_authorized_scopes"),
         "confidential": it.get("confidential"),
-        "redirect_host_classes": sorted({host_class(u) for u in redirects}) if redirects else
-        ([] if not published else None),
+        "redirect_host_classes": sorted({h["class"] for h in hosts}) if redirects else ([] if not published else None),
+        "redirect_hosts": sorted({h["host"] for h in hosts if h["host"]})[:20],
         "access_token_ttl_min": pol.get("access_token_ttl_in_minutes"),
         "refresh_token_ttl_min": pol.get("refresh_token_ttl_in_minutes"),
         "single_use_refresh_tokens": pol.get("enable_single_use_refresh_tokens"),
         "created": it.get("create_time"),
-        "ai_or_mcp_hints": hints,
+        "ai_or_mcp_hints": ai_hints(name, *[h["host"] for h in hosts]),
     }
     return record("account", "oauth_integration", it.get("integration_id") or it.get("app_id") or it.get("client_id"),
-                  "published-app-integrations" if published else "custom-app-integrations",
-                  name if published else name_hash(name), attrs=attrs)
+                  "published-app-integrations" if published else "custom-app-integrations", name,
+                  attrs=attrs)
 
 
 def endpoint_type(ep: dict) -> str:
@@ -283,28 +250,8 @@ def endpoint_type(ep: dict) -> str:
     return "custom_model" if ents else "other"
 
 
-def folder_class(path) -> str | None:
-    """user | shared | repos | other: where a workspace object lives, never the folder names."""
-    p = str(path or "")
-    if not p:
-        return None
-    if "/Users/" in p or p.startswith("/Users"):
-        return "user"
-    if "/Shared" in p:
-        return "shared"
-    return "repos" if "/Repos" in p else "other"
-
-
-def scalar_ref(v):
-    """A configuration value as stored: booleans, numbers and UPPER_CASE enum values as they are, other text hashed."""
-    if v is None or isinstance(v, (bool, int, float)):
-        return v
-    t = str(v)
-    return t if re.fullmatch(r"[A-Z0-9_]{1,64}", t) else name_hash(t)
-
-
 def find_keys(obj, pattern: re.Pattern, path: str = "", out=None, limit: int = 50) -> dict:
-    """{json path: value} of every key matching `pattern` in a nested structure (scalar values only, as scalar_ref)."""
+    """{json path: value} of every key matching `pattern` in a nested structure (scalar values only)."""
     out = {} if out is None else out
     if len(out) >= limit:
         return out
@@ -312,7 +259,7 @@ def find_keys(obj, pattern: re.Pattern, path: str = "", out=None, limit: int = 5
         for k, v in obj.items():
             p = f"{path}.{k}" if path else str(k)
             if pattern.search(str(k)) and not isinstance(v, (dict, list)):
-                out[p] = scalar_ref(v)
+                out[p] = v
             find_keys(v, pattern, p, out, limit)
     elif isinstance(obj, list):
         for i, v in enumerate(obj[:200]):
@@ -361,7 +308,7 @@ def summary(test_id: str, records: list, cap: int = DETAIL_CAP, headline: str = 
                if any(r["object_type"] == "listing" for r in records) else "") + f"; detail rows in {DETAIL_TABLE}")
     return redact(text), {"inventory": True, "collection_state": state, "records": len(records), "states": counts,
                           "truncated": truncated, "detail_rows": min(len(records), cap), "cap": cap,
-                          "collected_by": collected_by}
+                          "collected_by": collected_by, "name_redaction": person_names_status()}
 
 
 def detail_rows(run_id: str, test_id: str, records: list, collected_by: str, cap: int = DETAIL_CAP, ts=None) -> list:
@@ -553,7 +500,7 @@ class WorkspaceInventory:
         elif not lists:
             out.append(record("workspace", "ip_access_list", "", "ip-access-lists", state="empty"))
         for x in lists or []:
-            out.append(record("workspace", "ip_access_list", x.get("list_id"), "ip-access-lists", name_hash(x.get("label")),
+            out.append(record("workspace", "ip_access_list", x.get("list_id"), "ip-access-lists", x.get("label"),
                               effective=x.get("enabled"), attrs={"list_type": x.get("list_type"),
                                                                  "address_count": x.get("address_count")}))
         for key, fn in (("compliance_security_profile", lambda: self.w.settings.compliance_security_profile.get()),
@@ -582,7 +529,7 @@ class WorkspaceInventory:
         out.append(failed_record("workspace", "metastore_assignment", e, "current-metastore-assignment")
                    if e is not None else record("workspace", "metastore_assignment", self.ws_id,
                                                 "current-metastore-assignment", "default_catalog_name",
-                                                effective=name_ref((a or {}).get("default_catalog_name"))))
+                                                effective=(a or {}).get("default_catalog_name")))
         return out, f"region {s.get('region')}, cloud {s.get('cloud')}"
 
     # A-06 Genie One and Genie settings (the workspace settings whose key names Genie or Databricks One)
@@ -610,12 +557,11 @@ class WorkspaceInventory:
                 except (TypeError, ValueError):
                     ser = {}
             ds = (ser.get("data_sources") or {})
-            sources = {k: [name_ref(x.get("identifier") or x.get("name")) for x in (v or []) if isinstance(x, dict)][:100]
+            sources = {k: [x.get("identifier") or x.get("name") for x in (v or []) if isinstance(x, dict)][:100]
                        for k, v in ds.items() if isinstance(v, list)}
             modes = find_keys(ser, re.compile(r"mode", re.I)) if ser else None
-            attrs = {"title_hash": name_hash(sp.get("title")), "description_hash": name_hash(sp.get("description")),
-                     "warehouse_id": sp.get("warehouse_id"),
-                     "parent_folder": folder_class((full or {}).get("parent_path")) if full else None,
+            attrs = {"title": sp.get("title"), "warehouse_id": sp.get("warehouse_id"),
+                     "parent_path": (full or {}).get("parent_path"),
                      "sources": sources if full else None,
                      "source_count": sum(len(v) for v in sources.values()) if full else None,
                      "mode_fields": modes or None,
@@ -648,7 +594,7 @@ class WorkspaceInventory:
                 eff, e2 = _try(lambda: self.r.get(f"/api/2.1/unity-catalog/effective-permissions/{sec}/{full}"))
                 direct, e3 = _try(lambda: self.r.get(f"/api/2.1/unity-catalog/permissions/{sec}/{full}"))
                 dests = ((cfg.get("routing") or {}).get("destinations")) or []
-                attrs = {"destinations": [{"type": d.get("destination_type"), "name": name_ref(d.get("name")),
+                attrs = {"destinations": [{"type": d.get("destination_type"), "name": d.get("name"),
                                            "traffic_percentage": d.get("traffic_percentage")} for d in dests][:20],
                          "limits": find_keys(cfg, re.compile(r"limit|rate|budget|quota", re.I)) or None,
                          "logging": find_keys(cfg, re.compile(r"log|inference|usage|track|payload", re.I)) or None,
@@ -659,7 +605,7 @@ class WorkspaceInventory:
                          "grants_effective": grants_summary((eff or {}).get("privilege_assignments"))
                          if e2 is None else None,
                          "grants_state": "observed" if e2 is None else error_state(e2)}
-                return record("metastore", kind, name_ref(full), path.rsplit("/", 1)[-1], "configuration", attrs=attrs)
+                return record("metastore", kind, full, path.rsplit("/", 1)[-1], "configuration", attrs=attrs)
             out += parallel(one, items)
         n = sum(1 for r in out if r["object_id"])
         return out, f"{n} Unity Gateway model / provider service(s)"
@@ -686,16 +632,15 @@ class WorkspaceInventory:
             eff, e2 = _try(lambda: self.r.get(f"/api/2.1/unity-catalog/effective-permissions/mcp_service/{full}"))
             tools = find_keys(cfg, re.compile(r"tool", re.I))
             attrs = {"source_type": next((k for k in cfg if k.startswith("source")), None) or (sorted(cfg) or [None])[0],
-                     "connection": name_ref(str(src.get("name") or "").split("/", 1)[-1]),
-                     "connection_type": src.get("connection_type"), "securable_kind": src.get("securable_kind"),
-                     "url_host_class": host_class(src.get("url")) if src.get("url") else None,
-                     "oauth_scopes": src.get("oauth_scopes"),
+                     "connection": src.get("name"), "connection_type": src.get("connection_type"),
+                     "securable_kind": src.get("securable_kind"), "url_host": host_class(src.get("url")) if
+                     src.get("url") else None, "oauth_scopes": src.get("oauth_scopes"),
                      "tool_selection": tools or None, "tool_selection_state": "observed" if tools else "not_exposed",
                      "owner": principal_ref(s.get("effective_owner")),
                      "grants_effective": grants_summary((eff or {}).get("privilege_assignments")) if e2 is None
                      else None, "grants_state": "observed" if e2 is None else error_state(e2),
                      "error": error_info(e1) if e1 is not None else None}
-            return record("metastore", "mcp_service", name_ref(full), "mcp-services", "configuration", attrs=attrs)
+            return record("metastore", "mcp_service", full, "mcp-services", "configuration", attrs=attrs)
         return parallel(one, items), f"{len(items)} MCP service(s)"
 
     # T-05 Unity Catalog connections (the connector settings are in P-09)
@@ -709,11 +654,11 @@ class WorkspaceInventory:
         for c in conns or []:
             opts = c.get("options") or {}
             url = opts.get("host") or opts.get("url") or c.get("url")
-            out.append(record("metastore", "connection", name_ref(c.get("full_name") or c.get("name")), "connections",
+            out.append(record("metastore", "connection", c.get("full_name") or c.get("name"), "connections",
                               "configuration", attrs={
                                   "connection_type": c.get("connection_type"),
                                   "securable_kind": c.get("securable_kind"), "read_only": c.get("read_only"),
-                                  "host_class": host_class(url if "://" in str(url or "") else f"https://{url}")
+                                  "host": host_class(url if "://" in str(url or "") else f"https://{url}")
                                   if url else None,
                                   "option_keys": sorted(k for k in opts if not re.search(
                                       r"secret|password|token|key", k, re.I)),
@@ -740,7 +685,7 @@ class WorkspaceInventory:
             items, e1 = _try(lambda: self.r.pages("/api/2.1/unity-catalog/skills", "skills", {"parent": parent}))
             if e1 is not None:
                 return [], e1
-            return [record("schema", "skill", name_ref(str(x.get("name") or "").split("/", 1)[-1]), "skills", "configuration",
+            return [record("schema", "skill", str(x.get("name") or "").split("/", 1)[-1], "skills", "configuration",
                            attrs={"owner": principal_ref(x.get("effective_owner") or x.get("owner")),
                                   "keys": sorted(x)}) for x in items], None
         failed, ok_empty = {}, 0
@@ -783,7 +728,7 @@ class WorkspaceInventory:
             for r in rows:
                 inh = r.get("inherited_from") if known else None
                 src = inh if inh and str(inh).upper() != "NONE" else None
-                out.append(record(level, "privilege", name_ref(r.get("object")), f"information_schema.{view}",
+                out.append(record(level, "privilege", r.get("object"), f"information_schema.{view}",
                                   r.get("privilege_type"),
                                   inheritance=("inherited" if src else "set_here") if known else None,
                                   attrs={"grantee": principal_ref(r.get("grantee")), "inherited_from": src}))
@@ -802,7 +747,7 @@ class WorkspaceInventory:
             if e is not None:
                 out.append(failed_record(level, "owner", e, "information_schema.catalogs"))
                 continue
-            out += [record(level, "owner", name_ref(r.get("object")), "information_schema.catalogs", "owner",
+            out += [record(level, "owner", r.get("object"), "information_schema.catalogs", "owner",
                            attrs={"owner": principal_ref(r.get("owner"))}) for r in rows]
         ms, e = _try(lambda: self.w.metastores.summary().as_dict())
         if e is None:
@@ -845,7 +790,7 @@ class WorkspaceInventory:
                 out.append(record(level, "tag_assignment", "", f"information_schema.{view}", BLOCK_DEFAULT_TAG,
                                   state="empty"))
             for r in rows or []:
-                out.append(record(level, "tag_assignment", name_ref(r.get("object")), f"information_schema.{view}",
+                out.append(record(level, "tag_assignment", r.get("object"), f"information_schema.{view}",
                                   BLOCK_DEFAULT_TAG, explicit=r.get("tag_value"), effective=r.get("tag_value"),
                                   inheritance="set_here"))
         placed = sum(1 for r in out if r["object_type"] == "tag_assignment" and r["object_id"])
@@ -864,7 +809,7 @@ class WorkspaceInventory:
             full = full or ep
             acl, e2 = _try(lambda: self.r.get(f"/api/2.0/permissions/serving-endpoints/{full.get('id')}"))
             gw = full.get("ai_gateway") or {}
-            return record("workspace", "serving_endpoint", name_ref(full.get("name")), "serving-endpoints", "configuration",
+            return record("workspace", "serving_endpoint", full.get("name"), "serving-endpoints", "configuration",
                           attrs={"type": endpoint_type(full), "task": full.get("task"),
                                  "ready": (full.get("state") or {}).get("ready"),
                                  "usage_tracking": (gw.get("usage_tracking_config") or {}).get("enabled"),
@@ -891,7 +836,7 @@ class WorkspaceInventory:
 
         def one(a):
             acl, e2 = _try(lambda: self.r.get(f"/api/2.0/permissions/apps/{a.get('name')}"))
-            return record("workspace", "app", name_ref(a.get("name")), "apps", "configuration", attrs={
+            return record("workspace", "app", a.get("name"), "apps", "configuration", attrs={
                 "user_api_scopes": a.get("user_api_scopes") or a.get("effective_user_api_scopes"),
                 "resources": sorted({next((k for k in r if k not in ("name", "description")), "?")
                                      for r in a.get("resources") or []}),
@@ -913,7 +858,7 @@ class WorkspaceInventory:
         out = []
         for ep in eps:
             acl, e2 = _try(lambda: self.r.get(f"/api/2.0/permissions/vector-search-endpoints/{ep.get('id')}"))
-            out.append(record("workspace", "vector_search_endpoint", name_ref(ep.get("name")), "vector-search/endpoints",
+            out.append(record("workspace", "vector_search_endpoint", ep.get("name"), "vector-search/endpoints",
                               "configuration", attrs={"endpoint_type": ep.get("endpoint_type"),
                                                       "state": (ep.get("endpoint_status") or {}).get("state"),
                                                       "indexes": ep.get("num_indexes"),
@@ -923,12 +868,11 @@ class WorkspaceInventory:
                                                 {"endpoint_name": ep.get("name")}))
             if e3 is not None:
                 out.append(failed_record("object", "vector_search_index", e3, "vector-search/indexes",
-                                         object_id=name_ref(ep.get("name"))))
+                                         object_id=ep.get("name")))
             for ix in idx or []:
                 g, e4 = _try(lambda: self.r.get(f"/api/2.1/unity-catalog/permissions/table/{ix.get('name')}"))
-                out.append(record("object", "vector_search_index", name_ref(ix.get("name")), "vector-search/indexes",
-                                  "configuration", attrs={"endpoint": name_ref(ep.get("name")),
-                                                          "index_type": ix.get("index_type"),
+                out.append(record("object", "vector_search_index", ix.get("name"), "vector-search/indexes",
+                                  "configuration", attrs={"endpoint": ep.get("name"), "index_type": ix.get("index_type"),
                                                           "grants_direct": grants_summary(
                                                               (g or {}).get("privilege_assignments"))
                                                           if e4 is None else None,
@@ -956,12 +900,11 @@ class WorkspaceInventory:
                 tools = None
                 if kind == "supervisor_agent":
                     tl, e3 = _try(lambda: [t.as_dict() for t in self.w.supervisor_agents.list_tools(x.get("name"))])
-                    tools = [{"tool_type": t.get("tool_type"), "name_hash": name_hash(t.get("name"))} for t in tl or []] \
+                    tools = [{k: t.get(k) for k in ("tool_type", "name", "display_name") if k in t} for t in tl or []] \
                         if e3 is None else None
-                out.append(record("workspace", kind, xid if _UUID_RE.fullmatch(str(xid or "")) else name_ref(xid),
-                                  kind + "s", "configuration", attrs={
-                    "display_name_hash": name_hash(x.get("display_name")), "state": x.get("state") or x.get("status"),
-                    "endpoint": name_ref(x.get("endpoint_name")), "tools": tools,
+                out.append(record("workspace", kind, x.get("name") or xid, kind + "s", "configuration", attrs={
+                    "display_name": x.get("display_name"), "state": x.get("state") or x.get("status"),
+                    "endpoint": x.get("endpoint_name"), "tools": tools,
                     "acl": acl_summary(acl) if e2 is None else None,
                     "acl_state": "observed" if e2 is None else error_state(e2)}))
         return out, f"{sum(1 for r in out if r['object_id'])} Knowledge Assistant / supervisor agent(s)"
@@ -990,7 +933,7 @@ class WorkspaceInventory:
                               explicit=st, effective=st if st else None,
                               inheritance="set_here" if st else None,
                               state="observed" if "statement_timeout" in wh else "not_exposed",
-                              attrs={"name_hash": name_hash(wh.get("name")), "auto_stop_mins": wh.get("auto_stop_mins"),
+                              attrs={"name": wh.get("name"), "auto_stop_mins": wh.get("auto_stop_mins"),
                                      "serverless": wh.get("enable_serverless_compute"),
                                      "type": wh.get("warehouse_type"), "size": wh.get("cluster_size"),
                                      "max_clusters": wh.get("max_num_clusters"),
@@ -1064,7 +1007,8 @@ def network_modes(policy: dict | None) -> dict:
                                                                      "cross_workspace_access") if k in x} or None
     return {"egress_restriction": eg.get("restriction_mode"),
             "egress_enforcement": (eg.get("policy_enforcement") or {}).get("enforcement_mode"),
-            "egress_internet_destinations": len(eg.get("allowed_internet_destinations") or []) if eg else None,
+            "egress_internet_destinations": [d.get("destination") for d in eg.get("allowed_internet_destinations")
+                                             or []][:50] if eg else None,
             "egress_storage_destinations": len(eg.get("allowed_storage_destinations") or []) if eg else None,
             "ingress": ing(p.get("ingress")) if "ingress" in p else None,
             "ingress_dry_run": ing(p.get("ingress_dry_run")) if "ingress_dry_run" in p else None}
@@ -1191,7 +1135,7 @@ class AccountInventory:
                 alerts = b.get("alert_configurations") or []
                 acts = [str(x.get("action_type") or "") for a in alerts for x in a.get("action_configurations") or []]
                 out.append(record("account", "budget", b.get("budget_configuration_id"), "budgets",
-                                  name_hash(b.get("display_name")), attrs={
+                                  b.get("display_name"), attrs={
                                       "targets_this_workspace": True, "alerts_configured": bool(alerts),
                                       "blocking_actions_configured": any(
                                           k in t for t in acts for k in ("BLOCK", "STOP", "DISABLE", "ENFORCE")),
@@ -1206,7 +1150,7 @@ class AccountInventory:
                               state="observed" if bp else "empty"))
             for p in mine[:cap]:
                 out.append(record("account", "budget_policy", p.get("policy_id"), "budget-policies",
-                                  name_hash(p.get("policy_name")), attrs={"bound_workspaces": len(p.get("binding_workspace_ids")
+                                  p.get("policy_name"), attrs={"bound_workspaces": len(p.get("binding_workspace_ids")
                                                                                        or [])}))
         return out, "budgets and budget policies of this workspace"
 

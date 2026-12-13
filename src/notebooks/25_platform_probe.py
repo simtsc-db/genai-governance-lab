@@ -54,6 +54,8 @@ RUN = suite_run_id(dbutils)
 SAMPLE = synthetic_sentence()
 from databricks.sdk import WorkspaceClient
 w = WorkspaceClient()
+from checks import load_person_names
+print("personal-name redaction:", load_person_names(lambda p, q: w.api_client.do("GET", p, query=q)))
 SEALED = sealed_table_ids(dbutils)
 rec = Recorder(spark, C, S, persona="admin", run_id=RUN, ids=SEALED, workspace=w)
 status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
