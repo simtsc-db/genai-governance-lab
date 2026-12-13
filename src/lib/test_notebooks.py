@@ -35,8 +35,8 @@ def _state(target, catalog="cat", prefix="pfx", own_wh=None, jobs=None):
     return json.dumps({"state": st})
 
 
-def _job(jid, target, catalog="cat", prefix="pfx", wh="wh1", mode=None):
-    root = R.bundle_root(USER, target)
+def _job(jid, target, catalog="cat", prefix="pfx", wh="wh1", mode=None, user=USER):
+    root = R.bundle_root(user, target)
     return NS(job_id=int(jid), settings=NS(
         deployment=NS(kind="BUNDLE", metadata_file_path=f"{root}/state/metadata.json"),
         tasks=[NS(task_key="settings", notebook_task=NS(
@@ -51,6 +51,7 @@ class World:
     def __init__(self):
         self.files, self.jobs, self.widgets, self.created = {}, {}, {}, []
         self.account_rows, self.config_account = None, ""
+        self.deleted = []
 
     def deploy(self, target, catalog="cat", prefix="pfx", wh="wh1", own=False, mode=None):
         root = R.bundle_root(USER, target)
@@ -58,6 +59,16 @@ class World:
         self.files[f"{root}/state/metadata.json"] = json.dumps({"config": {"bundle": {"target": target}}})
         jid = "11" if target == "audit" else "21"
         self.jobs[jid] = _job(jid, target, catalog, prefix, wh, mode)
+        return root
+
+    def deploy_other(self, user, target, catalog="cat", prefix="pfx", jid="77"):
+        """Another user's deployment with the same catalog, prefix and job name (its own bundle root)."""
+        root = R.bundle_root(user, target)
+        self.files[f"{root}/state/resources.json"] = json.dumps({"state": {
+            "resources.jobs.lab_audit": {"__id__": jid},
+            "resources.schemas.lab": {"__id__": f"{catalog}.{prefix}_genai_{target}"}}})
+        self.files[f"{root}/state/metadata.json"] = json.dumps({"config": {"bundle": {"target": target}}})
+        self.jobs[jid] = _job(jid, target, catalog, prefix, user=user)
         return root
 
     def read(self, path):
@@ -80,7 +91,8 @@ class World:
                                "_audit"]
         return NS(config=NS(host="https://x", account_id=self.config_account), get_workspace_id=lambda: 42,
                   current_user=NS(me=lambda: NS(user_name=USER, groups=[NS(display="admins")])),
-                  jobs=NS(get=get, list=lst),
+                  jobs=NS(get=get, list=lst, delete=lambda job_id: (self.deleted.append(job_id),
+                                                                     self.jobs.pop(str(job_id), None))),
                   warehouses=NS(get=lambda i: NS(name="lab wh", enable_serverless_compute=True, cluster_size="2X-Small",
                                                  state=NS(value="STOPPED"), warehouse_type=NS(value="PRO"))))
 
@@ -500,3 +512,118 @@ def test_nb_docs_describe_the_step_notebooks():
     for doc in (readme, setup):
         assert "UNINSTALL" in doc and "EVIDENCE" in doc and "CONFIRM = True" in doc
         assert "action=" not in doc and "confirm=yes" not in doc and "confirm` widget" not in doc
+
+
+# ---------------------------------------------------------------------------------------------- bound deployment root
+OTHER = "another-user"
+
+
+def test_nb_partial_state_never_selects_another_users_deployment():
+    """The review's reproduction: this user's state references a deleted audit job, another user has a matching
+    deployment (same catalog, prefix, job name). UNINSTALL must stop; nothing of the other root is listed or deleted."""
+    w = World()
+    mine = w.deploy("audit")
+    w.jobs.pop("11")                                         # this user's audit job is gone (partial state)
+    other = w.deploy_other(OTHER, "audit")
+    msg = _stops(lambda: _detect(w, purpose="uninstall"))
+    assert other in msg and mine in msg and "manual review" in msg and not w.deleted
+    # the runner on its own, bound to this user's root: plan, apply, preflight and evidence all stop
+    cfg = R.parse_config({"action": "uninstall", "target": "audit", "catalog": "cat", "prefix": "pfx"})
+    r = R.Runner(w.client(), None, cfg, log=lambda *a: None, read_text=w.read_text, tables=NS(), sql=NS(),
+                 bound_root=mine)
+    for act in (lambda: r.teardown(apply=False), lambda: r.uninstall(), lambda: r.deployment()):
+        assert other in raises(act) and not w.deleted
+    assert r._dep is None                                   # never even cached
+    # the shell default (no recorded root) is this user's own bundle root: the same refusal
+    r2 = R.Runner(w.client(), None, cfg, log=lambda *a: None, read_text=w.read_text, tables=NS(), sql=NS())
+    assert r2.bound_root() == mine and other in raises(r2.deployment) and not w.deleted
+    # before the fix the workspace-wide search chose it; it still exists there, unbound:
+    assert R.find_deployment(w.client(), cfg, w.read_text, other).root == other
+
+
+def test_nb_teardown_refuses_resources_of_another_root():
+    w = World()
+    mine = w.deploy("audit")
+    w.deploy_other(OTHER, "audit")
+    w.jobs.pop("77")                                        # only this user's deployment is discoverable
+    cfg = R.parse_config({"action": "uninstall", "target": "audit", "catalog": "cat", "prefix": "pfx"})
+    r = R.Runner(w.client(), None, cfg, log=lambda *a: None, read_text=w.read_text, tables=NS(), sql=NS(),
+                 bound_root=mine)
+    assert r.deployment().root == mine
+    w.jobs["77"] = _job("77", "audit", user=OTHER)          # a job of the other root slipped into the list
+    assert "refusing to delete job 77" in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
+    w.jobs["78"] = NS(job_id=78, settings=NS(deployment=None, tasks=[]))      # not a bundle job at all
+    assert "not a bundle job" in raises(lambda: r._destroy("job", "78", {}, None)) and not w.deleted
+    assert "not the deployment root" in raises(lambda: r._destroy("bundle_folder", R.bundle_root(OTHER, "audit"),
+                                                                   {}, None))
+    r._destroy("job", "11", {}, None)                       # its own job: deleted
+    assert w.deleted == [11]
+
+
+def _resume_runner(foreign_job=False):
+    r, w, *_ = make(action="uninstall")
+    dep = r._dep
+    r._dep = None
+    jobs = {}
+    if foreign_job:                                          # another root's deployment matches by name and schema
+        other = R.bundle_root(OTHER, "lab")
+        jobs["9"] = NS(job_id=9, settings=NS(deployment=NS(kind="BUNDLE", metadata_file_path=other +
+                                                           "/state/metadata.json"), tasks=[], parameters=[]))
+        r.read_text = lambda p: json.dumps({"state": {"resources.jobs.lab_audit": {"__id__": "9"},
+                                                      "resources.schemas.lab": {"__id__": r.cfg.full_schema}}}) \
+            if p == other + "/state/resources.json" else (_ for _ in ()).throw(FileNotFoundError(p))
+    w.jobs = NS(list=lambda name=None: [NS(job_id=int(k)) for k in jobs], get=lambda j: jobs[str(j)])
+    r._newer_generation = lambda cp: None
+    gen = "gen-20260101T000000Z-00000000"
+
+    def cp_for(root):
+        d = {**dep.as_dict(), "root": root}
+        return {"deployment": d, "generation": gen, "complete": False,
+                "binding": R.make_binding(r.account_id(), "42", d["target"], root, r.cfg, dep.mode)}
+    return r, cp_for
+
+
+def test_nb_checkpoint_recovery_is_bound_to_the_root():
+    # a matching deployment at another root: Stop, so checkpoint recovery never starts
+    r, cp_for = _resume_runner(foreign_job=True)
+    r.home_checkpoints = lambda: (_ for _ in ()).throw(AssertionError("checkpoint recovery must not start"))
+    msg = raises(lambda: r._teardown_context(apply=True))
+    assert R.bundle_root(OTHER, "lab") in msg and "manual review" in msg and r._dep is None
+    # no deployment anywhere, only a checkpoint of another root: not resumed
+    r, cp_for = _resume_runner()
+    r.home_checkpoints = lambda: [("home/cp-other.json", cp_for(R.bundle_root(OTHER, "lab")))]
+    msg = raises(lambda: r._teardown_context(apply=True))
+    assert "only for other deployment roots" in msg and r._dep is None and not r._resumed
+    # the normal partial uninstall of this root's own deployment still resumes from its checkpoint
+    r, cp_for = _resume_runner()
+    r.home_checkpoints = lambda: [("home/cp-other.json", cp_for(R.bundle_root(OTHER, "lab"))),
+                                  ("home/cp-mine.json", cp_for(ROOT))]
+    dep, cp, gen = r._teardown_context(apply=True)
+    assert dep.root == ROOT and r._resumed and gen == cp["generation"] and r.deployment().root == ROOT
+
+
+def test_nb_partial_own_deployment_uninstall_still_detects():
+    w = World()
+    mine = w.deploy("audit")
+    w.jobs.pop("11")                                        # interrupted uninstall, no other deployment anywhere
+    lab, out = _detect(w, purpose="uninstall")
+    assert lab.bound_root() == mine and "uninstall removes what is left" in out and not w.deleted
+    assert isinstance(_raises_any(lab.deployment), R.NoDeployment)   # only a checkpoint of this root may resume
+
+
+def _raises_any(fn):
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        return e
+    raise AssertionError("expected an exception")
+
+
+def test_nb_shell_records_and_binds_the_install_root():
+    import lab_cli as CLI
+    src = open(os.path.join(REPO, "src", "lib", "lab_cli.py")).read()
+    assert 's["root"] = bundle_root(me.user_name, target)' in src
+    assert src.count("bound_root=") == 3 and 'bound_root=s.get("root") or None' in src
+    args = CLI.parse_args(["run"])
+    assert CLI.merged_settings(args, {"catalog": "c", "root": "/Workspace/Users/u/.bundle/x/lab"})["root"] == \
+        "/Workspace/Users/u/.bundle/x/lab"

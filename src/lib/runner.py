@@ -21,6 +21,9 @@ Git folder: the notebooks (RUN, UNINSTALL, EVIDENCE; helpers in notebook_steps.p
 or warehouse setting: detect_deployments() reads them from this bundle's deployment(s) by the current user
 (/Workspace/Users/<me>/.bundle/genai-governance-lab/<target>: the bundle state plus the deployed audit job) and
 git_folder_mismatches() cross-checks them against the Git folder's databricks.yml.
+Every Runner is bound to ONE deployment root (bound_root: the notebook's detected root; the shell: the root ./lab
+install recorded, else this user's default bundle root). find_deployment only confirms a deployment at that root; a
+deployment, checkpoint, job or bundle folder of any other root is never chosen or removed (Stop, manual review).
 
 Two bundle targets, each with a fixed suite (no mode setting): `audit` (read-only checks, results schema, one job)
 and `lab` (sandbox + personas + every test). Settings: catalog, prefix, the SQL warehouse (the required bundle variable
@@ -370,8 +373,29 @@ def _kind(dep) -> str:
     return str(getattr(k, "value", k) or "")
 
 
-def find_deployment(w, cfg: Config, read_text) -> Deployment:
-    """The single bundle deployment of this lab for cfg (catalog.schema, resource_prefix)."""
+def same_root(a: str | None, b: str | None) -> bool:
+    """Two deployment roots are the same folder (with or without the /Workspace prefix, trailing slash ignored)."""
+    return bool(a) and bool(b) and ws_path(str(a)).rstrip("/") == ws_path(str(b)).rstrip("/")
+
+
+def job_root(job) -> str | None:
+    """The deployment root a bundle-deployed job belongs to (<root>/state/metadata.json in its deployment metadata),
+    None if it wasn't deployed by a bundle."""
+    dep = getattr(getattr(job, "settings", None), "deployment", None)
+    path = getattr(dep, "metadata_file_path", None)
+    if _kind(dep) != "BUNDLE" or not path:
+        return None
+    return posixpath.dirname(posixpath.dirname(str(path)))
+
+
+def find_deployment(w, cfg: Config, read_text, root: str) -> Deployment:
+    """The bundle deployment of this lab for cfg (catalog.schema, resource_prefix) AT `root`, the deployment root
+    the caller is bound to (the Git-folder notebooks: the detected one; the shell: the one ./lab install recorded,
+    else this user's default bundle root). The workspace-wide search by job name only confirms: a deployment at any
+    other root is never chosen. If one exists and none at `root`, Stop (manual review), not NoDeployment, so no
+    checkpoint recovery can start from it either."""
+    if not root:
+        raise Stop("no deployment root to bind to: manual review")
     audit = lab_names(cfg.resource_prefix)["jobs"]["lab_audit"]
     matches, notes = [], []
     for j in w.jobs.list(name=audit):
@@ -405,8 +429,15 @@ def find_deployment(w, cfg: Config, read_text) -> Deployment:
                                   source_root=source_root_of(nb.notebook_path if nb else None),
                                   audit_mode=suite_mode_of((nb.base_parameters or {}).get("mode") if nb else None),
                                   warehouse_id=wh, **st))
+    foreign = [m for m in matches if not same_root(m.root, root)]
+    matches = [m for m in matches if same_root(m.root, root)]
+    if foreign:
+        raise Stop(f"a deployment of {cfg.full_schema} / prefix {cfg.resource_prefix} exists at "
+                   + ", ".join(m.root for m in foreign) + f", not at the deployment root this run is bound to ({root})"
+                   + (" (which has one too)" if matches else " (which has none)") + ". Nothing there is used or "
+                   "removed: manual review (remove the stale one, or use another prefix).")
     if not matches:
-        raise NoDeployment(f"No installed {cfg.target} target of the lab found for {cfg.full_schema} with prefix "
+        raise NoDeployment(f"No installed {cfg.target} target of the lab found at {root} for {cfg.full_schema} with prefix "
                    f"'{cfg.prefix}' (looked for the job '{audit}'). Install it first: ./lab install {cfg.target} "
                    f"(shell), or Deploy the {cfg.target} target from the Git folder (docs/workspace-setup.md), with "
                    "the same catalog and prefix."
@@ -1951,8 +1982,10 @@ class Runner:
     API). confirm: callable(text) -> bool (shell prompt); None = the `confirm` setting (notebook widget)."""
 
     def __init__(self, w, spark=None, cfg: Config = None, log=print, display=None, read_text=None, write_text=None,
-                 sleep=time.sleep, tables=None, list_dir=None, sql=None, confirm=None, docs_dir=None):
+                 sleep=time.sleep, tables=None, list_dir=None, sql=None, confirm=None, docs_dir=None,
+                 bound_root=None):
         self.w, self.spark, self.cfg, self.log = w, spark, cfg, log
+        self._bound_root = bound_root      # None: this user's default bundle root for the target (bundle_root)
         self.display = display or self._print_rows
         # Synchronous Workspace API, not the /Workspace FUSE mount: FUSE writes are flushed asynchronously, so a
         # checkpoint written just before its folder is deleted can be lost or recreate the folder (seen live).
@@ -2037,9 +2070,20 @@ class Runner:
             raise Stop(f"{self.me.user_name} is not a workspace admin (not in the 'admins' group). Every identity and "
                        "run_as step needs it: ask a workspace admin to run the lab, or to add you (checklist item 4).")
 
+    def bound_root(self) -> str:
+        """The one deployment root every action of this runner is bound to: given (the notebook's detected root, the
+        root ./lab install recorded) or this user's default bundle root for the target (databricks.yml sets no
+        root_path)."""
+        if not self._bound_root:
+            self._bound_root = bundle_root(self.me.user_name, self.cfg.target)
+        return self._bound_root
+
     def deployment(self) -> Deployment:
         if self._dep is None:
-            self._dep = find_deployment(self.w, self.cfg, self.read_text)
+            self._dep = find_deployment(self.w, self.cfg, self.read_text, self.bound_root())
+        if not same_root(self._dep.root, self.bound_root()):    # every time, also for a cached / resumed one
+            raise Stop(f"the deployment at {self._dep.root} is not the one this run is bound to "
+                       f"({self.bound_root()}): nothing is used or removed there (manual review)")
         check_target(self.cfg, self._dep)          # every time, also for a cached deployment
         return self._dep
 
@@ -3633,7 +3677,13 @@ class Runner:
         try:
             dep = self.deployment()
         except NoDeployment:
-            open_cps = [(p, cp) for p, cp in self.home_checkpoints() if not cp.get("complete")]
+            open_all = [(p, cp) for p, cp in self.home_checkpoints() if not cp.get("complete")]
+            open_cps = [(p, cp) for p, cp in open_all
+                        if same_root((cp.get("deployment") or {}).get("root"), self.bound_root())]
+            if not open_cps and open_all:
+                raise Stop("unfinished teardown checkpoints exist only for other deployment roots ("
+                           + ", ".join(f"{p}: {(cp.get('deployment') or {}).get('root')}" for p, cp in open_all)
+                           + f"), not for {self.bound_root()}: none is resumed (manual review)")
             if not open_cps:
                 raise
             if len(open_cps) > 1:
@@ -3641,6 +3691,8 @@ class Runner:
                            + ", ".join(p for p, _ in open_cps) + ". Resolve by hand.")
             path, cp = open_cps[0]
             dep = Deployment(**cp["deployment"])
+            if not same_root(dep.root, self.bound_root()):
+                raise Stop(f"teardown checkpoint {path} is for {dep.root}, not {self.bound_root()}: not used")
             if cp.get("binding") != make_binding(self.account_id(), self.workspace_id(), dep.target, dep.root,
                                                  self.cfg, dep.mode):
                 raise Stop(f"teardown checkpoint {path} belongs to another binding: not used")
@@ -4250,9 +4302,22 @@ class Runner:
             self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
             self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
         elif kind == "job":
+            try:
+                live = self.w.jobs.get(int(rid))
+            except Exception as e:  # noqa: BLE001
+                if is_not_found(e):
+                    return
+                raise Stop(f"couldn't read job {rid}: {first_line(e, 150)}")
+            jr = job_root(live)
+            if not same_root(jr, self.bound_root()) or not same_root(jr, (self._dep or Deployment("", "", "")).root):
+                raise Stop(f"refusing to delete job {rid}: it belongs to deployment root {jr or '(not a bundle job)'}, "
+                           f"not {self.bound_root()} (manual review)")
             self._delete(lambda: self.w.jobs.delete(int(rid)), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
             self._gone(lambda: self.w.jobs.get(int(rid)), f"job {rid}")
         elif kind == "bundle_folder":
+            if not same_root(rid, self.bound_root()):
+                raise Stop(f"refusing to delete {rid}: not the deployment root this run is bound to "
+                           f"({self.bound_root()})")
             root = ws_path(rid)
             home = f"/Users/{self.me.user_name}"
             if root.rstrip("/") in ("", "/Users", home) or len(root.strip("/").split("/")) < 3 or "/.bundle/" not in root:

@@ -33,7 +33,7 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 from checks import lab_names  # noqa: E402
 from runner import (OVERLAY_FILE, TARGETS, WAREHOUSE_CHOICES, WORKFLOW_CONFLICT, ConfigError,  # noqa: E402
-                    NotConfirmed, Runner, Stop, dashboard_title, lab_warehouse_check, lab_warehouse_name,
+                    NotConfirmed, Runner, Stop, bundle_root, dashboard_title, lab_warehouse_check, lab_warehouse_name,
                     parse_config, render_table, rows_csv, tracked_warehouse_choices, warehouse_label)
 
 STATE_DIR = os.path.join(".databricks", "lab")          # gitignored (.databricks/)
@@ -111,7 +111,7 @@ def current_target(root: str) -> str | None:
 def merged_settings(args, saved: dict) -> dict:
     """Command-line values win over saved ones; unknown keys are dropped."""
     out = {k: saved.get(k, "") for k in ("catalog", "prefix", "warehouse_id", "warehouse_mode", "account_id",
-                                         "manual_app_ids", "manual_groups", "profile")}
+                                         "manual_app_ids", "manual_groups", "profile", "root")}
     for k in ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups", "profile"):
         v = getattr(args, k, None)
         if v is not None:
@@ -310,11 +310,14 @@ def install(args, root: str, run=subprocess.run, read=input) -> int:
              if target == "lab" else ""))
     if not confirmer(args)(f"deploy the {target} target as shown above?"):
         raise NotConfirmed("install not confirmed: nothing was deployed or saved")
+    # the deployment root this install deploys to (the default root_path for this user): every later command is bound
+    # to exactly this root and never acts on a deployment found anywhere else
+    s["root"] = bundle_root(me.user_name, target)
     save_settings(root, target, s)
     stale = os.path.join(root, ".databricks", "bundle", target)
     if was_uninstalled and os.path.isdir(stale):
         shutil.rmtree(stale)                         # the cache of a removed deployment: force a full file sync
-    lab = Runner(w, None, config_for("preflight", target, s))
+    lab = Runner(w, None, config_for("preflight", target, s), bound_root=s["root"])
     try:
         before = lab.installed_inventory()            # the deployment record before this deploy (None: first one)
     except Exception:  # noqa: BLE001 - then the seal below can't be bound to this deploy and is skipped
@@ -337,8 +340,8 @@ def install(args, root: str, run=subprocess.run, read=input) -> int:
         print(f"bundle inventory: not sealed; ./lab run shows the inventory and asks before sealing:\n  {e}")
     if mode == "created":
         try:                                          # remember the warehouse the bundle created for this install
-            s["warehouse_id"] = str(Runner(w, None, config_for("preflight", target, {**s, "warehouse_id": ""}))
-                                    .deployment().warehouse_id or "")
+            s["warehouse_id"] = str(Runner(w, None, config_for("preflight", target, {**s, "warehouse_id": ""}),
+                                           bound_root=s["root"]).deployment().warehouse_id or "")
             save_settings(root, target, s)
             print(f"SQL warehouse: created {lab_warehouse_name(cfg.prefix, target)} [{s['warehouse_id']}]")
         except Exception as e:  # noqa: BLE001 - ./lab run reads the deployed warehouse anyway
@@ -360,7 +363,9 @@ def main(argv: list, root: str = ROOT) -> int:
             raise Stop(f"no saved settings for the {target} target: ./lab install {target}")
         cfg = config_for(args.command if not (args.command == "uninstall" and args.plan) else "uninstall-plan",
                          target, s)
-        r = Runner(workspace_client(s.get("profile") or None), None, cfg, confirm=confirmer(args))
+        # bound to the root ./lab install recorded (settings of an earlier version: this user's default bundle root)
+        r = Runner(workspace_client(s.get("profile") or None), None, cfg, confirm=confirmer(args),
+                   bound_root=s.get("root") or None)
         if args.command == "preflight":
             r.preflight()
         elif args.command == "run":

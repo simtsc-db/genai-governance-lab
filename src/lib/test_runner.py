@@ -127,7 +127,7 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
             return json.dumps({"state": {}})
         return fs.read(path)
     r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=read, write_text=fs.write,
-                 sleep=lambda s: None, tables=tables, list_dir=fs.list)
+                 sleep=lambda s: None, tables=tables, list_dir=fs.list, bound_root=ROOT)
     # run-time discovery and the parts of `run` that talk to other services (tested separately)
     r._wh, r._endpoints = ("w1", "test warehouse"), {}
     r._trusted, r._owner_refusal = {"someone"}, None   # catalog owner verified (tested in test_simple_install)
@@ -196,7 +196,8 @@ def test_r1_delete_error_needs_structured_proof_of_absence():
     def get(job_id):
         if gone["state"]:
             raise type("ResourceDoesNotExist", (Exception,), {})("no job")
-        return NS(job_id=job_id)
+        return NS(job_id=job_id, settings=NS(deployment=NS(kind="BUNDLE",
+                                                           metadata_file_path=ROOT + "/state/metadata.json")))
     w.jobs = NS(delete=lambda job_id: (_ for _ in ()).throw(InvalidParameterValue(f"Job {job_id} does not exist.")),
                 get=get)
     msg = raises(lambda: r._destroy("job", "5", {}, None))          # delete failed AND the job is still there

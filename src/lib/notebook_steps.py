@@ -20,7 +20,7 @@ import json
 import os
 
 from checks import first_line, is_not_found
-from runner import (NO_CHOICE, TARGETS, Ambiguous, NotConfirmed, Runner, Stop, choose_deployment,  # noqa: F401
+from runner import (NO_CHOICE, TARGETS, Ambiguous, NoDeployment, NotConfirmed, Runner, Stop, choose_deployment,  # noqa: F401
                     detect_deployments, git_folder_mismatches, git_folder_settings, infer_account_id,
                     parse_config)
 
@@ -127,14 +127,18 @@ def detect(dbutils, spark, display, root: str, purpose: str, w=None, log=print, 
             manual[k] = _widget(dbutils, k, lambda k=k: dbutils.widgets.text(k, "", f"optional: {k}"))
     cfg = parse_config({"action": PURPOSES[purpose], "target": f.target, "catalog": f.catalog, "prefix": f.prefix,
                         "warehouse_id": f.warehouse_id, "account_id": acc, **manual})
-    lab = runner_cls(w, spark, cfg, log=log, display=_table(display), docs_dir=os.path.join(root, "docs"))
+    # bound to the detected root: the runner never uses or removes a deployment found at any other root
+    lab = runner_cls(w, spark, cfg, log=log, display=_table(display), docs_dir=os.path.join(root, "docs"),
+                     bound_root=f.root)
     lab.found = f
     wh = f.warehouse_id or "(unknown)"
-    if not f.problem:
-        dep = lab.deployment()
-        if dep.root.rstrip("/") != f.root.rstrip("/"):
-            raise Stop(f"the audit job of prefix {f.prefix} belongs to the deployment at {dep.root}, not {f.root}: "
-                       "remove the stale one first")
+    if f.problem:
+        try:                                # a partly removed deployment: only a checkpoint of THIS root may resume
+            lab.deployment()
+        except NoDeployment:
+            pass
+    else:
+        lab.deployment()
         lab.warehouse()
         wh = f"{lab._wh[1]} [{lab._wh[0]}]"
     src = f.source_root or "(unknown)"

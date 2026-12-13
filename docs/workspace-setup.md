@@ -178,6 +178,10 @@ job's `warehouse_id`; the lab's own warehouse if the bundle state has one), and 
   folder (or undo the edit). UNINSTALL says so and removes the deployment as it was deployed.
 * **an inconsistent deployment** (for example its audit job is gone after an interrupted uninstall): RUN and EVIDENCE
   stop; UNINSTALL removes what is left.
+* **one deployment root only**: every cell is bound to the detected bundle folder (the shell: to the one `./lab
+  install` recorded, else your default bundle folder). A deployment, job, checkpoint or bundle folder belonging to any
+  other root (for example another user's deployment with the same catalog and prefix) is never used or removed: the
+  notebook or command stops for manual review.
 * **`lab` target, account ID**: taken from the workspace client configuration, else from the identity store record of
   an earlier run of this deployment, else from `system.access.workspaces_latest` (if you can read it). Only if all
   three fail does an `account_id` widget appear (Account console: your profile menu, top right, shows the account ID).
