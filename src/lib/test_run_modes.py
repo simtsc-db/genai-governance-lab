@@ -365,3 +365,61 @@ def test_rm_runner_tables_records_the_store_drop_in_the_checkpoint():
     src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
     td = src.split("    def teardown(self, apply: bool)", 1)[1].split("\n    def ", 1)[0]
     assert 'bool((cp or {}).get("identity_store_dropped"))' in td and "store_dropped_in_progress(" in td
+
+
+def _left_case():
+    """The live state after the leave-behind: the inference table and the lab schema left for manual review."""
+    from test_runner import NotFound
+    r, w, tables, fs, _ = make(action="uninstall")
+    full = r.inference_table_full()
+    tables.t[full] = {"rows": [], "props": {}, "id": "inf-1", "owner": "x"}
+    state = {"schema": True}
+    w.schemas = NS(get=lambda rid: NS(full_name=rid) if state["schema"] else (_ for _ in ()).throw(NotFound(rid)))
+    sqls = []
+
+    def run_sql(q_, **k):
+        sqls.append(q_)
+        if q_.startswith("DROP SCHEMA"):
+            state["schema"] = False
+    r.sql = NS(run=run_sql)
+    cp = {"deployment": r._dep.as_dict(),
+          "left_for_manual_review": [["tables", "inference_table", full], ["schemas", "lab", "cat.lab_s"]],
+          "left_reasons": {full: "no table ID recorded", "cat.lab_s": "holds table labrm_chat_payload"}}
+    return r, w, tables, cp, sqls, full, state
+
+
+def test_rm_manual_review_resolved_by_hand_is_cleared_on_resume():
+    """The review's reproduction: the owner drops the unprovable inference table by hand and runs uninstall again.
+    The live re-check clears that entry; the schema is then empty, dropped and verified gone, which clears its
+    entry; nothing is left, so the deployment folder is no longer kept."""
+    r, w, tables, cp, sqls, full, state = _left_case()
+    tables.t.pop(full)                                             # dropped by hand
+    assert r.recheck_manual_review(cp) is True
+    assert cp["left_for_manual_review"] == [["schemas", "lab", "cat.lab_s"]]   # the schema still exists: kept
+    r.schema_inventory = lambda rid: {}
+    assert r._destroy("schema", "cat.lab_s", cp, None) is None and sqls == ["DROP SCHEMA `cat`.`lab_s`"]
+    assert cp["left_for_manual_review"] == [] and cp["left_reasons"] == {}
+    how = {x["id"]: x["how"] for x in cp["manual_review_resolved"]}
+    assert how == {full: "live re-check on resume: structured not-found",
+                   "cat.lab_s": "dropped by this uninstall once empty (verified gone)"}
+    # no longer blocked: the folder step goes past the manual-review check into the folder's own proofs (the
+    # fixture's path is a notebook, so those stop it here)
+    msg = raises(lambda: r._destroy("bundle_folder", r.bound_root(), cp, None))
+    assert "not the bundle's own folder" in msg and "manual review" not in msg
+    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
+    td = src.split("    def teardown(self, apply: bool)", 1)[1].split("\n    def ", 1)[0]
+    assert "if resumed_cp and cp.get(\"left_for_manual_review\") and self.recheck_manual_review(cp):" in td
+
+
+def test_rm_manual_review_still_present_or_unreadable_stays_blocked():
+    from test_runner import PermissionDenied
+    r, w, tables, cp, sqls, full, state = _left_case()
+    assert r.recheck_manual_review(cp) is False and len(cp["left_for_manual_review"]) == 2      # still present
+    r.schema_inventory = lambda rid: {"table": [full.rsplit(".", 1)[-1]]}
+    assert r._destroy("schema", "cat.lab_s", cp, None) == R.LEFT and not sqls                  # still held
+    assert r._destroy("bundle_folder", r.bound_root(), cp, None) == R.LEFT                     # folder kept
+    w.tables = NS(get=lambda full_: (_ for _ in ()).throw(PermissionDenied("denied")))         # unreadable
+    tables.t.pop(full)
+    assert r.live_presence("tables", full) == "unknown" and r.recheck_manual_review(cp) is False
+    assert ["tables", "inference_table", full] in cp["left_for_manual_review"] and "manual_review_resolved" not in cp
+    assert r.live_presence("vector_indexes", "x") == "unknown"                 # a kind it can't read: kept

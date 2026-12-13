@@ -4406,6 +4406,7 @@ class Runner:
         if dep.mode == "demo" and gen and not self._resumed:
             self.seal_inference_table(dep)        # first seen now (it appears asynchronously): before the copy below
         gen_rec = self.generation_record(dep) or {}
+        resumed_cp = cp is not None                # a checkpoint of an earlier attempt of this uninstall
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": without_unproven(self.bundle_resources(dep, gen_rec), left, dep),
                     "bundle_inventory": gen_rec.get("bundle_inventory"),
@@ -4418,6 +4419,8 @@ class Runner:
             cp["inference_table"] = gen_rec["inference_table"]     # recorded since this uninstall first started
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
+        if resumed_cp and cp.get("left_for_manual_review") and self.recheck_manual_review(cp):
+            self.save_checkpoint(cp, dep)          # resolved entries cleared, each with its live re-check recorded
         phases = cp["phases"]
         # 1. export (a verified checkpoint export is reused: the results tables may already be gone). A deployment
         #    generation that never ran a suite (neither results table exists) has nothing to export; anything else
@@ -4938,6 +4941,50 @@ class Runner:
         if inference:
             self._drop_inference_table(cp, inference)
 
+    def live_presence(self, kind: str, rid: str) -> str:
+        """'gone' (structured not-found), 'present', or 'unknown' (unreadable, or a kind this can't read) for an
+        entry left for manual review. Only 'gone' ever resolves an entry."""
+        get = {"tables": lambda: self.w.tables.get(rid), "schemas": lambda: self.w.schemas.get(rid),
+               "jobs": lambda: self.w.jobs.get(int(rid)),
+               "model_services": lambda: self.api("GET", f"{UC}/model-services/{rid}"),
+               "dashboards": lambda: self.w.lakeview.get(rid),
+               "sql_warehouses": lambda: self.w.warehouses.get(rid)}.get(kind)
+        if get is None:
+            return "unknown"
+        try:
+            live = get()
+        except Exception as e:  # noqa: BLE001
+            return "gone" if is_not_found(e) else "unknown"
+        if kind == "dashboards" and str(_v(getattr(live, "lifecycle_state", "")) or "") == "TRASHED":
+            return "gone"
+        return "present"
+
+    def resolve_manual_review(self, cp: dict, kind: str, rid: str, how: str):
+        """Remove the entry (kind, rid) from what is left for manual review, recording how it was resolved."""
+        left = cp.get("left_for_manual_review") or []
+        keep = [x for x in left if not (x[0] == kind and str(x[2]) == str(rid))]
+        if len(keep) == len(left):
+            return
+        cp["left_for_manual_review"] = keep
+        (cp.get("left_reasons") or {}).pop(str(rid), None)
+        cp.setdefault("manual_review_resolved", []).append({"kind": kind, "id": str(rid), "how": how,
+                                                            "at": str(now())})
+        self.log(f"manual review resolved: {kind} {rid} ({how})")
+
+    def recheck_manual_review(self, cp: dict) -> bool:
+        """On resume: re-check every entry left for manual review against the live workspace. A structured not-found
+        resolves it (cleared, recorded in the checkpoint); still present or unreadable keeps it. True if any was
+        resolved. An entry is never cleared without this live check (or the verified drop in _destroy_schema)."""
+        resolved = False
+        for kind, _, rid in [tuple(x) for x in cp.get("left_for_manual_review") or []]:
+            state = self.live_presence(kind, str(rid))
+            if state == "gone":
+                self.resolve_manual_review(cp, kind, rid, "live re-check on resume: structured not-found")
+                resolved = True
+            else:
+                self.log(f"still left for manual review: {kind} {rid} ({state})")
+        return resolved
+
     def leave_for_manual_review(self, cp: dict, kind: str, key: str, rid: str, why: str):
         """Record in the checkpoint that `rid` is left for manual review (never changed), with the reason; the
         deployment folder is then kept, and uninstall ends listing it."""
@@ -4997,6 +5044,8 @@ class Runner:
         c, s = rid.split(".")
         self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
         self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
+        # left for manual review earlier (it held a kept table, since resolved): this verified drop resolves it
+        self.resolve_manual_review(cp, "schemas", rid, "dropped by this uninstall once empty (verified gone)")
 
     def _destroy_job(self, rid, cp: dict, st: IdentityStore | None):
         """A job of the sealed inventory, bundle-deployed from the bound root (own_job / job_write)."""
