@@ -123,9 +123,9 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
                notebook_path=f"{ROOT}/files/src/notebooks/nb_{jid}", base_parameters={}))]))))
     fs = fs or FakeFS()
 
-    def read(path):                     # the bundle state: an empty one unless a test wrote its own
+    def read(path):                     # the bundle state: the fixture deployment's, unless a test wrote its own
         if path == ROOT + "/state/resources.json" and path not in fs.files:
-            return json.dumps({"state": {}})
+            return json.dumps(state_of(r._dep))
         return fs.read(path)
     r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=read, write_text=fs.write,
                  sleep=lambda s: None, tables=tables, list_dir=fs.list, bound_root=ROOT)
@@ -144,7 +144,43 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
                           schemas={"lab": "cat.lab_s", "lab_tools": "cat.lab_s_tools"},
                           model_services={"lab_chat": "cat.lab_s.labtest_chat"}, source_root=ROOT + "/files",
                           audit_mode="demo", warehouse_id="w1")
+    seal_fixture(r)
     return r, w, tables, fs, calls
+
+
+def state_of(dep) -> dict:
+    """state/resources.json (direct engine) recording exactly the deployment's resources."""
+    st = {}
+    for kind in R.INVENTORY_KINDS:
+        for k, v in sorted((getattr(dep, kind, None) or {}).items()) if dep else ():
+            st[f"resources.{kind}.{k}"] = {"__id__": v}
+    return {"state": st}
+
+
+def fixture_inventory(dep) -> dict:
+    """A sealed inventory (every kind) proving exactly the fixture deployment's resources."""
+    inv = {"deployment_id": "fixture", "seq": 1, "objects": {}, "dirs": [], "kinds": list(R.INVENTORY_KINDS)}
+    inv.update({k: dict(getattr(dep, k)) for k in R.INVENTORY_KINDS if getattr(dep, k, None)})
+    inv["sha256"] = R.inventory_sha(inv)
+    return inv
+
+
+def seal_fixture(r):
+    """Tests of other features don't build a sealed generation record: when the runner's own sealed inventory is
+    absent or doesn't cover every kind (a hand-made one), the fixture seal of the current deployment proves it. The
+    sealed-proof tests restore the real method (unseal_fixture)."""
+    real = R.Runner.sealed_inventory
+
+    def sealed(dep=None):
+        v = real(r, dep)
+        if v and set(R.covered_kinds(v)) == set(R.INVENTORY_KINDS):
+            return v
+        return fixture_inventory(dep or r._dep)
+    r.sealed_inventory = sealed
+
+
+def unseal_fixture(r):
+    r.sealed_inventory = R.Runner.sealed_inventory.__get__(r)
 
 
 def raises(fn, exc=R.Stop):

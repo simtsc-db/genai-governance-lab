@@ -341,7 +341,9 @@ uninstall still removes those. You still need the Service Principal User role on
      management > Service principals). Afterwards run `uninstall` again: it resumes from the sealed checkpoint in
      your home folder (also when the identity store and the deployment folder are already gone; the receipts are
      kept in that checkpoint, verified by its checksum), confirms each one is gone (structured 404) and completes;
-  4. removes this deployment's own bundle resources, as recorded in its bundle state and generation record: model service,
+  4. removes this deployment's own bundle resources, each only if its ID is in the bundle state **and** under the
+     same key in the sealed inventory (raw bundle state alone is never enough; any entry that doesn't match stops
+     the whole uninstall before anything is removed, and the plan already stops): model service,
      the results dashboard (only if its ID is in the bundle state **and** the sealed inventory and it still lives in
      the deployment folder), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
@@ -352,8 +354,11 @@ uninstall still removes those. You still need the Service Principal User role on
      bundle's deployment folder. The folder is never deleted recursively, and where an
      object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
      The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), the
-     IDs of the bundle's dashboard and (choice B) SQL warehouse from its bundle state, its deployment ID and seq, the
-     expected folders and a checksum, kept in the sealed generation record. It is never
+     IDs of every bundle resource from its bundle state (jobs, schemas, model service, dashboard and, choice B, SQL
+     warehouse), its deployment ID and seq, the expected folders and a checksum, kept in the sealed generation
+     record. Every job update, run and delete, the grants and the uninstall are checked against it. An inventory
+     sealed by the previous version covers only the dashboard and warehouse: preflight (`run`) or the uninstall plan
+     then shows the jobs, schemas and model service as additions and seals them only once you confirm. It is never
      sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
      and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
      only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals

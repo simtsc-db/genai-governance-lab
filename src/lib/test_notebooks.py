@@ -14,7 +14,7 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notebook_steps as S  # noqa: E402
 import runner as R  # noqa: E402
-from test_runner import ROOT, NotFound, make, raises  # noqa: E402
+from test_runner import ROOT, NotFound, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 NOTEBOOKS = ("RUN.py", "UNINSTALL.py", "EVIDENCE.py")
@@ -553,11 +553,14 @@ def test_nb_teardown_refuses_resources_of_another_root():
     w.jobs["77"] = _job("77", "audit", user=OTHER)          # a job of the other root slipped into the list
     assert "isn't in the bundle state" in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
     r._dep.jobs["lab_x"] = "78"                             # in this root's state, but not a bundle job at all
+    r._td_sealed = fixture_inventory(r._dep)                # ... and even sealed: the root check decides
     w.jobs["78"] = NS(job_id=78, settings=NS(deployment=None, tasks=[]))
     assert "not a bundle job" in raises(lambda: r._destroy("job", "78", {}, None)) and not w.deleted
     r._dep.jobs["lab_y"] = "77"                             # in this root's state, deployed from the other root
+    r._td_sealed = fixture_inventory(r._dep)
     assert R.bundle_root(OTHER, "audit") in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
     del r._dep.jobs["lab_x"], r._dep.jobs["lab_y"]
+    r._td_sealed = fixture_inventory(r._dep)
     assert "not the deployment root" in raises(lambda: r._destroy("bundle_folder", R.bundle_root(OTHER, "audit"),
                                                                    {}, None))
     r._destroy("job", "11", {}, None)                       # its own job: deleted

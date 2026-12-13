@@ -129,11 +129,22 @@ SETTING_KEYS = [
     ("manual_groups", "", "optional: existing groups clinicians,pii_readers,all_facilities,outsiders"),
 ]
 SETTINGS = ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups")
-# Bundle resources beyond jobs/schemas/model services that the sealed inventory covers: kind -> {resource key: the
-# source file declaring it} (the source-counterpart check). lab_warehouse exists only with warehouse choice B.
+# Every bundle resource kind the sealed inventory covers: kind -> {resource key: the source file declaring it} (the
+# source-counterpart check). Nothing the runner changes or deletes is trusted from the raw bundle state alone: its ID
+# must also be in the SEALED inventory (sealed_key). lab_warehouse exists only with warehouse choice B; the lab-only
+# keys only in the lab target.
+_PERSONA_JOBS = "resources/lab/personas.yml"
 BUNDLE_DECLARED = {"dashboards": {"lab_results": "resources/results.dashboard.yml"},
-                   "sql_warehouses": {"lab_warehouse": "warehouse/lab_created.yml"}}
+                   "sql_warehouses": {"lab_warehouse": "warehouse/lab_created.yml"},
+                   "jobs": {"lab_audit": "resources/lab_audit.job.yml", "lab_setup": "resources/lab/lab_setup.job.yml",
+                            "lab_teardown": "resources/lab/lab_teardown.job.yml",
+                            "lab_evidence": "resources/lab/lab_evidence.job.yml", "lab_collect": _PERSONA_JOBS,
+                            "lab_persona_clinician": _PERSONA_JOBS, "lab_persona_pii_reader": _PERSONA_JOBS,
+                            "lab_persona_outsider": _PERSONA_JOBS},
+                   "schemas": {"lab": "resources/lab.schema.yml", "lab_tools": "resources/lab/schemas.yml"},
+                   "model_services": {"lab_chat": "resources/lab/lab_chat.model_service.yml"}}
 INVENTORY_KINDS = tuple(BUNDLE_DECLARED)
+LEGACY_KINDS = ("dashboards", "sql_warehouses")    # what an inventory sealed by the previous version covers
 WAREHOUSE_CHOICES = {"existing": "warehouse/existing.yml", "created": "warehouse/lab_created.yml"}
 JOB_WRITES = ("update", "reset", "run_now", "delete", "submit")   # Runner.job_write: the only callers of these
 
@@ -469,10 +480,6 @@ def persona_jobs(w, dep: Deployment) -> dict:
 # --------------------------------------------------------------------------------------------
 BUNDLE_NAME = "genai-governance-lab"               # databricks.yml bundle.name
 NO_CHOICE = "none"                                 # the ambiguous-target dropdown's default: nothing chosen yet
-
-
-class ForeignJob(Stop):
-    """A job that is not provably the bound deployment's own (Runner.own_job): never swallowed into a note."""
 
 
 class Ambiguous(Stop):
@@ -1441,16 +1448,76 @@ def inventory_from(doc, resources: dict | None = None) -> dict | None:
            for kind in INVENTORY_KINDS}
     if res["dashboards"]:
         dirs.add("resources")                       # the bundle's resource_path: where it deploys its dashboards
-    inv = {"deployment_id": str(doc.get("id")), "seq": doc.get("seq"), "objects": objects, "dirs": sorted(dirs)}
+    inv = {"deployment_id": str(doc.get("id")), "seq": doc.get("seq"), "objects": objects, "dirs": sorted(dirs),
+           "kinds": list(INVENTORY_KINDS)}
     inv.update({kind: v for kind, v in res.items() if v})
     inv["sha256"] = inventory_sha(inv)
     return inv
+
+
+def covered_kinds(inv: dict | None) -> tuple:
+    """The resource kinds an inventory covers: every kind since this version; an inventory sealed by the previous
+    version (no 'kinds' entry) covers only LEGACY_KINDS."""
+    return tuple((inv or {}).get("kinds") or LEGACY_KINDS)
+
+
+def project_inventory(inv: dict, kinds: tuple) -> dict:
+    """inv restricted to `kinds`, in the previous version's format (no 'kinds' entry), with its checksum."""
+    out = {k: inv[k] for k in ("deployment_id", "seq", "objects", "dirs")}
+    out.update({k: inv[k] for k in kinds if inv.get(k)})
+    out["sha256"] = inventory_sha(out)
+    return out
+
+
+class Unproven(Stop):
+    """Ownership of something the runner would change can't be proven from its sealed records (sealed inventory,
+    sealed IDs, creation receipts): nothing is changed. Never turned into a note."""
+
+
+class ForeignJob(Unproven):
+    """A job that is not provably the bound deployment's own (Runner.own_job): never swallowed into a note."""
+
+
+def sealed_key(kind: str, rid, live: dict, sealed: dict | None) -> str:
+    """Pure: the resource key under which `rid` is BOTH in the live bundle state (live: {key: ID} of that kind) and
+    in the sealed inventory, which must cover the kind and verify against its checksum. Raw bundle state alone is
+    never enough. Else Unproven."""
+    rid = str(rid)
+    if not sealed:
+        raise Unproven(f"{kind} {rid}: no sealed bundle inventory for this deployment yet (run, or the uninstall plan, "
+                       "seals it after you confirm): not changed")
+    if inventory_sha(sealed) != sealed.get("sha256"):
+        raise Unproven(f"{kind} {rid}: the sealed bundle inventory doesn't match its checksum: manual review")
+    if kind not in covered_kinds(sealed):
+        raise Unproven(f"{kind} {rid}: the sealed inventory was sealed by an earlier version and doesn't cover {kind} "
+                       "(run, or the uninstall plan, re-seals it after you confirm): not changed")
+    keys = [k for k, v in (live or {}).items() if str(v) == rid]
+    if len(keys) != 1:
+        raise Unproven(f"{kind} {rid}: not exactly once in the bundle state ({keys or 'absent'}): not changed")
+    if str(((sealed.get(kind) or {}).get(keys[0])) or "") != rid:
+        raise Unproven(f"{kind} {keys[0]} = {rid} in the bundle state is not in the sealed bundle inventory (it has "
+                       f"{(sealed.get(kind) or {}).get(keys[0]) or 'nothing'} for {keys[0]}): not changed (manual review)")
+    return keys[0]
+
+
+def unsealed_entries(dep_state: dict, sealed: dict | None) -> list:
+    """Pure: every bundle-state resource ({kind: {key: ID}}) the sealed inventory doesn't prove ([] = all proven)."""
+    out = []
+    for kind in INVENTORY_KINDS:
+        for key, rid in sorted((dep_state.get(kind) or {}).items()):
+            try:
+                sealed_key(kind, rid, dep_state.get(kind), sealed)
+            except Unproven as e:
+                out.append(str(e))
+    return out
 
 
 def inventory_sha(inv: dict) -> str:
     """sha256 over the inventory; each INVENTORY_KINDS entry is covered whenever it is non-empty (an inventory without
     them keeps the checksum it was sealed with)."""
     body = {k: inv.get(k) for k in ("deployment_id", "seq", "objects", "dirs")}
+    if inv.get("kinds"):                            # absent in an inventory sealed by the previous version
+        body["kinds"] = inv["kinds"]
     body.update({k: inv[k] for k in INVENTORY_KINDS if inv.get(k)})
     return sha256(json.dumps(body, sort_keys=True, default=str))
 
@@ -1487,6 +1554,15 @@ def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
         return ("missing", "the bundle's deployment record (state/deployment.json) is missing or unreadable")
     if not sealed:
         return "unsealed", f"no inventory sealed yet ({len(live['objects'])} recorded objects)"
+    if covered_kinds(sealed) != covered_kinds(live):
+        # sealed by the previous version (dashboards and warehouses only): compare what it covers; the jobs, schemas
+        # and model services still need a seal, confirmed like a first seal (partial_seal)
+        st, detail = inventory_change(sealed, project_inventory(live, covered_kinds(sealed)))
+        if st in ("ok", "seq_only"):
+            missing = [k for k in covered_kinds(live) if k not in covered_kinds(sealed)]
+            return "partial_seal", (f"sealed by an earlier version without {', '.join(missing)}: those are sealed "
+                                    "after confirmation")
+        return st, detail
     if live["sha256"] == sealed["sha256"]:
         return "ok", f"matches the sealed inventory ({len(sealed['objects'])} objects)"
     same_content = live["objects"] == sealed["objects"] and live["dirs"] == sealed["dirs"] and \
@@ -1944,8 +2020,15 @@ class IdentityStore:
         return self._same_generation(self.r.tables.rows(self.full["bindings"], {"binding": self.binding}),
                                      self.full["bindings"])
 
+    def require_verified(self, what: str):
+        """Every write to the store needs a store open() verified (or created) in this run: its creation record and
+        table IDs / markers. Else Unproven, nothing written."""
+        if not self.record:
+            raise Unproven(f"identity store {', '.join(self.full.values())}: not verified by this run; {what} refused")
+
     def add_receipt(self, kind, role, display_name, scim_id, application_id, proof):
         """A new receipt. Receipts are never replaced: a second receipt for the same kind/role/ID is refused."""
+        self.require_verified("receipt")
         if any(r["kind"] == kind and r["role"] == role and r["scim_id"] == str(scim_id) for r in self.receipts()):
             raise Stop(f"a receipt for {kind} {role} {scim_id} already exists: not overwritten")
         self.r.tables.insert(self.full["receipts"], {
@@ -1954,12 +2037,14 @@ class IdentityStore:
             "proof": json.dumps(proof, default=str), "state": "active", "note": "", "updated_at": str(now())})
 
     def set_receipt_state(self, rec: dict, state: str, note: str):
+        self.require_verified("receipt state")
         self.r.tables.update(self.full["receipts"], {"kind": rec["kind"], "role": rec["role"],
                                                      "scim_id": rec["scim_id"], "binding": self.binding},
                              {"state": state, "note": note[:500], "updated_at": str(now())})
 
     def set_binding(self, kind, role, display_name, scim_id, application_id, origin, note=""):
         """Bindings are replaceable (switching to the manual fallback); receipts are not touched."""
+        self.require_verified("binding")
         where = {"kind": kind, "role": role, "binding": self.binding}
         row = {"generation": self.generation, "display_name": display_name, "scim_id": str(scim_id or ""), "application_id": application_id or "",
                "origin": origin, "note": note, "updated_at": str(now())}
@@ -1970,10 +2055,11 @@ class IdentityStore:
 
     def drop(self):
         """Drop both tables (only after every receipt is resolved), verified as this runner's tables first."""
+        self.require_verified("drop")
         for k, f in self.full.items():
             if not self.r.tables.exists(f):
                 continue
-            if self.record and (self.r.table_id(f) != self.record["tables"].get(k)
+            if (self.r.table_id(f) != self.record["tables"].get(k)
                                 or self.r.tables.props(f).get(STORE_PROP) != self.record["store_id"]):
                 raise Stop(f"{f} is not this runner's table: not dropped")
             self.r.tables.drop(f)
@@ -2012,6 +2098,9 @@ class Runner:
         self._endpoints = None
         self._gen = {}                                   # deployment root -> generation ID (verified)
         self._shown = {}                                 # token -> (kind, digest) of reports this runner showed
+        self._td_sealed = None                           # uninstall: the checkpoint's copy of the sealed inventory
+        self._proven_ids = {}                            # (kind, SCIM ID) -> why this run may modify that identity
+        self._steps_ok = False                           # the step log's runner marker was verified this run
         self.names = lab_names(cfg.resource_prefix)
         self.T = f"{q(cfg.catalog)}.{q(cfg.schema)}"
 
@@ -2023,9 +2112,18 @@ class Runner:
 
     def _ws_write(self, path: str, text: str):
         from databricks.sdk.service.workspace import ImportFormat
+        self.require_record_path(path)
         p = ws_path(path)
         self.w.workspace.mkdirs(posixpath.dirname(p))
         self.w.workspace.upload(p, io.BytesIO(text.encode("utf-8")), format=ImportFormat.AUTO, overwrite=True)
+
+    def require_record_path(self, path: str):
+        """The runner writes workspace files only where its own records live: <bound root>/runner/ (generation,
+        identity store record, checkpoint) and the export folder in the caller's home folder."""
+        p = ws_path(path)
+        ok = [ws_path(self.bound_root()).rstrip("/") + f"/{RUNNER_DIR}/", ws_path(self.home_export_dir()).rstrip("/") + "/"]
+        if not any(p.startswith(x) and ".." not in p.split("/") for x in ok):
+            raise Unproven(f"refusing to write {path}: not one of the runner's record locations ({', '.join(ok)})")
 
     def _ws_list(self, path: str) -> list:
         """File paths (with the /Workspace prefix) directly in a workspace folder; [] if the folder doesn't exist."""
@@ -2093,18 +2191,66 @@ class Runner:
         return self._dep
 
     # ---- the only way to touch a job --------------------------------------------------------------
-    def own_job(self, job_id, missing_ok: bool = False):
-        """The job `job_id`, proven to be this bound deployment's own: its ID is in the bound deployment's bundle
-        state AND it is bundle-deployed from exactly the bound root (job_root). Else Stop, before anything is changed
-        (a bundle state can name a job of another root). missing_ok: None for a structured not-found."""
-        # a teardown resumed from a checkpoint (the deployment is no longer discoverable) uses the checkpoint's
-        # deployment, which _teardown_context bound to this root
+    # ---- ownership proofs: every change goes through one of these (test_nb_every_change_is_guarded) ---------------
+    def bound_dep(self) -> Deployment:
+        """The bound deployment: a teardown resumed from a checkpoint (no longer discoverable) uses the checkpoint's
+        deployment, which _teardown_context bound to this root; otherwise deployment() (also bound)."""
         dep = self._dep if (self._resumed and self._dep is not None) else self.deployment()
         if not same_root(dep.root, self.bound_root()):
-            raise ForeignJob(f"refusing to touch job {job_id}: deployment {dep.root} is not {self.bound_root()}")
+            raise Unproven(f"deployment {dep.root} is not {self.bound_root()}: nothing is changed there")
+        return dep
+
+    def sealed_inventory(self, dep: Deployment | None = None) -> dict | None:
+        """The SEALED bundle inventory proofs are checked against: during an uninstall the copy its checkpoint took
+        from the sealed generation record when it started (the record may be gone on resume), else the sealed
+        generation record of the bound deployment."""
+        if self._td_sealed is not None:
+            return self._td_sealed
+        return (self.generation_record(dep or self.bound_dep()) or {}).get("bundle_inventory")
+
+    def require_sealed(self, kind: str, rid, cp: dict | None = None) -> str:
+        """The resource key of `rid`: it must be in the bound deployment's bundle state AND the sealed inventory under
+        the same key (sealed_key). Raw bundle state alone never suffices. cp: an uninstall checkpoint, whose copy of
+        the sealed inventory (taken when the uninstall started) is then the proof. Else Unproven."""
+        dep = self.bound_dep()
+        sealed = ((cp or {}).get("folder_inventory") or (cp or {}).get("bundle_inventory")) or self.sealed_inventory(dep)
+        return sealed_key(kind, rid, getattr(dep, kind, None) or {}, sealed)
+
+    def require_all_sealed(self, dep: Deployment):
+        """Every resource the bundle state lists is proven by the sealed inventory, before an action changes anything:
+        a tampered or stale state entry stops the whole action (nothing changed), never only that one resource."""
+        bad = unsealed_entries({k: getattr(dep, k, None) or {} for k in INVENTORY_KINDS}, self.sealed_inventory(dep))
+        if bad:
+            raise Unproven("the bundle state doesn't match the sealed bundle inventory; nothing was changed (manual "
+                           "review):\n  " + "\n  ".join(bad))
+
+    def prove_identity(self, kind: str, scim_id: str, why: str):
+        """Record that THIS runner proved the identity (created it with a receipt, or decided to reuse it from its
+        receipt / lab marker / the verified manual fallback) before anything modifies it (require_identity)."""
+        self._proven_ids[(kind, str(scim_id))] = why
+
+    def require_identity(self, kind: str, scim_id: str) -> str:
+        why = self._proven_ids.get((kind, str(scim_id)))
+        if not why:
+            raise Unproven(f"{kind} {scim_id} was not proven to be the lab's by this run (receipt, marker or the "
+                           "verified manual fallback): not changed")
+        return why
+
+    def own_job(self, job_id, missing_ok: bool = False, sealed: bool = True):
+        """The job `job_id`, proven to be this bound deployment's own: its ID is in the bound deployment's bundle
+        state and (sealed=True, for any change) in the SEALED inventory under the same key, AND it is
+        bundle-deployed from exactly the bound root (job_root). Else ForeignJob, before anything is changed.
+        sealed=False only for read-only checks (preflight, the root check before the first seal).
+        missing_ok: None for a structured not-found."""
+        dep = self.bound_dep()
         jid = str(job_id)
         if jid not in {str(v) for v in (dep.jobs or {}).values()}:
             raise ForeignJob(f"refusing to touch job {jid}: it isn't in the bundle state of {dep.root} (manual review)")
+        if sealed:
+            try:
+                sealed_key("jobs", jid, dep.jobs, self.sealed_inventory(dep))
+            except Unproven as e:
+                raise ForeignJob(f"refusing to change, run or delete job {jid}: {e}") from None
         try:
             job = self.w.jobs.get(int(jid))
         except Exception as e:  # noqa: BLE001
@@ -2125,10 +2271,10 @@ class Runner:
         self.own_job(job_id)
         return getattr(self.w.jobs, op)(job_id=int(job_id), **kw)
 
-    def require_own_jobs(self, dep: Deployment, missing_ok: bool = False):
+    def require_own_jobs(self, dep: Deployment, missing_ok: bool = False, sealed: bool = True):
         """Every job of the deployment passes own_job, before an action changes anything."""
         for k, jid in sorted((dep.jobs or {}).items()):
-            self.own_job(jid, missing_ok=missing_ok)
+            self.own_job(jid, missing_ok=missing_ok, sealed=sealed)
 
     def account_id(self) -> str:
         """The account ID (lab target: identities are account identities): the setting, else the CLI profile's."""
@@ -2489,7 +2635,7 @@ class Runner:
             dep = self.deployment()
             add(ST_RUN, "installed target", f"{cfg.target} at {dep.root} ({len(dep.jobs)} jobs)")
             try:
-                self.require_own_jobs(dep)
+                self.require_own_jobs(dep, sealed=False)
             except Stop as e:
                 add(ST_STOP, "deployment jobs", e)
             try:
@@ -2545,11 +2691,11 @@ class Runner:
             elif ist == "seq_only":
                 add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never sealed, "
                     "manual review): " + "; ".join(prop["refused"]))
-            elif ist in ("redeploy", "unsealed"):
+            elif ist in ("redeploy", "unsealed", "partial_seal"):
                 if prop["refused"]:
                     add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never "
                         "re-sealed, manual review): " + "; ".join(prop["refused"]))
-                elif ist == "unsealed":
+                elif ist in ("unsealed", "partial_seal"):
                     add(ST_RUN, "bundle inventory", f"seal the initial inventory {prop['sha256'][:12]} after "
                         f"confirmation: {idetail} (every entry listed below)")
                 else:
@@ -2780,6 +2926,8 @@ class Runner:
                                {"confirmed_absent_before": True, "marker": identity_marker(n),
                                 "marker_in_create_response": getattr(sp, "external_id", None) == identity_marker(n),
                                 "created_by": me, "created_at": str(now()), "via": "workspace SCIM"})
+                self.prove_identity("service_principal", sp.id, "created by this run (receipt)")
+                self.prove_identity("app", sp.application_id, "created by this run (receipt)")
                 self.log(f"created service principal {n} (receipt recorded)")
                 acc = retry(lambda n=n: self.account_lookup("ServicePrincipals", n), sleep=self.sleep,
                             ok=lambda r: len(r) == 1)
@@ -2790,6 +2938,8 @@ class Runner:
             else:
                 sp_ids[p], apps[p] = str(x["id"]), x["applicationId"]
                 origin = "created" if x.get("_origin") != "marked" else "marked"
+                self.prove_identity("service_principal", sp_ids[p], f"reused: {origin} (decide_identity)")
+                self.prove_identity("app", apps[p], f"reused: {origin} (decide_identity)")
                 self._ensure_entitlements(sp_ids[p], n)
                 self.log(f"reusing service principal {n} ({origin})")
             st.set_binding("service_principal", p, n, sp_ids[p], apps[p], origin)
@@ -2808,9 +2958,11 @@ class Runner:
                                 "created_by": me, "created_at": str(now()), "via": "account SCIM proxy"})
                 self.log(f"created account group {n} (receipt recorded)")
                 group_ids[role], origin = str(g["id"]), "created"
+                self.prove_identity("group", g["id"], "created by this run (receipt)")
             else:
                 group_ids[role] = str(x["id"])
                 origin = "created" if x.get("_origin") != "marked" else "marked"
+                self.prove_identity("group", group_ids[role], f"reused: {origin} (decide_identity)")
                 self.log(f"reusing account group {n} ({origin})")
             st.set_binding("group", role, n, group_ids[role], "", origin)
         # 4. membership
@@ -2819,6 +2971,7 @@ class Runner:
                 self._add_member(group_ids[role], sp_ids[p], ids["groups"][role], ids["service_principals"][p])
         # 5. workspace assignment of the groups (the SPs were assigned by the workspace create)
         for role in GROUP_ROLES:
+            self.require_identity("group", group_ids[role])
             try:
                 retry(lambda gid=group_ids[role]: self.api(
                     "PUT", f"/api/2.0/preview/permissionassignments/principals/{gid}", body={"permissions": ["USER"]}),
@@ -2833,6 +2986,7 @@ class Runner:
         return {"apps": apps, "groups": dict(ids["groups"])}
 
     def _ensure_entitlements(self, scim_id, n):
+        self.require_identity("service_principal", scim_id)
         from databricks.sdk.service.iam import Patch, PatchOp, PatchSchema
         try:
             self.w.service_principals.patch(scim_id, schemas=[PatchSchema.URN_IETF_PARAMS_SCIM_API_MESSAGES_2_0_PATCH_OP],
@@ -2842,6 +2996,8 @@ class Runner:
             raise (Refused(f"entitlements for {n}", first_line(e, 200)) if is_denied(e) else e)
 
     def _add_member(self, gid, sp_id, gname, spname):
+        self.require_identity("group", gid)
+        self.require_identity("service_principal", sp_id)
         body = {"schemas": [PATCH_SCHEMA], "Operations": [{"op": "add", "path": "members", "value": [{"value": sp_id}]}]}
 
         def members():
@@ -2858,6 +3014,7 @@ class Runner:
         self.log(f"member: {spname} -> {gname}")
 
     def _grant_sp_user(self, app, spname):
+        self.require_identity("app", app)
         from databricks.sdk.service.iam import GrantRule, RuleSetUpdateRequest
         acc = self.account_id()
         if not acc:
@@ -2917,6 +3074,8 @@ class Runner:
         for p, sp in resolved_sp.items():
             st.set_binding("service_principal", p, sp.display_name, sp.id, apps[p], "provided",
                            "manual_app_ids; never deleted by the lab")
+            self.prove_identity("service_principal", sp.id, "provided (manual_app_ids, verified)")
+            self.prove_identity("app", apps[p], "provided (manual_app_ids, verified)")
         for role, g in resolved_g.items():
             st.set_binding("group", role, g.display_name, g.id, "", "provided", "manual_groups; never deleted by the lab")
         self.log("bound the provided identities (never deleted by teardown; earlier receipts kept)")
@@ -3005,6 +3164,7 @@ class Runner:
         as the personas). Added only where the group has no direct entry yet, each with a before/after receipt that
         uninstall uses to remove exactly that entry."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the warehouse is this sealed job's warehouse_id
         wid = self.warehouse()
         added = []
         for role in WAREHOUSE_ROLES:
@@ -3049,6 +3209,7 @@ class Runner:
     def grant_source_read(self, apps: dict, st: IdentityStore) -> list:
         """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+        self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the folder of this sealed job's notebooks
         root, otype, oid = self._source_object()
         if otype == "jobs":
             self.own_job(oid)
@@ -3108,10 +3269,14 @@ class Runner:
         if self.tables.exists(t):
             if self.tables.props(t).get(KIND_PROP) != "steps":
                 raise Stop(f"{t} exists but wasn't created by this runner: not used")
+            self._steps_ok = True
             return
         self.tables.create(t, STEPS_COLS, "GenAI governance lab: runner step log", {KIND_PROP: "steps"})
+        self._steps_ok = True
 
     def record_step(self, run_id, step, key, job_run_id, state, detail=""):
+        if not self._steps_ok:                     # the step log's runner marker, verified (or created) first
+            self.ensure_steps_table()
         dep = self.deployment()
         self.tables.insert(self.steps_table(), {"run_id": run_id, "step": step, "job_key": key,
                                                 "job_run_id": str(job_run_id or ""), "state": state,
@@ -3182,21 +3347,26 @@ class Runner:
                        + "\n  ".join(f"{i}: {d}" for _, i, d in pf["blockers"]))
         if shown is None:
             self.require_confirmation("run" + (f" (and re-seal bundle inventory {pf['proposed_inventory_sha']})"
-                                               if pf.get("inventory") in ("redeploy", "unsealed") else ""))
+                                               if pf.get("inventory") in ("redeploy", "unsealed", "partial_seal")
+                                               else ""))
         self.require_admin()
         dep = self.deployment()
         mode = dep.mode
-        self.require_own_jobs(dep)                 # every job of the deployment is the bound root's, before any change
+        self.require_own_jobs(dep, sealed=False)   # every job is the bound root's (the seal below is not yet there)
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
         # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
         # that changed after the preview stops the run here, with nothing sealed and nothing else done.
-        if pf.get("inventory") in ("redeploy", "unsealed", "seq_only"):
+        if pf.get("inventory") in ("redeploy", "unsealed", "partial_seal", "seq_only"):
             self.generation(dep)
             self.generation(dep, create=True)
-            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] == "unsealed" else
+            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] in ("unsealed",
+                                                                                               "partial_seal") else
                                   "redeploy confirmed with run" if pf["inventory"] == "redeploy" else
                                   "deployed again with identical content",
                                   confirmed_sha=pf.get("proposed_inventory_sha"))
+        # from here every change is proven by the SEALED inventory, not by the raw bundle state
+        self.require_all_sealed(dep)
+        self.require_own_jobs(dep)
         st = ident = None
         if mode == "demo":
             if pf.get("personas") != "bound":
@@ -3352,7 +3522,7 @@ class Runner:
         delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
         refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)),
                                     live) if live and state in (
-            "redeploy", "unsealed", "seq_only") else []
+            "redeploy", "unsealed", "partial_seal", "seq_only") else []
         return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
                 "sha256": (live or {}).get("sha256")}
 
@@ -3528,6 +3698,7 @@ class Runner:
         dep = self.deployment()
         if dep.mode != "demo":
             raise Stop("the audit target has no evidence run (it has no personas)")
+        self.require_all_sealed(dep)
         self.require_own_jobs(dep)
         self.require_deployed_files(dep, ["lab_evidence"])
         ident = self.personas()
@@ -3803,7 +3974,28 @@ class Runner:
         dep, cp, gen = self._teardown_context(apply)
         # every job the bundle state names is the bound root's own (or already gone), before the plan or any change:
         # the evidence schedule, the teardown job and the deletions all touch jobs
-        self.require_own_jobs(dep, missing_ok=True)
+        self.require_own_jobs(dep, missing_ok=True, sealed=False)
+        self._td_sealed = None
+        if apply:
+            # the sealed inventory as the checkpoint took it when this uninstall started (resume: the record may be
+            # gone), else the generation record's (sealed by the confirmed plan, or by install / the first run)
+            self._td_sealed = ((cp or {}).get("folder_inventory") or (cp or {}).get("bundle_inventory")
+                               or (self.generation_record(dep) or {}).get("bundle_inventory") if gen else None)
+            self.require_all_sealed(dep)
+            self.require_own_jobs(dep, missing_ok=True)
+        plan_unsealed = False
+        if not apply:
+            # every entry of a kind the seal covers must match it, exactly like the removal checks (else STOP);
+            # only kinds no seal covers yet (never sealed, or sealed by the previous version) wait for the seal the
+            # confirmed uninstall makes of the inventory this plan shows
+            sealed = self.sealed_inventory(dep)
+            state = {k: getattr(dep, k, None) or {} for k in INVENTORY_KINDS}
+            cov = covered_kinds(sealed) if sealed else ()
+            bad = unsealed_entries({k: v for k, v in state.items() if k in cov}, sealed) if sealed else []
+            if bad:
+                raise Unproven("the bundle state doesn't match the sealed bundle inventory; nothing was changed "
+                               "(manual review):\n  " + "\n  ".join(bad))
+            plan_unsealed = bool(unsealed_entries(state, sealed))
         binding = self.binding(dep)
         groups = None
         st = self.store(dep) if dep.mode == "demo" else None
@@ -3832,7 +4024,11 @@ class Runner:
         lab_groups = ",".join(groups[r] for r in ("clinicians", "pii_readers", "outsiders")) if groups else ""
         if not apply:
             report = {"apply": False, "generation": gen, "checkpoint": cp and cp.get("phases")}
-            if dep.mode == "demo" and dep.jobs.get("lab_teardown") and not (cp and cp["phases"].get("lab_teardown")):
+            if dep.mode == "demo" and dep.jobs.get("lab_teardown") and plan_unsealed:
+                # a job runs only on a sealed inventory: the confirmed uninstall seals the inventory shown below,
+                # then runs the teardown job (it removes only what its own lab_manifest proves)
+                report["lab_teardown"] = "dry run after the confirmed uninstall seals the inventory shown below"
+            elif dep.mode == "demo" and dep.jobs.get("lab_teardown") and not (cp and cp["phases"].get("lab_teardown")):
                 self.require_deployed_files(dep, ["lab_teardown"])
                 proofs = (cp or {}).get("results_tables") or ((self.generation_record(dep) or {})
                                                               .get("results_tables") or {})
@@ -3853,7 +4049,7 @@ class Runner:
             try:
                 sealed = gen_rec.get("bundle_inventory") or {}
                 ist, idetail, _ = self.inventory_status(dep, gen_rec)
-                if ist == "unsealed":
+                if ist in ("unsealed", "partial_seal"):
                     prop = self.proposed_inventory(dep)
                     if not prop["refused"] and prop["live"]:
                         # never ran: the confirmed uninstall seals exactly this inventory first (every entry shown)
@@ -4268,141 +4464,179 @@ class Runner:
         if not retry(check, tries=12, sleep=self.sleep, ok=lambda v: v):
             raise Stop(f"{what} still exists after delete (or isn't verifiably gone)")
 
+    DESTROYERS = ("model_service", "dashboard", "sql_warehouse", "runner_dashboard", "runner_tables", "schema", "job", "bundle_folder")
+
     def _destroy(self, kind, rid, cp: dict, st: IdentityStore | None):
+        """One bundle resource of the uninstall: each kind has its own guarded method that proves ownership (sealed
+        inventory, own_job, folder inventory) before its first change (test_nb_every_change_is_guarded)."""
+        if kind not in self.DESTROYERS:
+            raise Unproven(f"refusing to remove {kind} {rid}: not a resource kind this lab removes")
+        return getattr(self, f"_destroy_{kind}")(rid, cp, st)
+
+    def _destroy_model_service(self, rid, cp: dict, st: IdentityStore | None):
+        """The lab's model service (sealed inventory) and, read from it, its inference table to drop later."""
         cfg = self.cfg
-        if kind == "model_service":
-            [name(x) for x in rid.split(".")]
-            try:
-                svc = self.api("GET", f"{UC}/model-services/{rid}")
-            except Exception as e:  # noqa: BLE001
-                if not is_not_found(e):
-                    raise
-                return
-            it = (svc.get("config") or {}).get("inference_table") or {}
-            if it.get("parent") == f"schemas/{cfg.full_schema}" and it.get("table_name_prefix"):
-                cp.setdefault("inference_tables", [])
-                t = f"{cfg.full_schema}.{name(it['table_name_prefix'])}_payload"
-                if t not in cp["inference_tables"]:
-                    cp["inference_tables"].append(t)
-            self._delete(lambda: self.api("DELETE", f"{UC}/model-services/{rid}"),
-                         lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
-            self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
-        elif kind == "dashboard":
-            # The bundle's dashboard: trashed only if the bundle state (bundle_resources) AND the sealed inventory
-            # record its ID and it still lives in the deployment folder; anything else is never trashed.
-            try:
-                live = self.w.lakeview.get(rid)
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e):
-                    return
-                raise Stop(f"couldn't read dashboard {rid}: {first_line(e, 150)}")
-            if str(_v(getattr(live, "lifecycle_state", "")) or "") == "TRASHED":
-                return
-            sealed = cp.get("folder_inventory") or cp.get("bundle_inventory")
-            why = bundle_dashboard_check(rid, sealed, (cp.get("deployment") or {}).get("root"), live)
-            if why:
-                raise Stop(f"dashboard {rid} is not trashed ({why}): manual review, then uninstall again")
-            try:
-                self.w.lakeview.trash(rid)
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e) or self._absent(lambda: self.w.lakeview.get(rid)):
-                    return
-                if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
-                    raise Stop(f"couldn't trash dashboard {rid}: {first_line(e, 150)}")
-            if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
-                raise Stop(f"dashboard {rid} isn't TRASHED after trash")
-        elif kind == "sql_warehouse":
-            # The lab's own warehouse (choice B): deleted only if the bundle state (bundle_resources) AND the sealed
-            # inventory record its ID and it still has the lab's name and tag. An existing warehouse is never in the
-            # bundle state, so it is never listed here.
-            try:
-                live = self.w.warehouses.get(rid)
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e):
-                    return
-                raise Stop(f"couldn't read SQL warehouse {rid}: {first_line(e, 150)}")
-            if str(_v(getattr(live, "state", "")) or "") in ("DELETED", "DELETING"):
-                return
-            sealed = cp.get("folder_inventory") or cp.get("bundle_inventory") or {}
-            why = lab_warehouse_delete_check(rid, sealed, cfg.prefix, (cp.get("deployment") or {}).get("target")
-                                             or cfg.target, live)
-            if why:
-                raise Stop(f"SQL warehouse {rid} is not deleted ({why}): manual review, then uninstall again")
-            self._delete(lambda: self.w.warehouses.delete(rid), lambda: self.w.warehouses.get(rid),
-                         f"SQL warehouse {rid}")
-            gone = retry(lambda: self._warehouse_gone(rid), tries=12, ok=bool, sleep=self.sleep)
-            if not gone:
-                raise Stop(f"SQL warehouse {rid} still exists after delete: uninstall again to resume")
-        elif kind == "runner_dashboard":
-            # Only in a checkpoint written by an earlier version (the runner no longer creates dashboards): never
-            # trashed by this version. Listed for manual review; the folder step keeps the folder while it is there.
-            self.log(f"[manual] dashboard {rid} was created by an earlier version of the runner: not trashed; trash "
-                     "it by hand if it is yours")
-        elif kind == "runner_tables":
-            # The runner's own tables, each only if it is provably the runner's: step log (marker), identity store
-            # (creation record), the model service's inference table (read from the service before it was deleted).
-            if self.tables.exists(self.steps_table()):
-                if self.tables.props(self.steps_table()).get(KIND_PROP) != "steps":
-                    raise Stop(f"{self.steps_table()} has no runner marker: not dropped (manual review)")
-                self.tables.drop(self.steps_table())
-            if st:
-                st.drop()
-            for t in cp.get("inference_tables", []):
-                if self.tables.exists(t):
-                    self.tables.drop(t)
-        elif kind == "schema":
-            if rid not in (cfg.full_schema, cfg.tools_schema):
-                raise Stop(f"refusing to drop {rid}: not this lab's schema")
-            try:
-                left = schema_leftovers(self.schema_inventory(rid))
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e):
-                    return
-                raise Stop(f"couldn't list the contents of {rid} ({first_line(e, 150)}): not dropped")
-            if left:
-                raise Stop(f"schema {rid} is not empty after the scoped cleanup; not dropped. Review and remove by "
-                           "hand, then uninstall again:\n  " + "\n  ".join(left[:50]))
-            c, s = rid.split(".")
-            self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
-            self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
-        elif kind == "job":
-            if self.own_job(rid, missing_ok=True) is None:
-                return
-            self._delete(lambda: self.job_write("delete", rid), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
-            self._gone(lambda: self.w.jobs.get(int(rid)), f"job {rid}")
-        elif kind == "bundle_folder":
-            if not same_root(rid, self.bound_root()):
-                raise Stop(f"refusing to delete {rid}: not the deployment root this run is bound to "
-                           f"({self.bound_root()})")
-            root = ws_path(rid)
-            home = f"/Users/{self.me.user_name}"
-            if root.rstrip("/") in ("", "/Users", home) or len(root.strip("/").split("/")) < 3 or "/.bundle/" not in root:
-                raise Stop(f"refusing to delete {rid}: not a bundle root")
-            try:
-                info = self.w.workspace.get_status(root)
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e):
-                    return
+        # proof first: the service must be the SEALED inventory's lab_chat (a tampered bundle state can name
+        # any service in the lab schema); only then is its inference table queued for the runner_tables step
+        self.require_sealed("model_services", rid, cp)
+        [name(x) for x in rid.split(".")]
+        try:
+            svc = self.api("GET", f"{UC}/model-services/{rid}")
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e):
                 raise
-            if getattr(info.object_type, "value", str(info.object_type)) != "DIRECTORY":
-                raise Stop(f"refusing to delete {rid}: it is a {info.object_type}, not the bundle's own folder")
-            # Never a recursive delete, and only the SEALED inventory proves ownership: every object must be in it;
-            # each is deleted on its own (the bundle's and runner's record files last), then the folders bottom-up.
-            fi = self.folder_inventory(rid, cp)
-            dashboards = {str(v): None for v in (fi.get("dashboards") or {}).values()}
-            objs = self._walk(root)
-            delete, manual = folder_decisions(objs, root, fi["objects"], dashboards, fi["dirs"])
-            if manual:
-                raise Stop(f"the deployment folder {rid} holds content the lab can't prove it created; nothing in it "
-                           "was deleted and it is kept (manual review). Remove or move these by hand, then run "
-                           "uninstall again:\n  " + "\n  ".join(manual[:50]))
-            for path, otype in delete:
-                try:
-                    self.w.workspace.delete(path)
-                except Exception as e:  # noqa: BLE001
-                    if not (is_not_found(e) or self._absent(lambda p=path: self.w.workspace.get_status(p))):
-                        raise Stop(f"couldn't delete {path} ({first_line(e, 150)}): uninstall again to resume")
-            self._gone(lambda: self.w.workspace.get_status(root), f"folder {rid}")
+            return
+        it = (svc.get("config") or {}).get("inference_table") or {}
+        if it.get("parent") == f"schemas/{cfg.full_schema}" and it.get("table_name_prefix"):
+            cp.setdefault("inference_tables", [])
+            t = f"{cfg.full_schema}.{name(it['table_name_prefix'])}_payload"
+            if t not in cp["inference_tables"]:
+                cp["inference_tables"].append(t)
+        self._delete(lambda: self.api("DELETE", f"{UC}/model-services/{rid}"),
+                     lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
+        self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
+
+    def _destroy_dashboard(self, rid, cp: dict, st: IdentityStore | None):
+        """The bundle's results dashboard: sealed inventory AND still inside the deployment folder."""
+        cfg = self.cfg
+        self.require_sealed("dashboards", rid, cp)       # sealed inventory, then the folder check below
+        # The bundle's dashboard: trashed only if the bundle state (bundle_resources) AND the sealed inventory
+        # record its ID and it still lives in the deployment folder; anything else is never trashed.
+        try:
+            live = self.w.lakeview.get(rid)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return
+            raise Stop(f"couldn't read dashboard {rid}: {first_line(e, 150)}")
+        if str(_v(getattr(live, "lifecycle_state", "")) or "") == "TRASHED":
+            return
+        sealed = cp.get("folder_inventory") or cp.get("bundle_inventory")
+        why = bundle_dashboard_check(rid, sealed, (cp.get("deployment") or {}).get("root"), live)
+        if why:
+            raise Stop(f"dashboard {rid} is not trashed ({why}): manual review, then uninstall again")
+        try:
+            self.w.lakeview.trash(rid)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e) or self._absent(lambda: self.w.lakeview.get(rid)):
+                return
+            if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
+                raise Stop(f"couldn't trash dashboard {rid}: {first_line(e, 150)}")
+        if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
+            raise Stop(f"dashboard {rid} isn't TRASHED after trash")
+
+    def _destroy_sql_warehouse(self, rid, cp: dict, st: IdentityStore | None):
+        """The lab's own warehouse (choice B): sealed inventory AND the lab's name and tag."""
+        cfg = self.cfg
+        self.require_sealed("sql_warehouses", rid, cp)   # sealed inventory, then name and tag below
+        # The lab's own warehouse (choice B): deleted only if the bundle state (bundle_resources) AND the sealed
+        # inventory record its ID and it still has the lab's name and tag. An existing warehouse is never in the
+        # bundle state, so it is never listed here.
+        try:
+            live = self.w.warehouses.get(rid)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return
+            raise Stop(f"couldn't read SQL warehouse {rid}: {first_line(e, 150)}")
+        if str(_v(getattr(live, "state", "")) or "") in ("DELETED", "DELETING"):
+            return
+        sealed = cp.get("folder_inventory") or cp.get("bundle_inventory") or {}
+        why = lab_warehouse_delete_check(rid, sealed, cfg.prefix, (cp.get("deployment") or {}).get("target")
+                                         or cfg.target, live)
+        if why:
+            raise Stop(f"SQL warehouse {rid} is not deleted ({why}): manual review, then uninstall again")
+        self._delete(lambda: self.w.warehouses.delete(rid), lambda: self.w.warehouses.get(rid),
+                     f"SQL warehouse {rid}")
+        gone = retry(lambda: self._warehouse_gone(rid), tries=12, ok=bool, sleep=self.sleep)
+        if not gone:
+            raise Stop(f"SQL warehouse {rid} still exists after delete: uninstall again to resume")
+
+    def _destroy_runner_dashboard(self, rid, cp: dict, st: IdentityStore | None):
+        """A dashboard an earlier runner version created: never trashed, listed for manual review."""
+        cfg = self.cfg
+        # Only in a checkpoint written by an earlier version (the runner no longer creates dashboards): never
+        # trashed by this version. Listed for manual review; the folder step keeps the folder while it is there.
+        self.log(f"[manual] dashboard {rid} was created by an earlier version of the runner: not trashed; trash "
+                 "it by hand if it is yours")
+
+    def _destroy_runner_tables(self, rid, cp: dict, st: IdentityStore | None):
+        """The runner's own tables in the sealed lab schema: marker / creation record / the proven service's inference table."""
+        cfg = self.cfg
+        self.require_sealed("schemas", rid, cp)          # the runner's tables live only in the sealed lab schema
+        # The runner's own tables, each only if it is provably the runner's: step log (marker), identity store
+        # (creation record), the model service's inference table (read from the service before it was deleted).
+        if self.tables.exists(self.steps_table()):
+            if self.tables.props(self.steps_table()).get(KIND_PROP) != "steps":
+                raise Stop(f"{self.steps_table()} has no runner marker: not dropped (manual review)")
+            self.tables.drop(self.steps_table())
+        if st:
+            st.drop()
+        for t in cp.get("inference_tables", []):
+            if self.tables.exists(t):
+                self.tables.drop(t)
+
+    def _destroy_schema(self, rid, cp: dict, st: IdentityStore | None):
+        """A sealed lab schema, only when empty (never CASCADE)."""
+        cfg = self.cfg
+        if rid not in (cfg.full_schema, cfg.tools_schema):
+            raise Stop(f"refusing to drop {rid}: not this lab's schema")
+        self.require_sealed("schemas", rid, cp)
+        try:
+            left = schema_leftovers(self.schema_inventory(rid))
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return
+            raise Stop(f"couldn't list the contents of {rid} ({first_line(e, 150)}): not dropped")
+        if left:
+            raise Stop(f"schema {rid} is not empty after the scoped cleanup; not dropped. Review and remove by "
+                       "hand, then uninstall again:\n  " + "\n  ".join(left[:50]))
+        c, s = rid.split(".")
+        self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
+        self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
+
+    def _destroy_job(self, rid, cp: dict, st: IdentityStore | None):
+        """A job of the sealed inventory, bundle-deployed from the bound root (own_job / job_write)."""
+        cfg = self.cfg
+        if self.own_job(rid, missing_ok=True) is None:
+            return
+        self._delete(lambda: self.job_write("delete", rid), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
+        self._gone(lambda: self.w.jobs.get(int(rid)), f"job {rid}")
+
+    def _destroy_bundle_folder(self, rid, cp: dict, st: IdentityStore | None):
+        """The bound deployment root, object by object, only what the sealed folder inventory proves."""
+        cfg = self.cfg
+        if not same_root(rid, self.bound_root()):
+            raise Stop(f"refusing to delete {rid}: not the deployment root this run is bound to "
+                       f"({self.bound_root()})")
+        root = ws_path(rid)
+        home = f"/Users/{self.me.user_name}"
+        if root.rstrip("/") in ("", "/Users", home) or len(root.strip("/").split("/")) < 3 or "/.bundle/" not in root:
+            raise Stop(f"refusing to delete {rid}: not a bundle root")
+        try:
+            info = self.w.workspace.get_status(root)
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return
+            raise
+        if getattr(info.object_type, "value", str(info.object_type)) != "DIRECTORY":
+            raise Stop(f"refusing to delete {rid}: it is a {info.object_type}, not the bundle's own folder")
+        # Never a recursive delete, and only the SEALED inventory proves ownership: every object must be in it;
+        # each is deleted on its own (the bundle's and runner's record files last), then the folders bottom-up.
+        fi = self.folder_inventory(rid, cp)
+        dashboards = {str(v): None for v in (fi.get("dashboards") or {}).values()}
+        objs = self._walk(root)
+        delete, manual = folder_decisions(objs, root, fi["objects"], dashboards, fi["dirs"])
+        if manual:
+            raise Stop(f"the deployment folder {rid} holds content the lab can't prove it created; nothing in it "
+                       "was deleted and it is kept (manual review). Remove or move these by hand, then run "
+                       "uninstall again:\n  " + "\n  ".join(manual[:50]))
+        for path, otype in delete:
+            try:
+                self.w.workspace.delete(path)
+            except Exception as e:  # noqa: BLE001
+                if not (is_not_found(e) or self._absent(lambda p=path: self.w.workspace.get_status(p))):
+                    raise Stop(f"couldn't delete {path} ({first_line(e, 150)}): uninstall again to resume")
+        self._gone(lambda: self.w.workspace.get_status(root), f"folder {rid}")
+
 
     def _warehouse_gone(self, rid: str) -> bool:
         """True after a structured not-found, or once the warehouse reads back as DELETED."""

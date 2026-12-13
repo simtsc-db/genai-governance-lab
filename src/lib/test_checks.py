@@ -1283,6 +1283,7 @@ if __name__ == "__main__":
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
     from test_simple_install import *  # noqa: F401,F403,E402 - targets, runner flow and ./lab CLI
     from test_notebooks import *  # noqa: F401,F403,E402 - Git-folder notebooks: detection, step cells, confirmation
+    from test_guards import *  # noqa: F401,F403,E402 - every destructive/modifying call site and its ownership proof
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed, skipped = 0, 0
     for t in tests:
