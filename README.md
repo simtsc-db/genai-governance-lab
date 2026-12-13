@@ -19,7 +19,7 @@ accompanies the companion deck on governing GenAI and Genie. Controls it can't t
   timeouts and budgets (C-03, C-04) and system table availability (O-04). Workspace items are read with the caller's
   credentials; account items need an account login and are collected only from the shell
   (`./lab run --account-profile <profile>`; otherwise they are recorded as `not_collected`). Every read is a GET or a
-  SELECT, and users are recorded only as their type. Records: `test_results_detail` and the dashboard's Inventory page.
+  SELECT; users are recorded only as their type and names users choose only as a hash. Records: `test_results_detail` and the dashboard's Inventory page.
 * **`lab`**: a sandbox with synthetic patient data, Unity Catalog masks, a row filter and ABAC policies, plus every
   test, including the audit checks. Three persona service principals exercise each GenAI surface:
 

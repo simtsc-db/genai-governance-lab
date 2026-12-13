@@ -9,7 +9,8 @@
 # MAGIC SELECT statements). Account items (account settings, OAuth app connections, account IP access lists, network
 # MAGIC policies, budgets) need an account login: they are collected only from the shell,
 # MAGIC `./lab run --account-profile <profile>`. Without it they are recorded as `not_collected`.
-# MAGIC No user names or e-mail addresses are recorded: users appear only as their type.
+# MAGIC No user names or e-mail addresses are recorded: users appear only as their type, names users choose (apps,
+# MAGIC agents, catalogs, ...) only as a stable hash.
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
@@ -31,7 +32,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import Recorder, load_person_names, name, q, suite_run_id, sealed_table_ids, verify_sealed_table_id
+from checks import Recorder, name, q, suite_run_id, sealed_table_ids, verify_sealed_table_id
 import inventory as inv
 from databricks.sdk import WorkspaceClient
 
@@ -44,8 +45,6 @@ ACCOUNT_BY_SHELL = dbutils.widgets.get("account_inventory").strip().lower() == "
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
 w = WorkspaceClient()
-# the account's user names, in memory only: what is stored is checked against them (personal names -> <name>)
-print("personal-name redaction:", load_person_names(lambda p, q: w.api_client.do("GET", p, query=q)))
 SEALED = sealed_table_ids(dbutils)
 rec = Recorder(spark, C, S, persona="admin", run_id=RUN, ids=SEALED, workspace=w)
 DETAIL = f"{T}.{inv.DETAIL_TABLE}"

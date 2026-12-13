@@ -106,12 +106,15 @@ def test_inv_principals_never_carry_personal_data():
                  {"type": "user", "privilege": "SELECT", "inherited_from": None}]
 
 
-def test_inv_redirect_hosts_only_never_full_urls():
-    assert I.host_class("http://localhost:8020/callback?id=123") == {"class": "loopback", "host": "localhost"}
-    assert I.host_class("http://127.0.0.1:33418") == {"class": "loopback", "host": "127.0.0.1"}
-    assert I.host_class("https://app.example.org/oauth/abc123?state=x") == {"class": "remote", "host": "app.example.org"}
-    assert I.host_class("cursor://auth/callback")["class"] == "custom_scheme"
-    assert I.host_class("not a url")["class"] == "invalid"
+def test_inv_redirect_hosts_are_classes_never_host_names():
+    assert I.host_class("http://localhost:8020/callback?id=123") == "loopback"
+    assert I.host_class("http://127.0.0.1:33418") == "loopback"
+    assert I.host_class("https://janeroe.example.org/oauth/abc123?state=x") == "other"
+    assert I.host_class("https://dbc-x." + "cloud." + "databricks.com/login") == "databricks"
+    assert I.host_class("https://x.databricksapps.com/cb") == "databricks"
+    assert I.host_class("https://databricks.com.evil.example/cb") == "other"
+    assert I.host_class("cursor://auth/callback") == "custom_scheme"
+    assert I.host_class("not a url") == "invalid"
 
 
 def test_inv_oauth_integration_record():
@@ -123,10 +126,10 @@ def test_inv_oauth_integration_record():
                   "enable_single_use_refresh_tokens": False}}
     r = I.integration_record(custom, False, True)
     a = json.loads(r["attributes"])
-    assert r["object_id"] == "i-1" and r["key"] == "My MCP bridge" and r["scope"] == "account"
+    assert r["object_id"] == "i-1" and r["key"] == I.name_hash("My MCP bridge") and r["scope"] == "account"
+    assert "bridge" not in json.dumps(r).lower()
     assert a["kind"] == "custom" and a["all_apis"] is True and a["confidential"] is False
-    assert a["redirect_host_classes"] == ["loopback", "remote"]
-    assert a["redirect_hosts"] == ["bridge.example.org", "localhost"]
+    assert a["redirect_host_classes"] == ["loopback", "other"] and "redirect_hosts" not in a
     assert a["ai_or_mcp_hints"] == ["mcp"] and a["created"] == "2026-01-01T00:00:00Z" and "creator_type" not in a
     assert a["access_token_ttl_min"] == 60 and a["refresh_token_ttl_min"] == 10080
     assert a["ai_assistant_integration"] is None and a["ai_assistant_setting"] is None
@@ -135,7 +138,7 @@ def test_inv_oauth_integration_record():
     pub = I.integration_record({"app_id": "p-1", "integration_id": "p-1", "name": "Claude Code", "created_by": 0,
                                 "token_access_policy": {}}, True, False)
     pa = json.loads(pub["attributes"])
-    assert pa["kind"] == "published" and pa["ai_assistant_integration"] == "claude code"
+    assert pa["kind"] == "published" and pa["ai_assistant_integration"] == "claude code" and pub["key"] == "Claude Code"
     assert pa["ai_assistant_setting"] is False and pa["ai_or_mcp_hints"] == ["claude"]
     assert pa["scopes"] is None and pa["all_apis"] is None                              # unknown stays null
     assert set(I.AI_ASSISTANT_APPS) == {"claude", "claude code", "chatgpt", "codex", "cursor"}
@@ -184,7 +187,7 @@ def test_inv_network_budget_and_workspace_helpers():
            "ingress_dry_run": {"public_access": {"restriction_mode": "FULL_ACCESS"}}}
     m = I.network_modes(pol)
     assert m["egress_restriction"] == "RESTRICTED_ACCESS" and m["egress_enforcement"] == "DRY_RUN"
-    assert m["egress_internet_destinations"] == ["pypi.org"] and m["ingress"] is None
+    assert m["egress_internet_destinations"] == 1 and m["ingress"] is None
     assert m["ingress_dry_run"] == {"public_access": "FULL_ACCESS"}
     assert I.budget_targets({"filter": {"workspace_id": {"operator": "IN", "values": [11, 42]}}}, "42")
     assert not I.budget_targets({"filter": {"tags": []}}, "42")
@@ -204,9 +207,10 @@ def test_inv_account_profile_must_be_a_persons_account_login():
 
 
 def test_inv_find_keys():
-    got = I.find_keys({"config": {"agent_mode": "on", "tools": [{"mode": "x"}], "rate": {"limit": 5}}},
+    got = I.find_keys({"config": {"agent_mode": "ENABLED", "tools": [{"mode": "Jane's tool"}], "x": {"mode_on": True}}},
                       re.compile("mode", re.I))
-    assert got == {"config.agent_mode": "on", "config.tools[0].mode": "x"}
+    assert got == {"config.agent_mode": "ENABLED", "config.tools[0].mode": I.name_hash("Jane's tool"),
+                   "config.x.mode_on": True}                         # enums and booleans kept, free text hashed
 
 
 # ---------------------------------------------------------------------------------------------- read-only
@@ -294,7 +298,8 @@ def test_inv_account_collectors_use_only_get_and_record_no_personal_data():
     p11 = res["P-11"][0]
     ints = {r["key"]: json.loads(r["attributes"]) for r in p11 if r["object_type"] == "oauth_integration"}
     assert ints["ChatGPT"]["ai_assistant_integration"] == "chatgpt" and ints["ChatGPT"]["ai_assistant_setting"] is True
-    assert ints["team tool"]["redirect_hosts"] == ["tool.example.org"] and "creator_type" not in ints["team tool"]
+    custom = ints[I.name_hash("team tool")]
+    assert custom["redirect_host_classes"] == ["other"] and "team tool" not in dumped and "tool.example" not in dumped
     assert json.loads(res["P-14"][0][0]["effective_value"]) == {"lists": 1, "enabled": 1, "allow": 1, "block": 0,
                                                                 "addresses": 3}
     att = next(r for r in res["P-15"][0] if r["object_type"] == "network_attachment")
@@ -327,7 +332,8 @@ def test_inv_workspace_collect_survives_a_failing_collector():
     inv = I.WorkspaceInventory(w, lambda s: [], "42")
     inv.p09 = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
     res = inv.collect(only=["P-09", "O-04"])
-    assert res["P-09"][0][0]["collection_state"] == "not_collected" and "boom" in res["P-09"][0][0]["attributes"]
+    assert res["P-09"][0][0]["collection_state"] == "not_collected" and "boom" not in res["P-09"][0][0]["attributes"]
+    assert json.loads(res["P-09"][0][0]["attributes"])["error"] == {"class": "RuntimeError", "code": None}
     # O-04 with tables.get missing on the fake: every table not_collected, never a crash
     assert len(res["O-04"][0]) == 3
 
@@ -509,23 +515,48 @@ def test_inv_teardown_lists_know_the_detail_table():
 import checks as C  # noqa: E402
 
 
-def test_inv_sanitizer_redacts_emails_paths_tokens_and_known_names():
-    C.set_person_names(C.name_tokens(["jane.roe@example.org"], ["Jane Roe"]))
-    try:
-        assert C.redact("ping jane.roe@example.org") == "ping <email>"
-        assert C.redact("/Users/someone@example.org/x/nb") == "/Users/<user>/x/nb"
-        assert C.redact("key dapi" + "0" * 32) == "key <redacted>"
-        assert C.redact("password=hunter2 rest") == "password=<redacted> rest"
-        assert C.redact("jane-roe-test-app") == "<name>-<name>-test-app" and C.redact("test demo") == "test demo"
-        assert C.redact({"client_secret": "s3", "note": ["roe"]}) == {"client_secret": "<redacted>", "note": ["<name>"]}
-        assert C.name_tokens(["metastore.admin.bot1@x.org", "lakebase-ops@x.org", "min.lee@x.org"]) == \
-            {"min", "lee", "minlee"}
-        assert C.redact("https://janeroe.site/cb") == "https://<name>.site/cb"
-        rec = I.record("account", "oauth_integration", "i1", "custom-app-integrations", "Jane's app",
-                       attrs={"path": "/Users/jane.roe@example.org/a"})
-        assert "Jane" not in json.dumps(rec) and "jane" not in json.dumps(rec) and "<name>" in rec["key"]
-    finally:
-        C.set_person_names(set(), "not loaded")
+def test_inv_backstop_redacts_emails_paths_secrets_and_leaves_enums_alone():
+    assert C.redact("ping jane.roe@example.org") == "ping <email>"
+    assert C.redact("/Users/someone@example.org/x/nb") == "/Users/<user>/x/nb"
+    assert C.redact("key dapi" + "0" * 32) == "key <redacted>"
+    assert C.redact("password=hunter2 rest") == "password=<redacted> rest"
+    assert C.redact({"client_secret": "s3", "level": "CAN_QUERY"}) == {"client_secret": "<redacted>", "level": "CAN_QUERY"}
+    assert not hasattr(C, "load_person_names") and not hasattr(C, "name_tokens")     # no user-name list any more
+
+
+def test_inv_enum_and_key_values_are_never_rewritten():
+    """Reviewer reproduction: a user called 'Can Nguyen' turned CAN_QUERY into <name>_QUERY."""
+    acl = {"access_control_list": [{"user_name": "can.nguyen@example.org", "display_name": "Can Nguyen",
+                                    "all_permissions": [{"permission_level": "CAN_QUERY"}]}]}
+    r = I.record("workspace", "serving_endpoint", "databricks-x", "serving-endpoints", "configuration",
+                 attrs={"acl": I.acl_summary(acl)})
+    assert json.loads(r["attributes"])["acl"] == [{"type": "user", "level": "CAN_QUERY", "inherited": None}]
+    s = I.record("workspace", "setting", "", "workspace-settings-v2", "can_view_cluster_permission", effective=True)
+    assert s["key"] == "can_view_cluster_permission"
+    p = I.record("catalog", "privilege", "main", "information_schema.catalog_privileges", "USE_CATALOG")
+    assert p["key"] == "USE_CATALOG" and "Nguyen" not in json.dumps([r, s, p])
+
+
+def test_inv_custom_app_names_with_personal_names_are_never_stored():
+    """Reviewer reproductions: short names (Li Wu) slipped past the name list; both names are now withheld."""
+    for name in ("Li Wu personal app", "Jane Roe personal app"):
+        it = {"integration_id": "c9", "name": name, "redirect_urls": ["https://liwu.example.org/cb",
+                                                                     "http://localhost:9/cb"]}
+        rec = I.integration_record(it, False, True)
+        dumped = json.dumps(rec)
+        assert name not in dumped and "Wu" not in dumped and "Roe" not in dumped and "liwu" not in dumped
+        assert rec["key"] == I.name_hash(name) == I.name_hash(name)        # stable
+        assert json.loads(rec["attributes"])["redirect_host_classes"] == ["loopback", "other"]
+    hinted = I.integration_record({"integration_id": "c1", "name": "Li Wu claude mcp bridge"}, False, True)
+    assert json.loads(hinted["attributes"])["ai_or_mcp_hints"] == ["claude", "mcp"]   # from the name, before hashing
+
+
+def test_inv_names_users_choose_are_hashed_platform_names_kept():
+    assert I.name_ref("system.ai.claude-x") == "system.ai.claude-x" and I.name_ref("databricks-gpt") == "databricks-gpt"
+    assert I.name_ref("account users") == "account users" and I.name_ref("samples.bakehouse.t") == "samples.bakehouse.t"
+    assert I.name_ref("jane_roe_catalog") == I.name_hash("jane_roe_catalog") and I.name_ref(None) is None
+    assert I.principal_ref("jane-roe-team") == {"type": "group", "name": I.name_hash("jane-roe-team")}
+    assert I.folder_class("/Users/someone@example.org/x") == "user" and I.folder_class("/Shared/a") == "shared"
 
 
 def test_inv_email_recipient_setting_value_is_withheld():
@@ -542,20 +573,21 @@ def test_inv_email_recipient_setting_value_is_withheld():
     assert recs["some_flag"]["effective_value"] == "true"                          # booleans are kept
 
 
-def test_inv_genie_parent_path_and_permission_error_are_sanitized():
-    """Reviewer reproduction: Genie parent_path and raw error messages kept e-mail addresses."""
+def test_inv_genie_names_paths_and_error_messages_are_withheld():
+    """Reviewer reproductions: Genie parent_path and raw error messages kept e-mail addresses; titles are free text."""
     err = HTTP(403, "User someone@example.org does not have permission to read /Users/someone@example.org/x")
     err.error_code = "PERMISSION_DENIED"
     api = FakeApi({"/api/2.0/genie/spaces/s1": {"space_id": "s1", "parent_path": "/Users/someone@example.org/genie"},
-                   "/api/2.0/genie/spaces": {"spaces": [{"space_id": "s1", "title": "t"}]},
+                   "/api/2.0/genie/spaces": {"spaces": [{"space_id": "s1", "title": "Jane Roe's sales",
+                                                         "description": "for Li Wu"}]},
                    "/api/2.0/permissions/genie/s1": err})
     recs, _ = I.WorkspaceInventory(NS(api_client=api), lambda q: [], "42").a07()
     dumped = json.dumps(recs)
-    assert "someone" not in dumped and "example.org" not in dumped
+    assert "someone" not in dumped and "example.org" not in dumped and "Jane" not in dumped and "Wu" not in dumped
     a = json.loads(recs[0]["attributes"])
-    assert a["parent_path"] == "/Users/<user>/genie"
-    assert a["errors"] == [{"class": "HTTP", "code": "PERMISSION_DENIED",
-                            "message": "User <email> does not have permission to read /Users/<user>/x"}]
+    assert a["parent_folder"] == "user" and "parent_path" not in a
+    assert a["title_hash"] == I.name_hash("Jane Roe's sales") and a["description_hash"] == I.name_hash("for Li Wu")
+    assert a["errors"] == [{"class": "HTTP", "code": "PERMISSION_DENIED"}]                    # no message text
     assert recs[0]["collection_state"] == "denied"
 
 

@@ -86,7 +86,7 @@ from dataclasses import dataclass, field
 
 from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, RUN_MODES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
                     RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
-                    group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, load_person_names, name, persona_identities, prefix_ok, principal, redact,
+                    group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal, redact,
                     q, sealed_table_drop_decision, verify_sealed_table_id)
 import inventory as inv
 
@@ -3807,8 +3807,7 @@ class Runner:
         if st != ST_RUN:
             results = {tid: (inv.not_collected_records(tid, why), "not collected") for tid in inv.ACCOUNT_CHECKS}
         else:
-            self.log(f"account inventory: collecting {', '.join(inv.ACCOUNT_CHECKS)} (read-only); personal-name "
-                     "redaction: " + load_person_names(lambda p, q_: self.w.api_client.do("GET", p, query=q_)))
+            self.log(f"account inventory: collecting {', '.join(inv.ACCOUNT_CHECKS)} (read-only)")
             results = inv.AccountInventory(self.account, self.org_workspace_id(), self.host).collect()
         self.write_inventory(dep, suite, results, "shell")
 
