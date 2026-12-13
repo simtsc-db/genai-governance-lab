@@ -728,6 +728,29 @@ def test_si_cli_install_created_warehouse_uses_the_overlay_and_remembers_the_id(
             ["install", "audit", "--catalog", "c", "--yes", "--create-warehouse"], d, w))
 
 
+def test_si_shell_and_git_folder_warehouse_choices_never_mix():
+    """Review item 3: ./lab install stops (before any question, preview or saved setting) when databricks.yml itself
+    enables a warehouse choice; preflight stops when both a tracked choice and the installer's overlay are active."""
+    for line in ("warehouse/existing.yml", "warehouse/lab_created.yml"):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "databricks.yml"), "w").write(f"include:\n  - resources/*.yml\n  - {line}\n")
+            msg = raises(lambda: _install(["install", "audit", "--catalog", "c", "--yes", "--create-warehouse"], d,
+                                          _cli_ws(*WHS)))
+            assert line in msg and "comment out" in msg and R.OVERLAY_FILE in msg
+            assert not os.path.exists(os.path.join(d, R.OVERLAY_FILE)) and CLI.load_settings(d, "audit") == {}
+    r, w, tables, fs = _preflight_runner("audit")
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "databricks.yml"), "w").write("include: [warehouse/existing.yml]\n")
+        os.makedirs(os.path.dirname(os.path.join(d, R.OVERLAY_FILE)))
+        open(os.path.join(d, R.OVERLAY_FILE), "w").write(open(os.path.join(REPO, "warehouse", "existing.yml")).read())
+        r.source_dir = d
+        stop = [x for _, i, x in r.preflight()["blockers"] if i == "SQL warehouse choice"]
+        assert stop and "Use one workflow" in stop[0]
+        os.remove(os.path.join(d, R.OVERLAY_FILE))                             # the Git-folder workflow alone: fine
+        assert not [1 for _, i, _ in r.preflight()["blockers"] if i == "SQL warehouse choice"]
+    assert R.tracked_warehouse_choices(REPO) == []                             # the shipped databricks.yml: none
+
+
 def test_si_warehouse_choice_files_collide_on_purpose():
     ex, cr = _yaml("warehouse/existing.yml"), _yaml("warehouse/lab_created.yml")
     assert set(ex) == {"scripts", "variables"} and "default" not in ex["variables"]["warehouse_id"]
@@ -1639,13 +1662,16 @@ def test_si_uninstall_never_trusts_an_identity_store_others_can_write():
     assert isinstance(_exc(lambda: r.store().open(create=False)), R.Unprotected)
 
 
-def _owner_runner(owner, owner_kind, extra_writers=()):
-    """A lab preflight runner whose catalog is owned by `owner` (an identity of `owner_kind`), with write grants for
-    the caller, the owner and `extra_writers`."""
+def _owner_runner(owner, owner_kind, extra_writers=(), owner_grants=True, fail=None):
+    """A lab preflight runner whose catalog is owned by `owner`, with write grants for the caller, the owner (unless
+    owner_grants is False) and `extra_writers`. owner_kind: the SCIM kind(s) that have identities named `owner` (a
+    str, a list of kinds, or None); fail: a SCIM path whose lookup errors."""
+    kinds = [owner_kind] if isinstance(owner_kind, str) else list(owner_kind or [])
     sp_app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
     eff = {"privilege_assignments": [
         {"principal": "someone", "privileges": [{"privilege": "ALL_PRIVILEGES"}, {"privilege": "MANAGE"}]},
-        {"principal": owner, "privileges": [{"privilege": "ALL_PRIVILEGES"}, {"privilege": "MANAGE"}]},
+    ] + ([{"principal": owner, "privileges": [{"privilege": "ALL_PRIVILEGES"}, {"privilege": "MANAGE"}]}]
+         if owner_grants and owner != "someone" else []) + [
         {"principal": "account users", "privileges": [{"privilege": "READ_METADATA", "inherited_from_type": "METASTORE"}]}]
         + [{"principal": x, "privileges": [{"privilege": "MODIFY"}]} for x in extra_writers]}
     scim = {"service_principal": ("ServicePrincipals", "applicationId"), "user": ("Users", "userName"),
@@ -1656,11 +1682,15 @@ def _owner_runner(owner, owner_kind, extra_writers=()):
             return eff
         for kind, (path, key) in scim.items():
             if p.endswith("/scim/v2/" + path):
-                return {"Resources": [{key: owner, "id": "1"}] if owner_kind == kind else []}
+                if fail and fail == path:
+                    raise RuntimeError("HTTP 503")
+                n = kinds.count(kind)
+                return {"Resources": [{key: owner, "id": f"{kind}-{i}"} for i in range(n)]}
         return {"Resources": []}
     r, w, tables, fs = _preflight_runner("lab")
     w.api_client = NS(do=api)
     w.catalogs = NS(get=lambda c: NS(name=c, owner=owner))
+    r._trusted = None                                   # resolve the owner for real
     return r, w, tables, fs, sp_app
 
 
@@ -1684,18 +1714,56 @@ def test_si_catalog_owned_by_a_group_or_unknown_is_not_trusted():
     r, w, tables, fs, _ = _owner_runner("lab_owners", "group")
     assert r.trusted_writers() == {"someone"}
     stop = [d for _, i, d in r.preflight()["blockers"] if i == "catalog write access"]
-    assert stop and "lab_owners" in stop[0] and "its owner is a group" in stop[0]
+    assert stop and "lab_owners" in stop[0] and "a group" in stop[0]
     # an owner that doesn't resolve to exactly one identity, or isn't a valid name, is not trusted
     app = "b" * 8 + "-0000-0000-0000-" + "b" * 12
     r2, *_ = _owner_runner(app, None)
     assert r2.trusted_writers() == {"someone"}
-    assert R.owner_identity_kind(NS(api_client=NS(do=lambda *a, **k: {"Resources": [{}]})), 'x" or "1') is None
+    assert R.resolve_owner(NS(api_client=NS(do=lambda *a, **k: {"Resources": [{}]})), 'x" or "1')[0] is None
+
+
+def _write_stop(r):
+    return [d for _, i, d in r.preflight()["blockers"] if i == "catalog write access"]
+
+
+def test_si_catalog_owner_must_resolve_unambiguously_independent_of_grants():
+    """Review item 1: the owner's type is never inferred from its spelling, and a group is refused even when no
+    explicit write grant shows up for it."""
+    app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
+    # a group owner with no explicit grants at all: still refused (it can write as the owner)
+    r, *_ = _owner_runner("lab_owners", "group", owner_grants=False)
+    stop = _write_stop(r)
+    assert stop and "its owner isn't trusted" in stop[0] and "a group" in stop[0]
+    # a name a user AND a group share: ambiguous, refused (an e-mail-like name is not proof of a user)
+    r, *_ = _owner_runner("owner@example.invalid", ["user", "group"], owner_grants=False)
+    assert "a group" in _write_stop(r)[0] and "owner@example.invalid" not in r.trusted_writers()
+    # a UUID-shaped name that is also a group's displayName: refused
+    r, *_ = _owner_runner(app, ["service_principal", "group"])
+    assert _write_stop(r) and app not in r.trusted_writers()
+    # two users, or a user and a service principal, with the name: ambiguous
+    for kinds in (["user", "user"], ["user", "service_principal"]):
+        r, *_ = _owner_runner("owner@example.invalid", kinds, owner_grants=False)
+        assert "doesn't resolve to exactly one" in _write_stop(r)[0], kinds
+    # nothing resolves, or a lookup fails: refused
+    r, *_ = _owner_runner("owner@example.invalid", None, owner_grants=False)
+    assert "doesn't resolve to exactly one" in _write_stop(r)[0]
+    r, *_ = _owner_runner(app, "service_principal", fail="Groups")
+    assert "can't be resolved" in _write_stop(r)[0] and app not in r.trusted_writers()
+    # accepted: a single service principal owner, and the deployer as owner (with or without explicit grants)
+    r, *_ = _owner_runner(app, "service_principal")
+    assert not _write_stop(r) and r.trusted_writers() == {"someone", app}
+    r, *_ = _owner_runner("someone", "user")
+    assert not _write_stop(r) and r.owner_refusal() is None
+    # the identity store applies the same owner rule (a group owner without grants makes it untrusted)
+    r, w, *_ = _owner_runner("lab_owners", "group", owner_grants=False)
+    w.tables = NS(get=lambda full: NS(owner="someone", table_id="t"))
+    assert "catalog owner" in raises(lambda: r.store(r._dep).check_protected(), R.Unprotected)
 
 
 def test_si_identity_store_trusts_the_same_single_identity_owner():
     app = "a" * 8 + "-0000-0000-0000-" + "a" * 12
     r, w, tables, fs, _ = make()
-    r._trusted = {"someone", app}
+    r._trusted, r._owner_refusal = {"someone", app}, None
     eff = {"privilege_assignments": [{"principal": app, "privileges": [
         {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "cat"}]}]}
     r.api = lambda m, p, query=None, body=None: eff
@@ -1804,6 +1872,52 @@ def test_si_uninstall_finishes_everything_else_while_service_principals_wait_for
     assert out["phases"]["identities"] == "done"
     cp = R.unseal(fs.files[home[0]], "cp")
     assert cp["complete"] and {x["state"] for x in cp["receipts"]} == {"deleted"}
+
+
+def test_si_pending_identities_survive_a_folder_failure_after_the_store_was_dropped():
+    """Review item 2 (reproduction): identities pending an account admin, the identity store already dropped, then
+    the folder cleanup fails. The resume must use the sealed checkpoint's receipts, not stop on the missing tables."""
+    r, w, tables, fs, live, ws_sps, destroyed = _pending_setup()
+    real = r._destroy
+
+    def failing(kind, rid, cp, st_):
+        if kind == "bundle_folder":
+            raise R.Stop("couldn't delete x (TEMPORARILY_UNAVAILABLE): uninstall again to resume")
+        return real(kind, rid, cp, st_)
+    r._destroy = failing
+    assert "uninstall again to resume" in raises(lambda: r.teardown(apply=True))
+    home = [p for p in fs.files if "teardown-checkpoint-" in p]
+    cp = R.unseal(fs.files[home[0]], "cp")
+    assert "runner_tables:cat.lab_s" in cp["phases"]["destroyed"] and "bundle_folder:" + ROOT not in \
+        cp["phases"]["destroyed"] and cp["phases"]["identities"] == "pending_account_admin"
+    assert not [t for t in tables.t if "identity_receipts" in t]               # the store tables are gone
+
+    def resumed():
+        r2, w2, *_ = make(fs=fs, tables=tables)
+        r2.api, r2.w.service_principals = r.api, w.service_principals
+        r2._dep = None
+        r2.w.jobs = NS(list=lambda name=None: [])                                # the deployment's jobs are gone
+        r2._destroy = real
+        return r2
+    # a tampered checkpoint copy is refused (its checksum no longer matches), nothing more is done
+    good = fs.files[home[0]]
+    fs.files[home[0]] = good.replace("pending_account_admin", "deleted")
+    n = len(destroyed)
+    assert "checksum" in raises(lambda: resumed().teardown(apply=True))
+    assert len(destroyed) == n
+    fs.files[home[0]] = good
+    # resume 1: the folder cleanup completes; the service principal still waits for an account admin
+    msg = raises(lambda: resumed().teardown(apply=True), R.PendingAccountAdmin)
+    assert "labtest-outsider" in msg and [k for k, _ in destroyed][-1] == "bundle_folder"
+    cp = R.unseal(fs.files[home[0]], "cp")
+    assert "bundle_folder:" + ROOT in cp["phases"]["destroyed"] and not cp["complete"]
+    assert {x["state"] for x in cp["receipts"] if x["kind"] == "service_principal"} == {"pending_account_admin"}
+    # an account admin deletes it: the next resume confirms the 404 and completes
+    del live["501"]
+    out = resumed().teardown(apply=True)
+    cp = R.unseal(fs.files[home[0]], "cp")
+    assert out["phases"]["identities"] == "done" and cp["complete"]
+    assert {x["state"] for x in cp["receipts"]} == {"deleted"}
 
 
 def test_si_still_present_service_principal_keeps_the_checkpoint_open():

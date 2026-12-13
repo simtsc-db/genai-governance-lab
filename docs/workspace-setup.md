@@ -71,6 +71,13 @@ preflight checks items 4 and 5 and lists the rest as a *manual step*.
    groups can't clash with groups your IdP pushes. *(preflight reads the setting when it can)*
 6. **Are lab identities allowed in this account at all, or only in a sandbox workspace, and what should teardown
    remove?** Uninstall removes only identities the lab created and recorded (see [Uninstall](#uninstall)).
+7. **Who can delete the persona service principals afterwards?** A workspace admin can create them, but on some
+   accounts only an **account admin** can delete an account service principal (seen live: the delete is refused even
+   for service principals the same admin created). Then uninstall removes everything else, takes the service
+   principals' workspace access away and lists them for an account admin ([below](#uninstall)). To avoid that step,
+   run the lab as an account admin, or have an account admin (or your IdP) pre-create the personas and use the
+   manual fallback (`manual_app_ids` / `manual_groups`, [Personas](#personas)): uninstall never deletes provided
+   identities.
 
 ## Prerequisites
 * A **workspace admin** runs the lab (checklist item 4), with `CREATE SCHEMA` and `MANAGE` on the catalog.
@@ -82,7 +89,9 @@ preflight checks items 4 and 5 and lists the rest as a *manual step*.
   found doesn't have exactly the versions pinned in `src/constraints.txt`, `./lab` installs them into
   `.databricks/lab/venv` (once) and uses that.
 * `lab` only: a catalog in which **only you and the catalog's owner** can write (MODIFY / MANAGE / ALL PRIVILEGES,
-  directly or inherited); the owner counts only if it is a single user or service principal, not a group. The lab
+  directly or inherited). The owner counts only if its name resolves unambiguously, in workspace and account SCIM,
+  to exactly one user or one service principal and **no group** has that name; a group, an ambiguous or an
+  unresolvable owner is refused even when it holds no explicit grant (an owner can always write). The lab
   keeps its manifest and identity receipts in its schema, so preflight stops in a catalog others can write. The
   `audit` target has no such records and works in any catalog.
 * `lab` only: you can manage the permissions of the warehouse (workspace admin, or `CAN_MANAGE` on it), because the
@@ -124,6 +133,15 @@ settings and run `databricks bundle validate --strict` and `databricks bundle de
 redeploy (for example after pulling a new version); a redeploy through `./lab install` re-seals the deployment's
 inventory (see [Uninstall](#uninstall)). After a Git-folder redeploy, the next `run` shows *re-seal* in its preflight
 and re-seals only once you confirm.
+
+**Shell or Git folder: one warehouse choice per checkout.** `./lab install` keeps its warehouse choice in the
+untracked `.databricks/lab/warehouse/choice.yml`; the Git folder keeps it in `databricks.yml` (an uncommented
+`- warehouse/...` include line). The two never mix: `./lab install` stops before asking anything if `databricks.yml`
+enables a choice line, and preflight stops if both are active. To switch a checkout from the Git-folder workflow to
+the shell, comment the include line out again; to switch from the shell to the Git-folder workflow, delete
+`.databricks/lab/warehouse/choice.yml` (a Git folder never contains it: it is untracked). Uninstall first if the
+target is installed: a deployment is removed by the workflow's own runner either way, but its warehouse choice is
+fixed at deploy time.
 
 **Git folder.** Workspace > your user folder > **Create > Git folder**, paste the repository URL, check out the branch
 (your Git credentials need read access: Settings > Linked accounts). Edit the `catalog` / `prefix` defaults in
@@ -266,7 +284,15 @@ uninstall still removes those. You still need the Service Principal User role on
      identities with a **receipt**, only if the live ID, displayName and (service principals) applicationId all
      match it, and verifies each is gone. Only a structured not-found counts as gone, never an error message.
      Provided identities are released, not deleted. Anything else is **unresolved**: it stays recorded and the
-     teardown stops before touching the schemas or jobs;
+     teardown stops before touching the schemas or jobs.
+     **Exception: service principals waiting for an account admin.** Where the account refuses a workspace admin's
+     delete of an account service principal (checklist item 7), that is not a failure: the runner removes the
+     service principal's workspace assignment instead (verified, only if it still matches the receipt), records it
+     as *pending account admin* and goes on. Everything else is removed as usual; uninstall then ends by listing each
+     waiting service principal (name, account ID, application ID) for an account admin (Account console > User
+     management > Service principals). Afterwards run `uninstall` again: it resumes from the sealed checkpoint in
+     your home folder (also when the identity store and the deployment folder are already gone; the receipts are
+     kept in that checkpoint, verified by its checksum), confirms each one is gone (structured 404) and completes;
   4. removes this deployment's own bundle resources, as recorded in its bundle state and generation record: model service,
      the results dashboard (only if its ID is in the bundle state **and** the sealed inventory and it still lives in
      the deployment folder), the

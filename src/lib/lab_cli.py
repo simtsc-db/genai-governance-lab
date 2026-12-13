@@ -32,9 +32,9 @@ sys.path.insert(0, HERE)
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 from checks import lab_names  # noqa: E402
-from runner import (OVERLAY_FILE, TARGETS, WAREHOUSE_CHOICES, ConfigError, NotConfirmed, Runner,  # noqa: E402
-                    Stop, dashboard_title, lab_warehouse_check, lab_warehouse_name, parse_config, render_table,
-                    rows_csv, warehouse_label)
+from runner import (OVERLAY_FILE, TARGETS, WAREHOUSE_CHOICES, WORKFLOW_CONFLICT, ConfigError,  # noqa: E402
+                    NotConfirmed, Runner, Stop, dashboard_title, lab_warehouse_check, lab_warehouse_name,
+                    parse_config, render_table, rows_csv, tracked_warehouse_choices, warehouse_label)
 
 STATE_DIR = os.path.join(".databricks", "lab")          # gitignored (.databricks/)
 _PROFILE_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
@@ -268,6 +268,10 @@ def install_preview(target: str, cfg, host: str, user: str, warehouse_note: str,
 
 def install(args, root: str, run=subprocess.run, read=input) -> int:
     target = args.target
+    tracked = tracked_warehouse_choices(root)
+    if tracked:                                       # before any question, preview or saved setting
+        raise Stop(f"databricks.yml already enables {', '.join(WAREHOUSE_CHOICES[k] for k in tracked)}. "
+                   + WORKFLOW_CONFLICT)
     saved = load_settings(root, target)
     was_uninstalled = bool(saved.get("uninstalled"))
     s = merged_settings(args, saved)

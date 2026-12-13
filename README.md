@@ -89,6 +89,10 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
 * `lab` only: permission to create account service principals and groups (or pre-provisioned personas, see
   [workspace-setup.md](docs/workspace-setup.md#personas)), and `SELECT` on `system.access.audit` and
   `system.ai_gateway.usage` for the evidence run.
+* `lab` only: a workspace admin can create the persona service principals, but on some accounts only an **account
+  admin** can delete them. Uninstall then removes everything else and lists the service principals for an account
+  admin; run it again afterwards to finish. To avoid that, run the lab as an account admin, or have an account admin
+  pre-create the personas (manual fallback: `manual_app_ids` / `manual_groups`).
 * With *Enforce Unity Gateway* on, `databricks-*` pay-per-token endpoints are disabled, so tests that rely on them
   (V-01, V-02, S-01, F-02) report SKIP. See the [migration guide](https://docs.databricks.com/aws/en/ai-gateway/migrate-to-unity-gateway).
 

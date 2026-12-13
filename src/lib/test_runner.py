@@ -130,6 +130,7 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
                  sleep=lambda s: None, tables=tables, list_dir=fs.list)
     # run-time discovery and the parts of `run` that talk to other services (tested separately)
     r._wh, r._endpoints = ("w1", "test warehouse"), {}
+    r._trusted, r._owner_refusal = {"someone"}, None   # catalog owner verified (tested in test_simple_install)
     r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": []}
     r.schedule_evidence = lambda *a, **k: None
     if cfg.action != "results":                 # the results tests use the real one

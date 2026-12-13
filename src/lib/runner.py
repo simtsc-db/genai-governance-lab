@@ -548,29 +548,36 @@ def unseal(text: str, what: str) -> dict:
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
-def owner_identity_kind(w, owner: str) -> str | None:
-    """'user' | 'service_principal' | 'group' | None (unknown) for a Unity Catalog owner name, from workspace SCIM.
-    UC names a service principal by its application ID, a user by userName, a group by displayName. Only an exact,
-    single match counts; anything else is unknown (and then not trusted)."""
+OWNER_LOOKUPS = (("user", "Users", "userName"), ("service_principal", "ServicePrincipals", "applicationId"),
+                 ("group", "Groups", "displayName"))
+WORKSPACE_SCIM = "/api/2.0/preview/scim/v2"
+
+
+def resolve_owner(w, owner: str) -> tuple:
+    """('user' | 'service_principal', None) only if the Unity Catalog owner name is unambiguous: exactly one user
+    (userName) or exactly one service principal (applicationId) has it, and NO group (displayName) has it, in the
+    workspace's and the account's SCIM. Never inferred from how the name is spelled. Anything else -> (None, why):
+    a group, a name several identities share, a name nothing resolves to, or a lookup that failed."""
     try:
         principal(owner, "catalog owner")          # validated before it goes into a SCIM filter
     except ValueError:
-        return None
-
-    def found(kind, flt, key):
-        try:
-            r = w.api_client.do("GET", f"/api/2.0/preview/scim/v2/{kind}", query={"filter": flt}) or {}
-        except Exception:  # noqa: BLE001
-            return False
-        return [x for x in (r.get("Resources") or []) if str(x.get(key) or "").lower() == owner.lower()]
-    if _UUID_RE.fullmatch(owner.lower()):
-        sp = found("ServicePrincipals", f'applicationId eq "{owner}"', "applicationId")
-        return "service_principal" if sp and len(sp) == 1 else None
-    if "@" in owner:
-        u = found("Users", f'userName eq "{owner}"', "userName")
-        return "user" if u and len(u) == 1 else None
-    g = found("Groups", f'displayName eq "{owner}"', "displayName")
-    return "group" if g else None
+        return None, f"the owner {owner!r} is not a valid principal name"
+    hits = {kind: set() for kind, _, _ in OWNER_LOOKUPS}
+    for kind, path, key in OWNER_LOOKUPS:
+        for base in (WORKSPACE_SCIM, ACCOUNT_SCIM):
+            try:
+                r = w.api_client.do("GET", f"{base}/{path}", query={"filter": f'{key} eq "{owner}"'}) or {}
+            except Exception as e:  # noqa: BLE001 - unresolvable: refused
+                return None, f"the owner {owner} can't be resolved ({kind} lookup failed: {first_line(e, 100)})"
+            hits[kind] |= {str(x.get("id") or x.get(key)) for x in (r.get("Resources") or [])
+                           if str(x.get(key) or "").lower() == owner.lower()}
+    if hits["group"]:
+        return None, f"the owner {owner} is (or shares its name with) a group: every member of it could write"
+    n = len(hits["user"]) + len(hits["service_principal"])
+    if n != 1:
+        return None, (f"the owner {owner} doesn't resolve to exactly one user or service principal "
+                      f"({len(hits['user'])} user(s), {len(hits['service_principal'])} service principal(s))")
+    return ("user" if hits["user"] else "service_principal"), None
 
 
 def unexpected_writers(effective: dict, allowed: set) -> list:
@@ -853,29 +860,47 @@ def _v(x):
     return getattr(x, "value", x)
 
 
-def warehouse_choice(source_dir: str | None) -> str | None:
-    """'existing' | 'created' | 'both' | None: the SQL warehouse choice a bundle source makes (databricks.yml's include
-    lines, plus the overlay ./lab install writes). Used before anything is deployed, to check choice B early."""
+def tracked_warehouse_choices(source_dir: str | None) -> list:
+    """The warehouse choice files databricks.yml itself includes (the Git-folder workflow): [] | ['existing'] | ..."""
     import yaml
     if not source_dir:
-        return None
-    found = set()
+        return []
     try:
         with open(os.path.join(source_dir, "databricks.yml")) as f:
             inc = (yaml.safe_load(f) or {}).get("include") or []
     except (OSError, ValueError, AttributeError):
         inc = []
-    found |= {k for k, path in WAREHOUSE_CHOICES.items() if path in inc}
+    return [k for k, path in WAREHOUSE_CHOICES.items() if path in inc]
+
+
+def warehouse_choice(source_dir: str | None) -> str | None:
+    """'existing' | 'created' | 'both' | None: the SQL warehouse choice a bundle source makes (databricks.yml's include
+    lines, plus the overlay ./lab install writes). Used before anything is deployed, to check choice B early, and to
+    stop when the Git-folder choice and the installer's choice are both active."""
+    import yaml
+    if not source_dir:
+        return None
+    found = set(tracked_warehouse_choices(source_dir))
+    tracked = len(found)
     try:
         with open(os.path.join(source_dir, OVERLAY_FILE)) as f:
             ov = yaml.safe_load(f) or {}
-        found.add("created" if ((ov.get("resources") or {}).get("sql_warehouses")) else "existing")
+        ov_choice = "created" if ((ov.get("resources") or {}).get("sql_warehouses")) else "existing"
     except (OSError, ValueError, AttributeError):
-        pass
+        ov_choice = None
+    if ov_choice and tracked:
+        return "both"                               # databricks.yml chooses AND ./lab install's overlay chooses
+    if ov_choice:
+        found.add(ov_choice)
     return "both" if len(found) > 1 else (found.pop() if found else None)
 
 
 OVERLAY_FILE = os.path.join(".databricks", "lab", "warehouse", "choice.yml")   # written by ./lab install
+WORKFLOW_CONFLICT = (
+    "databricks.yml includes a warehouse choice file (the Git-folder workflow) and ./lab install writes its own "
+    f"choice ({OVERLAY_FILE}). Use one workflow: for ./lab install, comment out the `- warehouse/...` include line "
+    f"in databricks.yml again; for the Git folder, delete {OVERLAY_FILE} (docs/workspace-setup.md, 'Shell or Git "
+    "folder')")
 
 
 def warehouse_kind(wh) -> str:
@@ -1606,6 +1631,9 @@ class IdentityStore:
             except Exception as e:  # noqa: BLE001
                 raise Stop(f"can't read the effective permissions of {f} ({first_line(e, 120)}): protection unproven")
             problems += [f"{f}: {x}" for x in unexpected_writers(eff, self.r.trusted_writers())]
+            refused = self.r.owner_refusal()
+            if refused and f"catalog owner: {refused}" not in problems:
+                problems.append(f"catalog owner: {refused}")
             owner = self.r.table_owner(f)
             if owner != me:
                 problems.append(f"{f}: owned by {owner}, not {me}")
@@ -2112,6 +2140,9 @@ class Runner:
                     add(ST_STOP, "catalog write access", why)
         except Exception as e:  # noqa: BLE001
             add(ST_STOP, "catalog", f"{cfg.catalog} is not readable: {first_line(e, 150)}")
+        if warehouse_choice(self.source_dir) == "both":
+            add(ST_STOP, "SQL warehouse choice", "two warehouse choices are active in this checkout: "
+                + WORKFLOW_CONFLICT)
         dep = gen = None
         try:
             dep = self.deployment()
@@ -2265,21 +2296,28 @@ class Runner:
         return "create"
 
     def trusted_writers(self) -> set:
-        """Who may hold write privileges where the lab keeps its records: you, and the catalog's owner if it is a
-        single identity (a user or a service principal). A catalog owner can always write in its catalog whatever the
+        """Who may hold write privileges where the lab keeps its records: you, and the catalog's owner only if its name
+        resolves unambiguously to one user or one service principal and no group has it (resolve_owner). A catalog owner can always write in its catalog whatever the
         grants say (like a metastore admin), so refusing it would only rule out every catalog you don't own. A group
         owner is not trusted: every other member of it could write. Cached per run."""
         if getattr(self, "_trusted", None) is None:
             trusted = {self.me.user_name}
             try:
                 owner = str(self.w.catalogs.get(self.cfg.catalog).owner or "")
-            except Exception:  # noqa: BLE001 - unknown owner: trust nobody else
-                owner = ""
-            kind = owner_identity_kind(self.w, owner) if owner and owner != self.me.user_name else None
-            if kind in ("user", "service_principal"):
-                trusted.add(owner)
-            self._trusted, self._owner_kind = trusted, kind
+            except Exception as e:  # noqa: BLE001 - unknown owner: trust nobody else
+                owner, why = "", f"the owner of {self.cfg.catalog} can't be read ({first_line(e, 100)})"
+            else:
+                kind, why = resolve_owner(self.w, owner) if owner else (None, f"{self.cfg.catalog} has no owner")
+                if kind in ("user", "service_principal"):
+                    trusted.add(owner)
+            self._trusted, self._owner_refusal = trusted, why
         return self._trusted
+
+    def owner_refusal(self) -> str | None:
+        """None if the catalog's owner resolved unambiguously to one user or service principal, else why it is
+        refused. Checked on its own: a group owner can write without any explicit grant showing up."""
+        self.trusted_writers()
+        return getattr(self, "_owner_refusal", "the catalog owner wasn't verified")
 
     def catalog_writers_check(self) -> str | None:
         """lab target: None if only the caller can write in the catalog (directly or inherited), else why not. The lab's
@@ -2290,15 +2328,17 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             return f"can't read the effective permissions of {self.cfg.catalog} ({first_line(e, 120)})"
         others = unexpected_writers(eff, self.trusted_writers())
-        if not others:
+        refused = self.owner_refusal()
+        if not others and not refused:
             return None
         who = sorted({o.split(":")[0] for o in others})
-        owner_note = {"group": " (its owner is a group: every member of it could write)",
-                      None: ""}.get(getattr(self, "_owner_kind", None), "")
-        return (f"{len(who)} other principal(s) can write in {self.cfg.catalog} (MODIFY / MANAGE / ALL PRIVILEGES, directly "
-                f"or inherited), e.g. {', '.join(who[:3])}{owner_note}. The lab's manifest and identity receipts must be "
-                "writable only by you and the catalog's owner: use a catalog nobody else can write (a metastore admin "
-                "can create one for the lab). The audit target has no such records and works here")
+        found = (f"{len(who)} other principal(s) can write in {self.cfg.catalog} (MODIFY / MANAGE / ALL PRIVILEGES, "
+                 f"directly or inherited), e.g. {', '.join(who[:3])}" if who else "")
+        owner = f"its owner isn't trusted: {refused}" if refused else ""
+        return (f"{'; '.join(x for x in (found, owner) if x)}. The lab's manifest and identity receipts must be "
+                "writable only by you and a catalog owner that is exactly one user or service principal: use a catalog "
+                "nobody else can write (a metastore admin can create one for the lab). The audit target has no such "
+                "records and works here")
 
     def manual_steps_index(self) -> list:
         try:
@@ -3345,11 +3385,19 @@ class Runner:
         st = self.store(dep) if dep.mode == "demo" else None
         store_ok = False
         if st is not None:
+            ph = (cp or {}).get("phases") or {}
+            # This uninstall already dropped the store (recorded in the sealed checkpoint, whose checksum was verified
+            # when it was loaded): its receipts live on in that checkpoint, e.g. for service principals still waiting
+            # for an account admin while a later step (the folder cleanup) failed.
+            store_dropped = f"runner_tables:{self.cfg.full_schema}" in (ph.get("destroyed") or [])
             try:
-                store_ok = st.open(create=False, verify_protection=False)
+                store_ok = False if store_dropped else st.open(create=False, verify_protection=False)
             except Stop:
-                if not (cp and cp.get("phases", {}).get("identities") == "done"):
+                if ph.get("identities") != "done":
                     raise
+            if store_dropped and ph.get("identities") != "done":
+                self.log("the identity store was dropped earlier in this uninstall: the receipts of the sealed "
+                         "checkpoint are used")
             if store_ok and st.untrusted:
                 self.log("NOTE: the identity store can be written by others: no identity is deleted from its receipts")
         if store_ok and not st.untrusted:

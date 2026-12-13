@@ -25,6 +25,8 @@ include:
   - resources/lab/*.yml      # lab target only (each file attaches its resources under targets.lab)
   - .databricks/lab/warehouse/*.yml   # the SQL warehouse choice ./lab install writes (gitignored; absent otherwise)
   # ---- SQL warehouse: choose exactly ONE (the lab never picks compute). ./lab install chooses for you. ----
+  # Use one workflow per checkout: ./lab install stops if a line below is uncommented, and preflight stops if both
+  # are active (to switch, see docs/workspace-setup.md, "Shell or Git folder").
   # Git folder, before Deploy, uncomment ONE of the two lines:
   #   A) an existing warehouse: also set its ID on the `default:` line in warehouse/existing.yml
   # - warehouse/existing.yml
