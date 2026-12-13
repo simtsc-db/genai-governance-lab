@@ -1044,6 +1044,54 @@ def genie_space_owned(detail, title: str | None, description: str | None) -> boo
     return is_lab_genie_space(title, description, d.get("created_title"))
 
 
+UC_ID_KINDS = ("table", "function", "policy")         # manifest kinds dropped only on an exact live UC ID match
+
+
+def uc_object_id(w, kind: str, object_id: str) -> str | None:
+    """The live, immutable Unity Catalog ID of a lab object: a table's table_id, a function's function_id, an ABAC
+    policy's id (object_id '<catalog>.<schema>:<policy>'). None only for a structured not-found; anything else raises
+    (state can't be proven)."""
+    try:
+        if kind == "table":
+            v = w.tables.get(object_id).table_id
+        elif kind == "function":
+            v = w.functions.get(object_id).function_id
+        elif kind == "policy":
+            sch, _, pol = str(object_id).partition(":")
+            v = w.policies.get_policy("SCHEMA", sch, pol).id
+        else:
+            raise ValueError(f"no Unity Catalog ID for manifest kind {kind!r}")
+    except Exception as e:  # noqa: BLE001
+        if is_not_found(e):
+            return None
+        raise
+    if not v:
+        raise RuntimeError(f"Unity Catalog returned no ID for {kind} {object_id}: state can't be proven")
+    return str(v)
+
+
+def manifest_detail(detail) -> dict:
+    try:
+        d = json.loads(detail) if isinstance(detail, str) else (detail or {})
+    except (TypeError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def uc_drop_decision(detail, live_id: str | None) -> tuple:
+    """Pure: ('drop' | 'gone' | 'manual', why) for a manifest table / function / policy. Dropped only when the live
+    object still has the immutable UC ID the setup recorded right after creating it; a row without one (an older
+    setup) or a replaced object is never dropped (manual review)."""
+    rec = manifest_detail(detail).get("uc_id")
+    if live_id is None:
+        return "gone", "already gone (structured not-found)"
+    if not rec:
+        return "manual", "recorded without its Unity Catalog ID (an older setup): not dropped, manual review"
+    if str(live_id) != str(rec):
+        return "manual", f"replaced since the lab recorded it (ID {rec}, now {live_id}): not dropped, manual review"
+    return "drop", f"Unity Catalog ID {live_id} matches the manifest"
+
+
 MANIFEST_DDL = """CREATE TABLE IF NOT EXISTS {table} (
     kind STRING, object_id STRING, detail STRING, created_by STRING, run_id STRING, created_at TIMESTAMP)"""
 
@@ -1073,6 +1121,31 @@ class Manifest:
                        args={"k": kind, "o": str(object_id), "d": json.dumps(detail or {}, default=str),
                              "s": self.step, "r": self.run_id})
         print("manifest +", kind, object_id)
+
+    def record_uc(self, kind: str, object_id: str, w, replaced_now: bool, detail: dict | None = None) -> str:
+        """Record a table / function / policy with its live immutable UC ID, read right after this run's statement.
+        replaced_now: this run's statement (re)created the object (CREATE OR REPLACE): its new ID replaces a recorded
+        one. Otherwise (CREATE ... IF NOT EXISTS, a table refreshed in place) a recorded ID is never changed, and a
+        row without one is not given one: teardown then sees the difference (manual review)."""
+        live = uc_object_id(w, kind, object_id)
+        if live is None:
+            raise RuntimeError(f"{kind} {object_id} isn't visible right after it was created: not recorded")
+        rows = [r for r in self.items(kind) if r["object_id"] == str(object_id)]
+        if not rows:
+            self.add(kind, object_id, {**(detail or {}), "uc_id": live})
+            return live
+        d = manifest_detail(rows[0]["detail"])
+        if d.get("uc_id") == live:
+            return live
+        if replaced_now:
+            d.update({**(detail or {}), "uc_id": live, "replaced_by_run": self.run_id})
+            self.spark.sql(f"UPDATE {self.table} SET detail = :d WHERE kind = :k AND object_id = :o",
+                           args={"d": json.dumps(d, default=str), "k": kind, "o": str(object_id)})
+            print("manifest ~", kind, object_id, "(re-created by this run)")
+        else:
+            print(f"manifest: {kind} {object_id} has ID {live}, recorded {d.get('uc_id') or 'none'}: not re-recorded "
+                  "(teardown: manual review)")
+        return live
 
     def remove(self, kind: str, object_id: str):
         self.spark.sql(f"DELETE FROM {self.table} WHERE kind = :k AND object_id = :o", args={"k": kind, "o": str(object_id)})

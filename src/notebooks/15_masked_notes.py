@@ -25,7 +25,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, PHONE_SQL, note_issue, q, qp, principal, suite_run_id, first_line, \
-    sealed_table_ids, guarded_sql_write
+    sealed_table_ids, guarded_sql_write, uc_object_id
 
 dbutils.widgets.text("catalog", "main")
 dbutils.widgets.text("schema", "genie_governance_lab")
@@ -33,6 +33,8 @@ C, S = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 T = f"{q(C)}.{q(S)}"
 SEALED = sealed_table_ids(dbutils)
 man = Manifest(spark, C, S, "15_masked_notes", suite_run_id(dbutils))
+from databricks.sdk import WorkspaceClient
+w = WorkspaceClient()                              # immutable UC table IDs for the manifest
 
 import uuid
 CAND_NAME = f"clinical_notes_masked_candidate_{uuid.uuid4().hex[:8]}"   # unique per run, recorded before creation
@@ -76,6 +78,7 @@ except Exception as e:
 print("masking method:", method)
 bad = leaks(CAND)
 n_raw = n_seed
+CAND_ID = man.record_uc("table", f"{C}.{S}.{CAND_NAME}", w, replaced_now=True, detail={"candidate": True})  # created above
 n_cand = spark.table(CAND).count()
 check = ("ok" if not bad and n_cand == n_raw else
          f"error: {len(bad)} rows still contain PII or empty text (e.g. visit_ids {[b['visit_id'] for b in bad[:5]]}); "
@@ -92,7 +95,7 @@ if check == "ok":
     spark.sql(f"""CREATE OR REPLACE TABLE {T}.clinical_notes_masked
                   COMMENT 'Validated masked notes ({method.split(" (")[0]}): no NRIC, phone number or patient name'
                   AS SELECT * FROM {CAND}""")
-    man.add("table", f"{C}.{S}.clinical_notes_masked")
+    man.record_uc("table", f"{C}.{S}.clinical_notes_masked", w, replaced_now=True)
     for g in groups:
         spark.sql(f"GRANT SELECT ON TABLE {T}.clinical_notes_masked TO {qp(g)}")
     print("validated notes published; SELECT granted to:", groups)
@@ -100,8 +103,11 @@ elif spark.catalog.tableExists(f"{C}.{S}.clinical_notes_masked"):
     for g in groups:
         spark.sql(f"REVOKE SELECT ON TABLE {T}.clinical_notes_masked FROM {qp(g)}")
     print("NOT published: candidate failed the leak check; access to the existing masked table revoked")
-spark.sql(f"DROP TABLE IF EXISTS {CAND}")
-man.remove("table", f"{C}.{S}.{CAND_NAME}")
+if uc_object_id(w, "table", f"{C}.{S}.{CAND_NAME}") == CAND_ID:   # still this run's candidate (same UC ID)
+    spark.sql(f"DROP TABLE {CAND}")
+    man.remove("table", f"{C}.{S}.{CAND_NAME}")
+else:                                              # the manifest row stays: teardown lists it for manual review
+    print(f"candidate {CAND_NAME} changed or is gone: not dropped (teardown lists it for manual review)")
 
 guarded_sql_write(spark, f"{T}.lab_setup_status",
                   f"DELETE FROM {T}.lab_setup_status WHERE key IN ('notes_masking', 'notes_masking_check')", SEALED)

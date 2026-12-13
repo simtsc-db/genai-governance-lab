@@ -35,7 +35,7 @@ Layer 4 comes before Layer 3 to reuse the data from Layer 2.
 
 ## 0 · Before the session (day before)
 > Shell or Git folder: the commands are the same ([workspace-setup.md](workspace-setup.md)). Shell: `./lab ...`;
-> Git folder: Deploy, then the `RUN` notebook with the same action names.
+> Git folder: Deploy, then the `RUN` notebook (Run all); `UNINSTALL` and `EVIDENCE` are separate notebooks.
 
 1. Confirm access: `databricks -p <profile> current-user me` (Git folder: you are signed in already).
 2. Pick a catalog for the sandbox and a `prefix`; agree the identity checklist in
@@ -66,7 +66,7 @@ Layer 4 comes before Layer 3 to reuse the data from Layer 2.
 
 **Run:** in the sandbox the audit already ran as part of `./lab run` (same suite). For a read-only check of another
 workspace: `./lab install audit -p <profile>` then `./lab run -t audit` (Git folder: Deploy target `audit`, then
-`RUN` with target `audit`). For the account-level inventory: `python3 scripts/account_checks.py <account-profile> <workspace-id>`.
+`RUN`, which detects the `audit` deployment). For the account-level inventory: `python3 scripts/account_checks.py <account-profile> <workspace-id>`.
 
 **Audit observations**
 
@@ -281,4 +281,4 @@ window is reported as FAIL for the evidence check, not as a workspace configurat
 1. `./lab results` writes `evidence/results-<target>-<suite>.csv` (latest suite run, including MISSING / PENDING / MANUAL rows) and lists every MANUAL test with its instruction.
 2. Fill in the [evidence template](evidence-template.md) and attach the CSV and `evidence/account_checks.json`.
 3. Compare audit observations with your targets and note owners and dates for any mismatches or open manual checks.
-4. Remove the lab when done: `./lab uninstall` (Git folder: `uninstall-plan`, then `uninstall` with `confirm=yes`). It first shows exactly what will be deleted (only proven `lab_manifest` items, identities with a creation receipt, the dashboard and the evidence schedule) and what is listed for manual review, asks, exports the results, and stops before removing anything else if any deletion fails. It is resumable: run it again after fixing the cause.
+4. Remove the lab when done: `./lab uninstall` (Git folder: the `UNINSTALL` notebook, with its `confirm` widget set to `true`, then back to `false`). It first shows exactly what will be deleted (only proven `lab_manifest` items, identities with a creation receipt, the dashboard and the evidence schedule) and what is listed for manual review, asks, exports the results, and stops before removing anything else if any deletion fails. It is resumable: run it again after fixing the cause.

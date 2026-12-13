@@ -14,6 +14,7 @@ from checks import identity_marker  # noqa: E402
 
 ACCOUNT = "0" * 8 + "-0000-0000-0000-" + "0" * 12
 ROOT = "/Workspace/Users/someone/.bundle/b/workspace"
+BUNDLE_DEP = NS(kind="BUNDLE", metadata_file_path=ROOT + "/state/metadata.json")   # a job deployed from ROOT
 
 
 class NotFound(Exception):
@@ -118,16 +119,16 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
            current_user=NS(me=lambda: NS(user_name="someone", groups=[NS(display="admins")])),
            tables=NS(get=lambda full: _uc_get(tables, full)),
            workspace=NS(get_status=lambda path: NS(object_type="NOTEBOOK")),
-           jobs=NS(get=lambda jid: NS(settings=NS(tasks=[NS(task_key="t", notebook_task=NS(
+           jobs=NS(get=lambda jid: NS(settings=NS(deployment=BUNDLE_DEP, tasks=[NS(task_key="t", notebook_task=NS(
                notebook_path=f"{ROOT}/files/src/notebooks/nb_{jid}", base_parameters={}))]))))
     fs = fs or FakeFS()
 
-    def read(path):                     # the bundle state: an empty one unless a test wrote its own
+    def read(path):                     # the bundle state: the fixture deployment's, unless a test wrote its own
         if path == ROOT + "/state/resources.json" and path not in fs.files:
-            return json.dumps({"state": {}})
+            return json.dumps(state_of(r._dep))
         return fs.read(path)
     r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=read, write_text=fs.write,
-                 sleep=lambda s: None, tables=tables, list_dir=fs.list)
+                 sleep=lambda s: None, tables=tables, list_dir=fs.list, bound_root=ROOT)
     # run-time discovery and the parts of `run` that talk to other services (tested separately)
     r._wh, r._endpoints = ("w1", "test warehouse"), {}
     r._trusted, r._owner_refusal = {"someone"}, None   # catalog owner verified (tested in test_simple_install)
@@ -143,7 +144,43 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
                           schemas={"lab": "cat.lab_s", "lab_tools": "cat.lab_s_tools"},
                           model_services={"lab_chat": "cat.lab_s.labtest_chat"}, source_root=ROOT + "/files",
                           audit_mode="demo", warehouse_id="w1")
+    seal_fixture(r)
     return r, w, tables, fs, calls
+
+
+def state_of(dep) -> dict:
+    """state/resources.json (direct engine) recording exactly the deployment's resources."""
+    st = {}
+    for kind in R.INVENTORY_KINDS:
+        for k, v in sorted((getattr(dep, kind, None) or {}).items()) if dep else ():
+            st[f"resources.{kind}.{k}"] = {"__id__": v}
+    return {"state": st}
+
+
+def fixture_inventory(dep) -> dict:
+    """A sealed inventory (every kind) proving exactly the fixture deployment's resources."""
+    inv = {"deployment_id": "fixture", "seq": 1, "objects": {}, "dirs": [], "kinds": list(R.INVENTORY_KINDS)}
+    inv.update({k: dict(getattr(dep, k)) for k in R.INVENTORY_KINDS if getattr(dep, k, None)})
+    inv["sha256"] = R.inventory_sha(inv)
+    return inv
+
+
+def seal_fixture(r):
+    """Tests of other features don't build a sealed generation record: when the runner's own sealed inventory is
+    absent or doesn't cover every kind (a hand-made one), the fixture seal of the current deployment proves it. The
+    sealed-proof tests restore the real method (unseal_fixture)."""
+    real = R.Runner.sealed_inventory
+
+    def sealed(dep=None):
+        v = real(r, dep)
+        if v and set(R.covered_kinds(v)) == set(R.INVENTORY_KINDS):
+            return v
+        return fixture_inventory(dep or r._dep)
+    r.sealed_inventory = sealed
+
+
+def unseal_fixture(r):
+    r.sealed_inventory = R.Runner.sealed_inventory.__get__(r)
 
 
 def raises(fn, exc=R.Stop):
@@ -181,7 +218,9 @@ def test_r1_runner_tables_dropped_only_with_marker():
     assert "no runner marker" in raises(lambda: r._destroy("runner_tables", "cat.lab_s", {}, None))
     tables.t["cat.lab_s.lab_runner_steps"]["props"] = {R.KIND_PROP: "steps"}
     tables.t["cat.lab_s.labtest_chat_payload"] = {"rows": [], "props": {}, "id": "y", "owner": "someone"}
-    r._destroy("runner_tables", "cat.lab_s", {"inference_tables": ["cat.lab_s.labtest_chat_payload"]}, None)
+    cp = {"deployment": r._dep.as_dict(), "inference_table": {"table": "cat.lab_s.labtest_chat_payload",
+                                                              "absent_before": True, "table_id": "y"}}
+    r._destroy("runner_tables", "cat.lab_s", cp, None)              # the recorded ID matches: dropped
     assert not tables.t
 
 
@@ -196,7 +235,8 @@ def test_r1_delete_error_needs_structured_proof_of_absence():
     def get(job_id):
         if gone["state"]:
             raise type("ResourceDoesNotExist", (Exception,), {})("no job")
-        return NS(job_id=job_id)
+        return NS(job_id=job_id, settings=NS(deployment=NS(kind="BUNDLE",
+                                                           metadata_file_path=ROOT + "/state/metadata.json")))
     w.jobs = NS(delete=lambda job_id: (_ for _ in ()).throw(InvalidParameterValue(f"Job {job_id} does not exist.")),
                 get=get)
     msg = raises(lambda: r._destroy("job", "5", {}, None))          # delete failed AND the job is still there
@@ -705,7 +745,9 @@ def test_f2_teardown_notebook_uses_the_shared_rule_and_keeps_tables_on_failure()
     tail = src[src.index("RESULT_TABLES = "):]
     assert tail.index("if not DRY and failures") < tail.index("drop_tables(data_t)")
     assert tail.index("drop_tables(data_t)") < tail.index("drop_tables(staging_result_t)") \
-        < tail.index("latest_protected = protected_table_decisions") < tail.index("lab_manifest\", lambda")
+        < tail.index("latest_protected = protected_table_decisions") < tail.index('drop_owned("table", man_row')
+    # the manifest goes last, and only after every UC-ID-kept object stopped the teardown (kept_uc)
+    assert tail.index("if not DRY and kept_uc:") < tail.index('drop_owned("table", man_row')
     assert "drop_sealed_tables(protected_t, SEALED, w, drop)" in src
     assert tail.index("initial_manual") < tail.index("# MAGIC %md ## Workspace objects")
     assert 'failures.append({"step": f"read Genie space {sid}"' in src

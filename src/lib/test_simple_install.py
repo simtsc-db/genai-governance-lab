@@ -15,7 +15,7 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner as R  # noqa: E402
 import lab_cli as CLI  # noqa: E402
-from test_runner import ACCOUNT, ROOT, NotFound, make, raises  # noqa: E402
+from test_runner import ACCOUNT, BUNDLE_DEP, ROOT, NotFound, make, raises  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -25,6 +25,22 @@ def _needs_sdk():
     import unittest
     if importlib.util.find_spec("databricks") is None or importlib.util.find_spec("databricks.sdk") is None:
         raise unittest.SkipTest("databricks-sdk not installed")
+
+
+def _inv(doc, r):
+    """The live inventory of deployment record `doc` with the fixture deployment's bundle resources (its state)."""
+    return R.inventory_from(doc, {k: getattr(r._dep, k, None) or {} for k in R.INVENTORY_KINDS})
+
+
+def _sealed_copy(kinds: dict) -> dict:
+    """A checkpoint's copy of a sealed inventory (previous-version format: dashboards / warehouses only), checksummed."""
+    inv = {"deployment_id": "d", "seq": 1, "objects": {}, "dirs": [], **kinds}
+    inv["sha256"] = R.inventory_sha(inv)
+    return inv
+
+
+def _job_gone(jid):
+    raise NotFound(f"job {jid} does not exist")
 
 
 def _wh(i, name, serverless=True, state="STOPPED", size="Small", wtype="PRO", tags=None):
@@ -89,14 +105,16 @@ def test_si_old_scripts_and_overlays_are_gone():
               "scripts/teardown_identities.sh", "scripts/export_results.sh", ".lab.env.example",
               "local.example/targets.yml", "src/notebooks/00_run_lab.py", "resources/demo"):
         assert not os.path.exists(os.path.join(REPO, p)), p
-    assert os.access(os.path.join(REPO, "lab"), os.X_OK) and os.path.isfile(os.path.join(REPO, "RUN.py"))
+    assert os.access(os.path.join(REPO, "lab"), os.X_OK)
+    assert all(os.path.isfile(os.path.join(REPO, nb)) for nb in ("RUN.py", "UNINSTALL.py", "EVIDENCE.py"))
 
 
 # ---------------------------------------------------------------------------------------------- discovery
 def test_si_no_warehouse_discovery_remains():
     """The lab never picks compute: no automatic warehouse selection in the runner, CLI, RUN notebook or docs."""
     assert not hasattr(R, "pick_warehouse")
-    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "RUN.py", "databricks.yml", "README.md"] + \
+    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "src/lib/notebook_steps.py", "RUN.py", "UNINSTALL.py",
+             "EVIDENCE.py", "databricks.yml", "README.md"] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "docs", "*.md"))] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "resources", "**", "*.yml"), recursive=True)]
     for f in files:
@@ -182,10 +200,11 @@ class _Jobs:
         self.drop_params, self.drop_schedule = drop_params, drop_schedule
 
     def get(self, jid):
-        return NS(settings=NS(parameters=[NS(name=k, default=v) for k, v in self.params.items()],
+        return NS(settings=NS(deployment=BUNDLE_DEP, parameters=[NS(name=k, default=v) for k, v in self.params.items()],
                               schedule=self.schedule))
 
-    def update(self, jid, new_settings=None, fields_to_remove=None):
+    def update(self, job_id, new_settings=None, fields_to_remove=None):
+        jid = job_id
         self.updates.append((jid, new_settings, fields_to_remove))
         if fields_to_remove:
             self.schedule = None
@@ -449,8 +468,9 @@ def _dash_runner(sealed_ids=("d1",), parent=None, life="ACTIVE"):
     w.lakeview = NS(get=lambda i: NS(warehouse_id="w1", display_name="x", lifecycle_state=NS(value=state["life"]),
                                      parent_path=parent if parent is not None else ROOT[10:] + "/resources"),
                     trash=lambda i: trashed.append(i) or state.update(life="TRASHED"))
+    r._dep.dashboards = {"lab_results": "d1"}                          # bundle_resources lists it from the bundle state
     cp = {"deployment": r._dep.as_dict(),
-          "bundle_inventory": {"dashboards": {"lab_results": x for x in sealed_ids}} if sealed_ids else {}}
+          "bundle_inventory": _sealed_copy({"dashboards": {"lab_results": x for x in sealed_ids}}) if sealed_ids else {}}
     return r, cp, trashed
 
 
@@ -782,8 +802,9 @@ def _wh_runner(live, sealed="wh7"):
             raise NotFound("gone")
         return state["wh"]
     w.warehouses = NS(get=get, delete=lambda i: deleted.append(i) or state.update(wh=None))
+    r._dep.sql_warehouses = {"lab_warehouse": "wh7"}                 # bundle_resources lists it from the bundle state
     cp = {"deployment": r._dep.as_dict(),
-          "bundle_inventory": {"sql_warehouses": {"lab_warehouse": sealed}} if sealed else {}}
+          "bundle_inventory": _sealed_copy({"sql_warehouses": {"lab_warehouse": sealed}}) if sealed else {}}
     return r, cp, deleted
 
 
@@ -797,14 +818,16 @@ def test_si_uninstall_deletes_only_the_bundles_own_warehouse():
     assert deleted == ["wh7"]
     # an existing warehouse is never in the bundle state, so never listed
     r2, *_ = _wh_runner(own)
-    r2._dep.warehouse_id = "w5"
+    r2._dep.warehouse_id, r2._dep.sql_warehouses = "w5", {}
     assert not any(k == "sql_warehouse" for k, _ in r2.bundle_resources(r2._dep))
     for live, sealed, why in ((own, None, "not the lab warehouse of the sealed"),
                               (own, "wh8", "not the lab warehouse of the sealed"),
                               (_wh("wh7", "renamed", tags={R.LAB_WAREHOUSE_TAG: "labtest_lab"}), "wh7", "its name is"),
                               (_wh("wh7", "labtest_genai_lab_wh"), "wh7", "doesn't carry the tag")):
         r3, cp3, deleted3 = _wh_runner(live, sealed)
-        assert why in raises(lambda: r3._destroy("sql_warehouse", "wh7", cp3, None)) and not deleted3
+        msg = raises(lambda: r3._destroy("sql_warehouse", "wh7", cp3, None))
+        # another sealed ID now stops at the seal proof already (require_sealed), before the warehouse is read
+        assert (why in msg or (sealed == "wh8" and "not in the sealed bundle inventory" in msg)) and not deleted3
     r4, cp4, deleted4 = _wh_runner(None)                                         # already gone: nothing to do
     r4._destroy("sql_warehouse", "wh7", cp4, None)
     assert not deleted4
@@ -1031,6 +1054,10 @@ def _source(extra_files=(), extra_notebooks=()):
         open(p, "w").write(text)
     put("databricks.yml", "bundle: {name: x}\n")
     put("src/notebooks/20_audit_settings.py", "# Databricks notebook source\nprint(1)\n")
+    # the files declaring the jobs, schemas and model service (dashboard and warehouse files: opt-in, tested below)
+    for kind in ("jobs", "schemas", "model_services"):
+        for rel in set(R.BUNDLE_DECLARED[kind].values()):
+            put(rel, "resources: {}\n")
     for f in extra_files:
         put(f, "text\n")
     for nb in extra_notebooks:
@@ -1165,7 +1192,7 @@ def test_si_seq_only_change_is_resealed_without_confirmation():
     assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 8
     # and uninstall's consistency check accepts it as unchanged content
     assert R.inventory_change(r.generation_record(r._dep)["bundle_inventory"],
-                              R.inventory_from({**DEPLOY_DOC, "seq": 9}))[0] == "seq_only"
+                              _inv({**DEPLOY_DOC, "seq": 9}, r))[0] == "seq_only"
 
 
 def test_si_preflight_shows_every_entry_of_the_change():
@@ -1182,8 +1209,7 @@ def test_si_preflight_shows_every_entry_of_the_change():
     assert rep["inventory"] == "redeploy" and not rep["blockers"]
     assert sorted(x["path"] for x in shown) == sorted(f"files/{n}" for n in names)         # all 8, nothing cut
     assert all(x["change"] == "added" for x in shown)
-    assert rep["proposed_inventory_sha"] == R.inventory_from(json.loads(fs.files[f"{ROOT}/state/deployment.json"]))[
-        "sha256"]
+    assert rep["proposed_inventory_sha"] == _inv(json.loads(fs.files[f"{ROOT}/state/deployment.json"]), r)["sha256"]
     assert any(rep["proposed_inventory_sha"] in x for x in logs)
     # the shell renders the same complete table
     text = R.render_dicts([{"change": "added", "path": f"files/{n}", "sealed": "-", "live": "FILE"} for n in names])
@@ -1479,9 +1505,11 @@ def test_si_fresh_install_preflight_shows_the_full_initial_inventory():
     shown, logs = [], []
     r.display, r.log = shown.extend, logs.append
     rep = r.preflight()
-    want = R.inventory_from(DEPLOY_DOC)
+    want = _inv(DEPLOY_DOC, r)
     assert rep["inventory"] == "unsealed" and rep["proposed_inventory_sha"] == want["sha256"]
-    assert sorted(x["path"] for x in shown) == sorted(want["objects"])          # every entry of the initial inventory
+    # every entry of the initial inventory: the synced objects and every bundle resource (jobs, schemas, ...)
+    assert sorted(x["path"] for x in shown) == sorted(list(want["objects"]) + [
+        f"{k}:{key}" for k in R.INVENTORY_KINDS for key in (want.get(k) or {})])
     assert {x["change"] for x in shown} == {"added"}
     assert any("seal the initial inventory" in d for _, i, d in rep["rows"] if i == "bundle inventory")
     assert not fs.files.get(f"{ROOT}/runner/generation.json")                   # preflight wrote nothing
@@ -1566,8 +1594,7 @@ def test_si_preflight_shows_removals_and_type_changes():
     rows = {(x["change"], x["path"], x["sealed"], x["live"]) for x in shown}
     assert ("removed", "files/docs/gone.md", "FILE", "-") in rows
     assert ("changed", "files/docs/kept.md", "FILE", "NOTEBOOK") in rows        # the type change at the same path
-    assert len(shown) == len(R.inventory_delta(r.generation_record(r._dep)["bundle_inventory"],
-                                               R.inventory_from(new)))
+    assert len(shown) == len(R.inventory_delta(r.generation_record(r._dep)["bundle_inventory"], _inv(new, r)))
     # a notebook synced without its extension moves path: shown as one removal plus one addition
     d = R.inventory_delta({"objects": {"files/x.py": "FILE"}}, {"objects": {"files/x": "NOTEBOOK"}})
     assert d == [("added", "files/x", "", "NOTEBOOK"), ("removed", "files/x.py", "FILE", "")]
@@ -1866,7 +1893,7 @@ def test_si_uninstall_finishes_everything_else_while_service_principals_wait_for
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])                                    # the deployment is gone
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)                                    # the deployment is gone
     r2._destroy = lambda *a: (_ for _ in ()).throw(AssertionError("nothing left to destroy"))
     out = r2.teardown(apply=True)
     assert out["phases"]["identities"] == "done"
@@ -1896,7 +1923,7 @@ def test_si_pending_identities_survive_a_folder_failure_after_the_store_was_drop
         r2, w2, *_ = make(fs=fs, tables=tables)
         r2.api, r2.w.service_principals = r.api, w.service_principals
         r2._dep = None
-        r2.w.jobs = NS(list=lambda name=None: [])                                # the deployment's jobs are gone
+        r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)                                # the deployment's jobs are gone
         r2._destroy = real
         return r2
     # a tampered checkpoint copy is refused (its checksum no longer matches), nothing more is done
@@ -1927,7 +1954,7 @@ def test_si_still_present_service_principal_keeps_the_checkpoint_open():
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)
     assert "account admin" in raises(lambda: r2.teardown(apply=True), R.PendingAccountAdmin)    # not yet deleted
     assert not R.unseal(fs.files[home[0]], "cp")["complete"]
 
@@ -2037,7 +2064,7 @@ def test_si_resume_after_account_admin_does_not_recreate_the_folder():
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)
     r2.w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)))
     r2.teardown(apply=True)
     assert not [p for p in fs.files if p.startswith(ROOT + "/")]                # nothing written under the folder

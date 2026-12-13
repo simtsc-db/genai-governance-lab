@@ -1,24 +1,24 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # RUN · GenAI governance lab
-# MAGIC 1. In this Git folder, before **Deploy**: in `databricks.yml` set `catalog` / `prefix` and choose the **SQL
-# MAGIC    warehouse** (uncomment exactly one include line: `warehouse/existing.yml` plus its ID in that file, or
-# MAGIC    `warehouse/lab_created.yml` for a dedicated lab warehouse). Then Deploy (target `audit` or `lab`; see
-# MAGIC    `docs/workspace-setup.md`). The lab never picks a warehouse; preflight shows the one the deployment uses.
-# MAGIC 2. Here: pick the same **target**, fill `catalog` / `prefix` (prefilled from `databricks.yml`) and, for `lab`,
-# MAGIC    `account_id`.
-# MAGIC 3. **action** `preflight` → read the table → **action** `run` with **confirm** `yes`.
+# MAGIC Before this notebook: in this Git folder set `catalog` / `prefix` in `databricks.yml` and choose the **SQL
+# MAGIC warehouse** (uncomment exactly one include line: `warehouse/existing.yml` plus its ID in that file, or
+# MAGIC `warehouse/lab_created.yml` for a dedicated lab warehouse), then **Deploy** (target `audit` or `lab`; see
+# MAGIC `docs/workspace-setup.md`).
 # MAGIC
-# MAGIC | action | what it does |
+# MAGIC Then **Run all** (serverless). The cells, top to bottom:
+# MAGIC
+# MAGIC | cell | what it does |
 # MAGIC |---|---|
-# MAGIC | `preflight` | the table of what `run` would do: will run / will SKIP and why / needs a manual step. Changes nothing. |
-# MAGIC | `run` | preflight, then (only with confirm=yes) the whole suite; skips finished steps, resumes an unfinished suite. `lab` also creates the personas and schedules one evidence run about 24 h later |
-# MAGIC | `results` | the latest suite: MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard link |
-# MAGIC | `evidence` | `lab` only, with confirm=yes: run the evidence job now for the latest finished suite (when its scheduled run didn't happen) |
-# MAGIC | `uninstall-plan` | what uninstall would remove. Changes nothing. |
-# MAGIC | `uninstall` | the plan, then (only with confirm=yes) export and remove everything the lab created, personas included |
+# MAGIC | setup | installs the pinned SDK, finds this Git folder |
+# MAGIC | detect | prints the deployment it found: target, catalog, prefix, SQL warehouse. Nothing to fill in |
+# MAGIC | preflight | the table of what run will do: will run / will SKIP and why / manual step / STOP. Changes nothing |
+# MAGIC | run | only if the preflight above has no STOP rows, and only what it showed: the whole suite (finished steps are skipped, an unfinished suite resumes). `lab` also creates the personas and schedules one evidence run about 24 h later |
+# MAGIC | results | the latest suite: MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard link |
 # MAGIC
-# MAGIC The same runner (`src/lib/runner.py`) drives `./lab` in a shell. Set **confirm** back to `no` after a run.
+# MAGIC Not here, on purpose: removing the lab is the **UNINSTALL** notebook (it removes only while its `confirm`
+# MAGIC widget is `true`; the default is `false`); the next-day evidence run (`lab` target, only if the scheduled one didn't
+# MAGIC happen) is the **EVIDENCE** notebook. The same runner (`src/lib/runner.py`) drives `./lab` in a shell.
 
 # COMMAND ----------
 # MAGIC %pip install -q -c src/constraints.txt databricks-sdk pyyaml
@@ -27,8 +27,9 @@
 dbutils.library.restartPython()
 
 # COMMAND ----------
-import os, sys, yaml
-def _root():  # the folder holding src/lib (this Git folder, or the bundle's deployed files)
+# Setup: find this Git folder (the folder holding src/lib) and import the runner
+import json, os, sys
+def _root():
     here = [os.getcwd()]
     try:
         nb = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
@@ -41,57 +42,45 @@ def _root():  # the folder holding src/lib (this Git folder, or the bundle's dep
     raise RuntimeError(f"src/lib/runner.py not found next to this notebook (looked in {here})")
 ROOT = _root()
 sys.path.insert(0, os.path.join(ROOT, "src", "lib"))
-from runner import ACTIONS, TARGETS, WIDGETS, ConfigError, Runner, Stop, parse_config
-
-# catalog and prefix default to what databricks.yml (the file the Deploy button used) says
-try:
-    _vars = yaml.safe_load(open(os.path.join(ROOT, "databricks.yml"))).get("variables") or {}
-except Exception:
-    _vars = {}
-_defaults = {"catalog": str((_vars.get("catalog") or {}).get("default") or ""),
-             "prefix": str((_vars.get("prefix") or {}).get("default") or "")}
-for k, d, label in WIDGETS:
-    d = _defaults.get(k) or d
-    if k == "action":
-        dbutils.widgets.dropdown(k, d, list(ACTIONS), label)
-    elif k == "target":
-        dbutils.widgets.dropdown(k, d, list(TARGETS), label)
-    elif k == "confirm":
-        dbutils.widgets.dropdown(k, d, ["no", "yes"], label)
-    else:
-        dbutils.widgets.text(k, d, label)
+import notebook_steps as steps
 
 # COMMAND ----------
-from databricks.sdk import WorkspaceClient
-import databricks.sdk, pandas as pd
-try:
-    cfg = parse_config({k: dbutils.widgets.get(k) for k, _, _ in WIDGETS})
-except ConfigError as e:
-    raise RuntimeError(f"STOP: {e}") from None
-lab = Runner(WorkspaceClient(), spark, cfg, display=lambda rows: display(pd.DataFrame(rows)),
-             docs_dir=os.path.join(ROOT, "docs"))
-print(f"action={cfg.action} target={cfg.target} schema={cfg.full_schema} prefix={cfg.prefix} "
-      f"sdk={databricks.sdk.version.__version__}")
+# MAGIC %md
+# MAGIC ### Detect the deployment
+# MAGIC Target, catalog, prefix and SQL warehouse come from your deployment of this Git folder (its bundle state),
+# MAGIC checked against `databricks.yml` here. Nothing to fill in. It stops if nothing is deployed (Deploy first), if
+# MAGIC `databricks.yml` no longer matches the deployment (Deploy again), and, only when both targets are deployed,
+# MAGIC until you choose one in the `target` widget. `lab` target: the account ID is inferred; only if it can't be is
+# MAGIC there an `account_id` widget (two optional `manual_*` widgets: docs/workspace-setup.md).
 
 # COMMAND ----------
-import json
-try:
-    if cfg.action == "preflight":
-        out = lab.preflight()
-        out = {"blockers": out["blockers"]}
-        print("Nothing changed. Next: action=run with confirm=yes" if not out["blockers"] else
-              "Fix the STOP rows first; nothing changed.")
-    elif cfg.action == "run":
-        out = {"suite_run_id": lab.run()}
-    elif cfg.action == "results":
-        out = {k: v for k, v in lab.results().items() if k != "rows"}
-    elif cfg.action == "evidence":
-        out = {k: v for k, v in lab.evidence().items() if k != "rows"}
-    elif cfg.action == "uninstall-plan":
-        out = lab.teardown(apply=False)
-    elif cfg.action == "uninstall":
-        out = lab.uninstall()
-except Stop as e:
-    # An expected stop condition with a clear reason (including "not confirmed"): the cell fails with it.
-    raise RuntimeError(f"STOP ({cfg.action}): {e}") from None
-dbutils.notebook.exit(json.dumps({"action": cfg.action, "ok": True, "result": out}, default=str)[:30000])
+lab = steps.detect(dbutils, spark, display, ROOT, purpose="run")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ### Preflight
+# MAGIC What the run cell will do. Changes nothing. With STOP rows the run cell refuses: fix them, then Run all again.
+
+# COMMAND ----------
+PREFLIGHT = steps.preflight(lab)
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ### Run
+# MAGIC Runs exactly what the preflight cell above showed in this session, and only if it had no STOP rows. If the
+# MAGIC deployment changed since (for example a redeploy changed its bundle inventory), it stops and changes nothing:
+# MAGIC run the preflight cell again. Nothing preflight didn't show is ever (re-)sealed.
+
+# COMMAND ----------
+SUITE = steps.run(lab, globals().get("PREFLIGHT"))
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ### Results
+# MAGIC The latest suite. Also on its own, any time later: run setup, detect and this cell.
+
+# COMMAND ----------
+RESULTS = steps.results(lab)
+
+# COMMAND ----------
+dbutils.notebook.exit(steps.exit_value(lab, suite_run_id=globals().get("SUITE"), results=RESULTS))

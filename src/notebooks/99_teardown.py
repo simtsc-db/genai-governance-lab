@@ -37,6 +37,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import (group_identity_verdict, groups_named)
+from checks import uc_drop_decision, uc_object_id
 from checks import (PERSONAS, name, q, qp, principal, first_line, paginate, has_proof, genie_space_owned, lab_names,
                     is_not_found, attempt, sealed_table_ids, drop_sealed_tables)
 from databricks.sdk import WorkspaceClient
@@ -132,10 +133,49 @@ for it in by.get("genie_space", []):
                       "creation; not trashed)")
         continue
     step(f"trash Genie Agent {sid} ({sp.title!r}, exact lab title/description)", lambda i=sid: w.genie.trash_space(i))
+def vs_index_owned(it):
+    """None if the index may be deleted: a creation-proof row (absent before, created by the lab; not adopted) and
+    the live index still on the recorded endpoint with the recorded source table. An index has no immutable ID."""
+    d = json.loads(it.get("detail") or "{}")
+    if not has_proof(it.get("detail")) or not d.get("endpoint") or not d.get("source_table"):
+        return "recorded without creation proof (adopted, or an older setup)"
+    try:
+        live = w.vector_search_indexes.get_index(it["object_id"])
+    except Exception as e:  # noqa: BLE001
+        return "gone" if is_not_found(e) else f"couldn't read it ({first_line(e, 100)})"
+    src = getattr(getattr(live, "delta_sync_index_spec", None), "source_table", None)
+    if getattr(live, "endpoint_name", None) != d["endpoint"] or src != d["source_table"]:
+        return f"changed since the lab created it (endpoint {getattr(live, 'endpoint_name', None)}, source {src})"
+    return None
+
+def experiment_owned(it):
+    """None if the experiment may be deleted: a creation-proof row and the live experiment (immutable ID) still at the
+    recorded path."""
+    d = json.loads(it.get("detail") or "{}")
+    if not has_proof(it.get("detail")) or not d.get("path"):
+        return "recorded without creation proof (adopted, or an older setup)"
+    try:
+        live = w.experiments.get_experiment(it["object_id"]).experiment
+    except Exception as e:  # noqa: BLE001
+        return "gone" if is_not_found(e) else f"couldn't read it ({first_line(e, 100)})"
+    if getattr(live, "name", None) != d["path"]:
+        return f"moved or renamed since the lab created it (now {getattr(live, 'name', None)})"
+    return None
+
 for it in by.get("vs_index", []):
     [name(x) for x in it["object_id"].split(".")]
+    why = vs_index_owned(it)
+    if why == "gone":
+        continue
+    if why:
+        manual.append(f"vector search index {it['object_id']}: {why}; not deleted"); continue
     step(f"delete vector search index {it['object_id']}", lambda i=it["object_id"]: w.vector_search_indexes.delete_index(i))
 for it in by.get("experiment", []):
+    why = experiment_owned(it)
+    if why == "gone":
+        continue
+    if why:
+        manual.append(f"experiment {it['object_id']}: {why}; not deleted"); continue
     step(f"delete experiment {it['object_id']}", lambda i=it["object_id"]: w.experiments.delete_experiment(i))
 
 # COMMAND ----------
@@ -353,16 +393,36 @@ for it in [x for x in by.get("catalog_grant", []) if proven(x)]:
 # MAGIC %md ## Schema objects (policies, functions, tables) and the governed tag
 
 # COMMAND ----------
+kept_uc = []   # manifest policies / functions / tables whose live UC ID doesn't match the record: kept, manual review
+
+def drop_owned(kind, it, drop):
+    """THE guarded drop of a manifest policy / function / table: only while the live object still has the immutable
+    Unity Catalog ID the setup recorded right after creating it (uc_drop_decision). A row without an ID (an older
+    setup), a replaced object or an unreadable ID: kept, listed, and the manifest stays (teardown resumable)."""
+    try:
+        live = uc_object_id(w, kind, it["object_id"])
+    except Exception as e:  # noqa: BLE001 - an unreadable ID proves nothing
+        kept_uc.append(f"{kind} {it['object_id']}: couldn't read its Unity Catalog ID ({first_line(e, 120)})")
+        return
+    act, why = uc_drop_decision(it.get("detail"), live)
+    if act == "gone":
+        print("gone  ", kind, it["object_id"]); return
+    if act != "drop":
+        kept_uc.append(f"{kind} {it['object_id']}: {why}"); return
+    step(f"drop {kind} {it['object_id']} ({why})", drop)
+
 for it in by.get("policy", []):
     sch, _, pol = it["object_id"].partition(":")
     c, s = sch.split(".")
     # DROP POLICY has no IF EXISTS; a policy that is already gone is reported by step() as "already gone".
-    step(f"drop policy {pol} on {sch}", lambda c=c, s=s, p=name(pol): spark.sql(f"DROP POLICY {q(p)} ON SCHEMA {q(c)}.{q(s)}"))
+    drop_owned("policy", it, lambda c=c, s=s, p=name(pol): spark.sql(f"DROP POLICY {q(p)} ON SCHEMA {q(c)}.{q(s)}"))
 for it in by.get("function", []):
     c, s, f = it["object_id"].split(".")
-    step(f"drop function {it['object_id']}", lambda c=c, s=s, f=f: spark.sql(f"DROP FUNCTION IF EXISTS {q(c)}.{q(s)}.{q(f)}"))
+    drop_owned("function", it, lambda c=c, s=s, f=f: spark.sql(f"DROP FUNCTION {q(c)}.{q(s)}.{q(f)}"))
 if dbutils.widgets.get("delete_governed_tag") == "true":
     for it in by.get("governed_tag", []):
+        if not has_proof(it.get("detail")):      # adopted (lab_setup_status) or an older setup: never deleted
+            manual.append(f"governed tag {it['object_id']}: recorded without creation proof; not deleted"); continue
         step(f"delete governed tag {it['object_id']} (created by the lab)", lambda t=it["object_id"]: w.tag_policies.delete_tag_policy(t))
 
 # COMMAND ----------
@@ -375,10 +435,11 @@ tables = [it["object_id"] for it in by.get("table", []) if it["object_id"] != f"
 data_t = [t for t in tables if t.split(".")[-1] not in RESULT_TABLES and not t.split(".")[-1].startswith("test_results_")]
 result_t = [t for t in tables if t not in data_t]
 staging_result_t = [t for t in result_t if t not in protected_t]
+table_rows = {it["object_id"]: it for it in by.get("table", [])}
 def drop_tables(ts):
     for t in ts:
         c, s_, tb = t.split(".")
-        step(f"drop table {t}", lambda c=c, s_=s_, tb=tb: spark.sql(f"DROP TABLE IF EXISTS {q(c)}.{q(s_)}.{q(tb)}"))
+        drop_owned("table", table_rows[t], lambda c=c, s_=s_, tb=tb: spark.sql(f"DROP TABLE {q(c)}.{q(s_)}.{q(tb)}"))
 
 summary = lambda: {"dry_run": DRY, "planned": len(plan), "done": len(done), "failures": failures,
                    "manual_review": manual}
@@ -403,7 +464,15 @@ if not DRY and latest_manual:
                        f"for manual review: {latest_manual}")
 if not DRY and failures:
     raise RuntimeError(f"teardown: dropping protected results tables failed; manifest kept: {failures}")
-step(f"drop table {C}.{S}.lab_manifest", lambda: spark.sql(f"DROP TABLE IF EXISTS {MAN}"))
+manual.extend(x for x in kept_uc if x not in manual)
+if not DRY and kept_uc:
+    print(json.dumps(summary(), indent=1))
+    raise RuntimeError("teardown: these manifest objects don't match their recorded Unity Catalog ID and were kept "
+                       "for manual review (the manifest is kept too, so teardown can resume once they are resolved): "
+                       + "; ".join(kept_uc))
+man_row = table_rows.get(f"{C}.{S}.lab_manifest") or {"object_id": f"{C}.{S}.lab_manifest", "detail": "{}"}
+drop_owned("table", man_row, lambda: spark.sql(f"DROP TABLE {MAN}"))
+manual.extend(x for x in kept_uc if x not in manual)
 
 print(json.dumps(summary(), indent=1))
 if manual:

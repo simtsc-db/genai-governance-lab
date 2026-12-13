@@ -7,11 +7,11 @@ identical.
 | | Shell | Git folder |
 |---|---|---|
 | install | `./lab install audit` or `./lab install lab` (preview, confirm, bundle validate + deploy) | bundle panel > target `audit` or `lab` > **Deploy** |
-| what would happen | `./lab preflight` | `RUN` notebook, `action=preflight` |
-| run | `./lab run` (asks before it changes anything) | `action=run`, `confirm=yes` |
-| results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `action=results` |
-| evidence now (`lab`) | `./lab evidence` | `action=evidence`, `confirm=yes` |
-| uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `action=uninstall-plan`, then `action=uninstall` with `confirm=yes` |
+| what would happen | `./lab preflight` | `RUN` notebook: the detect and preflight cells |
+| run | `./lab run` (asks before it changes anything) | `RUN` notebook, **Run all** (the run cell runs only what the preflight cell showed, never after STOP rows) |
+| results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `RUN` notebook: the results cell |
+| evidence now (`lab`) | `./lab evidence` | `EVIDENCE` notebook, Run all |
+| uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `UNINSTALL` notebook: Run all with the `confirm` widget at `false` (default) shows the plan; set `confirm` to `true` to remove, then back to `false` |
 
 ```
 install (deploy: schema, jobs, model service; no identities) -> run: preflight -> [lab: personas] -> setup ->
@@ -32,13 +32,14 @@ from the Git folder; it is never written into the repository. Both targets can b
 ## Settings
 | Setting | Where | Meaning |
 |---|---|---|
-| `catalog` | `./lab install` asks (`--catalog`); Git folder: `databricks.yml` default, notebook widget | existing catalog; you need `CREATE SCHEMA` and `MANAGE` on it |
+| `catalog` | `./lab install` asks (`--catalog`); Git folder: `databricks.yml` default, before Deploy | existing catalog; you need `CREATE SCHEMA` and `MANAGE` on it |
 | `prefix` | same (`--prefix`) | 2-16 lowercase letters/digits; names everything the lab creates (default `lab`) |
 | SQL warehouse | `./lab install`: a numbered list (`--warehouse <ID or exact name>` or `--create-warehouse`); Git folder: one include line in `databricks.yml` | **A** an existing warehouse, or **B** a dedicated lab warehouse `<prefix>_genai_<target>_wh` (serverless, 2X-Small, 1 cluster, auto-stop 10 min) that the bundle creates and uninstall deletes. Never picked for you. Jobs and dashboard use it through `${var.warehouse_id}` |
-| `account_id` | `lab` only: `./lab install` (`--account-id`); notebook widget | account UUID (Account console > your profile menu); blank = the CLI profile's, if it has one |
+| `account_id` | `lab` only: `./lab install` (`--account-id`); Git folder: inferred, else one notebook widget | account UUID (Account console > your profile menu); shell: blank = the CLI profile's, if it has one |
 
-Nothing else is needed. The shell keeps the settings in the untracked `.databricks/lab/<target>.json`; the notebook
-prefills `catalog` and `prefix` from `databricks.yml` (the file the Deploy button used), so they match the deployment.
+Nothing else is needed. The shell keeps the settings in the untracked `.databricks/lab/<target>.json`. The Git-folder
+notebooks have **no** target, catalog, prefix, warehouse, action or confirm setting; see
+[The Git-folder notebooks](#the-git-folder-notebooks).
 Advanced variables (`expected_region`, `approved_builders`, `cleartext_groups`, `expected_policy`, tag keys, models)
 are in `databricks.yml` with working defaults.
 
@@ -154,6 +155,54 @@ Deploying references **no identity**: the personas don't exist yet. Jobs have no
 model service no grants or rate limit; the runner applies all of these at run time. A redeploy resets them (and the
 evidence schedule); the next `run` applies them again.
 
+## The Git-folder notebooks
+Three notebooks at the top of the Git folder, each a column of cells run top to bottom (**Run all** is safe in each):
+
+| notebook | cells | Run all does |
+|---|---|---|
+| `RUN` | setup → detect → preflight → run → results | the normal thing: detect, preflight, then the run only if preflight had no STOP rows, then the results |
+| `UNINSTALL` | confirm widget → setup → detect → plan → uninstall | shows the plan; the uninstall cell prints it again and removes nothing while the `confirm` widget is `false` (its default) |
+| `EVIDENCE` | setup → detect → check → evidence | `lab` only, the next day, if the scheduled evidence run didn't happen: runs it for the suite the check cell showed |
+
+**No settings to fill in.** The detect cell finds your deployment of this bundle: the bundle folder Deploy writes,
+`/Workspace/Users/<you>/.bundle/genai-governance-lab/<target>`. From its bundle state (`state/resources.json` or
+`state/terraform.tfstate`) and the deployed `<prefix>_audit` job it reads the target, the catalog and prefix (the lab
+schema `<catalog>.<prefix>_genai_<target>`, which the job's own parameters must repeat) and the SQL warehouse (the
+job's `warehouse_id`; the lab's own warehouse if the bundle state has one), and prints them. Then:
+* **nothing deployed**: it stops with *Deploy first*.
+* **one target deployed**: it uses that one.
+* **both targets deployed**: the only case with a target setting: a `target` dropdown appears, set to `none`, and the
+  notebook stops until you choose `audit` or `lab` there and run it again.
+* **`databricks.yml` doesn't match the deployment** (catalog, prefix, or the warehouse choice: the include line, and
+  for `warehouse/existing.yml` its ID): RUN and EVIDENCE stop and list every difference; Deploy again from this Git
+  folder (or undo the edit). UNINSTALL says so and removes the deployment as it was deployed.
+* **an inconsistent deployment** (for example its audit job is gone after an interrupted uninstall): RUN and EVIDENCE
+  stop; UNINSTALL removes what is left.
+* **one deployment root only**: every cell is bound to the detected bundle folder (the shell: to the one `./lab
+  install` recorded, else your default bundle folder). A deployment, job, checkpoint or bundle folder belonging to any
+  other root (for example another user's deployment with the same catalog and prefix) is never used or removed: the
+  notebook or command stops for manual review.
+* **`lab` target, account ID**: taken from the workspace client configuration, else from the identity store record of
+  an earlier run of this deployment, else from `system.access.workspaces_latest` (if you can read it). Only if all
+  three fail does an `account_id` widget appear (Account console: your profile menu, top right, shows the account ID).
+  The `lab` target also gets the two optional `manual_*` widgets of the [manual fallback](#personas).
+
+**Run all and confirmation.** The preflight cell shows the table and keeps it in the notebook session. The run cell
+acts only on that report: it refuses if it had STOP rows, accepts it once, and first re-checks quietly that the
+deployment still says the same (the same rows, the same inventory state and checksum, the same resume point). If
+anything changed (for example a redeploy in between), it stops and changes nothing: run the preflight cell again. A
+re-seal of the bundle inventory is bound to the checksum the preflight cell showed, so nothing it didn't show is ever
+sealed. A preflight from an earlier session, another notebook or a typed-in copy is never accepted. Uninstall and the
+evidence run are not in `RUN` at all. The `UNINSTALL` notebook's first cell creates its one setting, the **`confirm`**
+dropdown (`false` / `true`, default `false`); RUN and EVIDENCE have no such widget. With `confirm` = `true` the uninstall
+cell removes exactly what the plan cell showed in the same session (it stops if the deployment's resources or inventory
+changed since, and refuses without a plan from this session). With the default widget setting (*Run Accessed
+Commands*), selecting `true` re-runs the uninstall cell right away, because that cell reads the widget. **Set it back to
+`false` afterwards**: while it is `true`, Run all removes the lab. After a successful uninstall the notebook resets it
+itself: a widget value can't be set from code, so the uninstall cell removes the widget and the next cell re-creates it
+at `false` (a widget can't be re-created in the cell that removed it). The widget's value isn't part of the notebook
+source, so it never ends up in a Git commit.
+
 ## Run
 `run` starts with **preflight**: a short table with one row per item and a status:
 
@@ -164,8 +213,9 @@ evidence schedule); the next `run` applies them again.
 | `manual step` | something only you can do (M-xx, the identity checklist); never blocks the run |
 | `STOP` | must be fixed first (not an admin, no warehouse, not installed, a same-name identity the lab didn't create, ...) |
 
-With any STOP row nothing happens. Otherwise run asks for confirmation (shell: `y`, or `--yes`; notebook:
-`confirm=yes`, set it back to `no` afterwards) and only then changes anything. Then:
+With any STOP row nothing happens. Otherwise run asks for confirmation (shell: `y`, or `--yes`; `RUN` notebook: the
+run cell, which acts only on the preflight the preflight cell above it showed in the same session) and only then
+changes anything. Then:
 
 * **audit target**: `<prefix>_audit` (read-only checks), then the results.
 * **lab target**: personas (skipped when already bound) → `<prefix>_setup` (synthetic data, UC policies, masked notes,
@@ -190,7 +240,7 @@ the persona probe keeps its 65-second pauses for the rate-limit test.
 schedule in two separate updates and reads each back; the schedule is recorded only once it reads back as set.
 Only the latest suite has a scheduled evidence run: a new suite replaces a pending one for an earlier suite (`run`
 warns, and that suite's O-01 … O-03 / G-04 stay PENDING). If the schedule can't be set, `run` says *not scheduled*;
-the next day run `./lab evidence` (notebook: `action=evidence`), which runs the job for the latest finished suite with
+the next day run `./lab evidence` (Git folder: the `EVIDENCE` notebook), which runs the job for the latest finished suite with
 its persona IDs and sealed table IDs.
 
 **Results dashboard.** A bundle resource of both targets (`resources/results.dashboard.yml`), deployed into the
@@ -202,8 +252,8 @@ uninstall trashes it only as this deployment's own resource (below).
 `./lab install` chose. The Git-folder choice in `databricks.yml` is exactly one include line: neither makes strict
 validation fail ("no value assigned to required variable warehouse_id"), both too ("multiple resources or scripts
 have been defined with the same key: lab_warehouse"; `warehouse/existing.yml` carries a script of that name as its
-marker). Before a choice-B deployment exists, the RUN notebook's preflight checks that you may create a serverless
-warehouse.
+marker). Before a choice-B deployment exists, `./lab install --create-warehouse` (and `./lab preflight`) check that you
+may create a serverless warehouse; the Git-folder notebooks need a deployment first, so there Deploy reports it.
 
 ## Results
 `results` shows the latest suite exactly as the dashboard does: **MISSING** (no result recorded), **PENDING** (the
@@ -237,7 +287,8 @@ for is **never adopted**: the action stops before creating anything.
 **Manual fallback (pre-provisioned personas).** If any step is refused (403, policy), the runner prints the exact
 console steps and stops. After an account admin or your IdP created the identities, give
 `manual_app_ids = <clinician>,<pii_reader>,<outsider>` (application IDs) and
-`manual_groups = <clinicians>,<pii_readers>,<all_facilities>,<outsiders>` (notebook widgets, or
+`manual_groups = <clinicians>,<pii_readers>,<all_facilities>,<outsiders>` (the `RUN` notebook's two optional widgets,
+created for the `lab` target only, or
 `./lab install lab --manual-app-ids ... --manual-groups ...`) and run again. The three application IDs and the four
 groups must all be different. The fallback needs no account-level SCIM read: it checks the identities through the
 workspace (each group must be an account group assigned to the workspace). Provided identities are bound as
@@ -245,10 +296,12 @@ workspace (each group must be an account group assigned to the workspace). Provi
 uninstall still removes those. You still need the Service Principal User role on each.
 
 ## Uninstall
-* `uninstall-plan` (`./lab uninstall --plan`) changes nothing: it runs the teardown job as a dry run and lists the
-  identities, the dashboard, the evidence schedule and the bundle resources that would be removed.
-* `uninstall` shows the same plan, asks for confirmation, then (resumable: run it again after fixing whatever stopped
-  it):
+* The plan (`./lab uninstall --plan`; the `UNINSTALL` notebook's plan cell) changes nothing: it runs the teardown job
+  as a dry run and lists the identities, the dashboard, the evidence schedule and the bundle resources that would be
+  removed.
+* `uninstall` shows the same plan, asks for confirmation (shell: `y`; `UNINSTALL` notebook: the `confirm` widget set to
+  `true`; the uninstall cell then removes only what the plan cell showed, and stops if the deployment changed since),
+  then (resumable: run it again after fixing whatever stopped it):
   1. exports the latest suite to your home folder (`genai_governance_lab_exports/`, CSV + checksum metadata). If no
      results table exists, it skips the export only with positive evidence that no suite ran in this generation: the
      generation record shows no `run` and the runner's step log records no step. Otherwise it stops with *results
@@ -293,7 +346,9 @@ uninstall still removes those. You still need the Service Principal User role on
      management > Service principals). Afterwards run `uninstall` again: it resumes from the sealed checkpoint in
      your home folder (also when the identity store and the deployment folder are already gone; the receipts are
      kept in that checkpoint, verified by its checksum), confirms each one is gone (structured 404) and completes;
-  4. removes this deployment's own bundle resources, as recorded in its bundle state and generation record: model service,
+  4. removes this deployment's own bundle resources, each only if its ID is in the bundle state **and** under the
+     same key in the sealed inventory (raw bundle state alone is never enough; any entry that doesn't match stops
+     the whole uninstall before anything is removed, and the plan already stops): model service,
      the results dashboard (only if its ID is in the bundle state **and** the sealed inventory and it still lives in
      the deployment folder), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
@@ -304,8 +359,10 @@ uninstall still removes those. You still need the Service Principal User role on
      bundle's deployment folder. The folder is never deleted recursively, and where an
      object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
      The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), the
-     IDs of the bundle's dashboard and (choice B) SQL warehouse from its bundle state, its deployment ID and seq, the
-     expected folders and a checksum, kept in the sealed generation record. It is never
+     IDs of every bundle resource from its bundle state (jobs, schemas, model service, dashboard and, choice B, SQL
+     warehouse), its deployment ID and seq, the expected folders and a checksum, kept in the sealed generation
+     record. Every job update, run and delete, the grants and the uninstall are checked against it. An inventory
+     sealed by the previous version: see [Upgrading from a previous-version seal](#upgrading-from-a-previous-version-seal). It is never
      sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
      and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
      only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals
@@ -352,6 +409,32 @@ uninstall: the teardown job) and stops with this hint before any job starts. `./
 tables are kept for a rerun.
 
 Nothing else is removed. Account admins should still check their IdP (checklist item 2).
+
+### Upgrading from a previous-version seal
+The previous version sealed only the dashboard and the lab warehouse. Its jobs, schemas and model service are then
+**unproven**: the bundle state could have been changed since, and a confirmation can't prove it wasn't (checking that
+the declaring YAML file exists proves nothing about the IDs). So they are never sealed by a confirmation:
+* `run` (shell and RUN notebook) stops with a STOP row: *redeploy to upgrade*.
+* **Upgrade** with `./lab install <target>` from a shell checkout: its own deploy is verified (same deployment ID, seq
+  advanced, the record read right after the deploy with exactly that checksum) and re-seals every resource kind. A
+  Git-folder Deploy can't prove that the resource IDs were created by that deploy, so it doesn't upgrade the seal.
+* **Uninstall** without upgrading: it exports the results and removes the identities (receipts), the audit results
+  tables (sealed IDs) and what the old seal proves (the dashboard, the lab warehouse), never touches the unproven
+  jobs, schemas and model service (not even the evidence schedule or the teardown job), lists them for manual review
+  and keeps the deployment folder (its bundle state lists them) and the checkpoint. Remove them by hand, or upgrade
+  and run uninstall again.
+
+### What else is checked by ID
+* The model service's **inference table** (`<prefix>_chat_payload`): `run` records that it was absent before the
+  first request and its Unity Catalog table ID when it first appears (sealed generation record). Uninstall drops it
+  only while it still has exactly that ID; a table that existed before, has no recorded ID or was replaced is kept
+  (manual review), and uninstall resumes once it is resolved.
+* The sandbox's **tables, functions and ABAC policies** (`lab_manifest`): the setup records each object's immutable
+  Unity Catalog ID (table ID, function ID, policy ID) right after creating it; the teardown job drops an object only
+  while its live ID matches. A replaced object, or a row from an older setup without an ID, is kept and listed for
+  manual review, and the manifest is kept so the teardown can resume. Vector search indexes, experiments and the
+  governed tag are removed only with a creation-proof row (absent before, created by the lab) whose live object still
+  matches it (index: endpoint and source table; experiment: its path).
 
 ## What stays manual
 M-01 … M-14 in [manual-steps.md](manual-steps.md) (the guardrail policy M-04 in particular), the account-level

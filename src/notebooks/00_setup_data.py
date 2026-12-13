@@ -41,6 +41,8 @@ RUN = suite_run_id(dbutils)
 SEALED = sealed_table_ids(dbutils)
 register_suite(spark, C, S, RUN, "demo", SEALED)
 man = Manifest(spark, C, S, "00_setup_data", RUN)
+from databricks.sdk import WorkspaceClient
+w = WorkspaceClient()                              # reads each table's immutable UC ID for the manifest
 print("suite run:", RUN)
 
 # COMMAND ----------
@@ -81,5 +83,7 @@ for p in PERSONAS:
     spark.sql(PROBE_LOG_DDL.format(table=f"{T}.probe_log_{p}"))   # B-probe intent/creation log, per persona
 for t in ("patient_visits", "clinical_notes_raw", "test_results", "suite_runs", "test_catalogue", "lab_manifest",
           *(f"test_results_{p}" for p in PERSONAS), *(f"probe_log_{p}" for p in PERSONAS)):
-    man.add("table", f"{C}.{S}.{t}")
+    # with its UC table ID: teardown drops a table only while it still has this ID. The two CREATE OR REPLACE
+    # tables above were (re)created by this run; the others (IF NOT EXISTS) keep the ID first recorded
+    man.record_uc("table", f"{C}.{S}.{t}", w, replaced_now=t in ("patient_visits", "clinical_notes_raw"))
 display(spark.sql(f"SELECT facility, count(*) AS visits FROM {T}.patient_visits GROUP BY facility ORDER BY facility"))
