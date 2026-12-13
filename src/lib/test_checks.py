@@ -1286,6 +1286,7 @@ if __name__ == "__main__":
     from test_notebooks import *  # noqa: F401,F403,E402 - Git-folder notebooks: detection, step cells, confirmation
     from test_guards import *  # noqa: F401,F403,E402 - every destructive/modifying call site and its ownership proof
     from test_run_modes import *  # noqa: F401,F403,E402 - run modes, the run register, RUN_AUDIT, the dashboard
+    from test_inventory import *  # noqa: F401,F403,E402 - configuration inventory: records, read-only, account items
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed, skipped = 0, 0
     for t in tests:

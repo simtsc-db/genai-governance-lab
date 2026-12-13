@@ -15,6 +15,9 @@ resources:
         - {name: cleartext_groups, default: "${var.cleartext_groups}"}
         - {name: usage_lookback_days, default: "30"}
         - {name: sealed_table_ids, default: "{}"}
+        # "shell": the runner collects the account inventory items itself (./lab run --account-profile <profile>);
+        # empty: the inventory notebook records them as not_collected
+        - {name: account_inventory, default: ""}
       tasks:
         - task_key: settings
           notebook_task:
@@ -26,6 +29,13 @@ resources:
               max_token_days: "90"
               # The job parameter `mode` decides the suite: audit = admin checks only, lab = every test.
               mode: "{{job.parameters.mode}}"
+        - task_key: inventory
+          depends_on: [{task_key: settings}]
+          notebook_task:
+            notebook_path: ../src/notebooks/22_inventory.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${resources.schemas.lab.name}
         - task_key: platform_probe
           depends_on: [{task_key: settings}]
           notebook_task:

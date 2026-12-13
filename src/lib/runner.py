@@ -88,6 +88,7 @@ from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, RUN_MODES, PERS
                     RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
                     group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
                     q, sealed_table_drop_decision, verify_sealed_table_id)
+import inventory as inv
 
 ACTIONS = ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
 TARGETS = ("audit", "lab")
@@ -108,9 +109,13 @@ GUARD_MARK = "LAB_IDENTITY_GUARD"                  # 30_persona_probe raises wit
 # Protected results tables written by setup/audit jobs and the runner. Every generation records their absence before
 # its first writer and seals IDs after creation. In the lab target lab_teardown drops them from lab_manifest; the
 # audit target has no teardown job, so the runner drops only exact recorded/live ID matches.
-AUDIT_RESULT_TABLES = ("suite_runs", "test_catalogue", "test_results", "lab_setup_status")
+AUDIT_RESULT_TABLES = ("suite_runs", "test_catalogue", "test_results", "lab_setup_status", inv.DETAIL_TABLE)
 AUDIT_RESULT_COLUMNS = {"suite_runs": SUITE_RUNS_COLS, "test_catalogue": CATALOGUE_COLS,
-                        "test_results": RESULTS_TABLE_COLS, "lab_setup_status": SETUP_STATUS_COLS}
+                        "test_results": RESULTS_TABLE_COLS, "lab_setup_status": SETUP_STATUS_COLS,
+                        inv.DETAIL_TABLE: inv.DETAIL_TABLE_COLS}
+# Protected tables added after the first release: a generation sealed before them gets them created and sealed on its
+# next run, with the same create-once absence proof (absent before, plain CREATE TABLE, live ID sealed).
+LATER_RESULT_TABLES = (inv.DETAIL_TABLE,)
 GEN_FILE = "generation.json"                       # under <root>/runner: the deployment generation record
 GEN_RE = re.compile(r"^gen-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 WAREHOUSE_ROLES = ("clinicians", "pii_readers", "outsiders")   # persona groups that get CAN_USE on the warehouse
@@ -1181,14 +1186,20 @@ def summarize_results(rows: list) -> dict:
 
 
 def rows_csv(rows: list) -> str:
-    """CSV text of result rows (dicts), column order of the first row, None as empty."""
-    cols = list(rows[0].keys()) if rows else []
+    """CSV text of rows (dicts): every column any row has, in order of first appearance, None as empty."""
+    cols = list(dict.fromkeys(k for r in rows for k in r))
     buf = io.StringIO()
     wr = csv.writer(buf)
     wr.writerow(cols)
     for d in rows:
         wr.writerow(["" if d.get(c) is None else d.get(c) for c in cols])
     return buf.getvalue()
+
+
+def export_rows(results: list, detail: list) -> list:
+    """The rows of a CSV export: the results (row_kind 'result') and the inventory detail rows of the same runs
+    (row_kind 'inventory_detail'), in one file."""
+    return [{"row_kind": "result", **r} for r in results] + [{"row_kind": "inventory_detail", **d} for d in detail]
 
 
 def schema_leftovers(inventory: dict) -> list:
@@ -2000,6 +2011,22 @@ class Tables:
         self.sql.run(f"INSERT INTO {self._q(full)} ({', '.join(q(c) for c in cols)}) VALUES "
                      f"({', '.join(':v_' + c for c in cols)})", args={f"v_{c}": row[c] for c in cols})
 
+    def insert_many(self, full: str, columns: str, rows: list):
+        """Insert rows in one statement: one JSON parameter, parsed by from_json (typed by `columns`)."""
+        if not rows:
+            return
+        cols = [c.strip().split(" ", 1) for c in columns.split(",")]
+        for c, t in cols:
+            q(c)
+            if not re.fullmatch(r"[A-Z]+", t.strip()):
+                raise ValueError(f"invalid column type {t!r}")
+        struct = ", ".join(f"{c}: {'STRING' if t.strip() == 'TIMESTAMP' else t.strip()}" for c, t in cols)
+        select = ", ".join(f"to_timestamp({q(c)}) AS {q(c)}" if t.strip() == "TIMESTAMP" else q(c) for c, t in cols)
+        payload = json.dumps([{c: (r.get(c).isoformat() if hasattr(r.get(c), "isoformat") else r.get(c))
+                               for c, _ in cols} for r in rows], default=str)
+        self.sql.run(f"INSERT INTO {self._q(full)} ({', '.join(q(c) for c, _ in cols)}) SELECT {select} FROM "
+                     f"(SELECT inline(from_json(:rows, 'ARRAY<STRUCT<{struct}>>')))", args={"rows": payload})
+
     def update(self, full: str, where: dict, values: dict):
         sets = ", ".join(f"{q(k)} = :s_{k}" for k in values)
         cond = " AND ".join(f"{q(k)} = :w_{k}" for k in where)
@@ -2203,8 +2230,11 @@ class Runner:
 
     def __init__(self, w, spark=None, cfg: Config = None, log=print, display=None, read_text=None, write_text=None,
                  sleep=time.sleep, tables=None, list_dir=None, sql=None, confirm=None, docs_dir=None,
-                 bound_root=None, started_from="shell"):
+                 bound_root=None, started_from="shell", account=None):
         self.w, self.spark, self.cfg, self.log = w, spark, cfg, log
+        # shell only (./lab run --account-profile): an AccountClient of an account admin's own login, used for the
+        # read-only account inventory (GET requests only); None: the account items are recorded as not_collected
+        self.account = account
         self.started_from = started_from   # shell | git_folder: recorded in the run register
         self._bound_root = bound_root      # None: this user's default bundle root for the target (bundle_root)
         self.display = display or self._print_rows
@@ -2653,6 +2683,12 @@ class Runner:
         rec = self.generation_record(dep) or {}
         proofs = rec.get("results_tables") or {}
         recorded = [t for t in AUDIT_RESULT_TABLES if (proofs.get(t) or {}).get("table_id")]
+        later = [t for t in LATER_RESULT_TABLES if not (proofs.get(t) or {}).get("table_id")]
+        if recorded and later and all(t in recorded for t in AUDIT_RESULT_TABLES if t not in LATER_RESULT_TABLES):
+            # a generation sealed before these tables existed: create and seal exactly them (same absence proof)
+            self._create_and_seal(dep, later, proofs)
+            recorded = [t for t in AUDIT_RESULT_TABLES if
+                        ((self.generation_record(dep) or {}).get("results_tables") or {}).get(t, {}).get("table_id")]
         if recorded:
             # A partial set can only be a retry after interrupted creation. Never recreate or infer the missing IDs.
             sealed = self.require_sealed_results_ids(dep)
@@ -2666,8 +2702,20 @@ class Runner:
             detail = incomplete or preexisting
             raise Stop("protected results tables lack create-once absence proof "
                        f"({', '.join(detail)}): review manually; nothing was written")
+        self._create_and_seal(dep, list(AUDIT_RESULT_TABLES), proofs)
+        sealed = self.require_sealed_results_ids(dep)
+        self.check_results_ids(dep)
+        return sealed
+
+    def _create_and_seal(self, dep: Deployment, tables: list, proofs: dict):
+        """Plain-create each table of `tables` (each recorded absent before this generation's first writer) and seal
+        its live ID in the generation record."""
+        bad = [t for t in tables if not (proofs.get(t) or {}).get("absent_before")]
+        if bad:
+            raise Stop("protected results tables lack create-once absence proof "
+                       f"({', '.join(bad)}): review manually; nothing was written")
         created = {}
-        for table in AUDIT_RESULT_TABLES:
+        for table in tables:
             full = f"{self.cfg.full_schema}.{table}"
             try:
                 self.tables.create(full, AUDIT_RESULT_COLUMNS[table],
@@ -2696,9 +2744,6 @@ class Runner:
                 proof.update({"table_id": table_id, "recorded_at": str(now())})
 
         self.update_generation(dep, seal_created)
-        sealed = self.require_sealed_results_ids(dep)
-        self.check_results_ids(dep)
-        return sealed
 
     def guarded_results_insert(self, dep: Deployment, full: str, row: dict):
         """Insert into a protected results table only after its just-in-time UC identity check."""
@@ -2924,6 +2969,8 @@ class Runner:
                 ra = None
             add(ST_MANUAL, "identity policy", "confirm with your identity team: checklist in docs/workspace-setup.md "
                 f"(IdP clean-up jobs, lab identities allowed); {restrict_admins_note(ra)}")
+        acct = self.account_inventory_check()
+        add(*acct)
         add(ST_MANUAL, "manual steps", f"{', '.join(m for m, _, _ in self.manual_steps_index()) or 'M-01 … M-14'} "
             "(docs/manual-steps.md): never block the run, listed again with the results")
         rep["rows"] = rows
@@ -3688,6 +3735,7 @@ class Runner:
         params = self.base_params(suite, ident["groups"] if ident else None)
         params["sealed_table_ids"] = sealed
         params["mode"] = "lab" if mode == "demo" else "audit"      # lab_audit's job parameter (AUDIT on a lab install)
+        params["account_inventory"] = "shell" if self.account is not None else ""
         jobs = persona_jobs(self.w, dep) if mode == "demo" else {}
         if mode == "demo":
             added = self.grant_source_read(ident["apps"], st)
@@ -3706,6 +3754,8 @@ class Runner:
             if mode == "demo":
                 self.seal_inference_table(dep)   # the first time it appears: its UC table ID, before anything else
             if r["state"] == "SUCCESS":
+                if key == "lab_audit" and self.account is not None:
+                    self.write_account_inventory(dep, suite)
                 continue
             if persona and GUARD_MARK in (r.get("error") or ""):
                 reason = (r["error"].split(GUARD_MARK, 1)[1].strip(" :") or "wrong identity")[:500]
@@ -3716,6 +3766,90 @@ class Runner:
                        f"it resumes suite {suite} at this step ({r['url']})")
         self.log(f"== done: suite {suite}.")
         return suite
+
+    # ---- account inventory (shell only; read-only) -------------------------------------------------
+    def org_workspace_id(self) -> str:
+        """The workspace's ID as the workspace itself reports it (X-Databricks-Org-Id), never a profile setting: the
+        account inventory must describe exactly this workspace."""
+        r = self.w.api_client.do("GET", "/api/2.0/preview/scim/v2/Me", response_headers=["X-Databricks-Org-Id"])
+        v = str((r or {}).get("X-Databricks-Org-Id") or "")
+        if not v.isdigit():
+            raise Stop("the workspace didn't report its ID (X-Databricks-Org-Id)")
+        return v
+
+    def account_inventory_check(self) -> tuple:
+        """(preflight status, item, detail) of the account inventory: the profile must be an account login of a
+        person (never a service principal) whose account contains this workspace."""
+        item = "account inventory"
+        ids = ", ".join(inv.ACCOUNT_CHECKS)
+        if self.account is None:
+            return (ST_MANUAL, item, f"{ids} recorded as not_collected (account items need an account login: "
+                    "./lab run --account-profile <profile>)")
+        why = inv.account_profile_problem(self.account.config)
+        if why:
+            return ST_STOP, item, f"--account-profile: {why}"
+        try:
+            ws = self.org_workspace_id()
+            got = inv.ReadOnly(self.account.api_client).get(
+                f"/api/2.0/accounts/{self.account.config.account_id}/workspaces/{ws}")
+        except Exception as e:  # noqa: BLE001
+            return ST_STOP, item, f"--account-profile: couldn't read this workspace in the account ({first_line(e, 150)})"
+        why = inv.workspace_match(got, self.host)
+        if why:
+            return ST_STOP, item, f"--account-profile: {why}"
+        return (ST_RUN, item, f"{ids}: read-only (GET only) from the account profile after the audit job; workspace "
+                f"{ws} found in the account")
+
+    def write_account_inventory(self, dep: Deployment, suite: str):
+        """Collect the account items (GET only) and write their summary rows and detail rows, each write after the
+        sealed table ID check. A failed collection is recorded (not_collected), never fatal for the run."""
+        st, _, why = self.account_inventory_check()
+        if st != ST_RUN:
+            results = {tid: (inv.not_collected_records(tid, why), "not collected") for tid in inv.ACCOUNT_CHECKS}
+        else:
+            self.log(f"account inventory: collecting {', '.join(inv.ACCOUNT_CHECKS)} (read-only)")
+            results = inv.AccountInventory(self.account, self.org_workspace_id(), self.host).collect()
+        self.write_inventory(dep, suite, results, "shell")
+
+    def write_inventory(self, dep: Deployment, suite: str, results: dict, collected_by: str):
+        cat = load_catalogue()
+        res_t, det_t = f"{self.cfg.full_schema}.test_results", f"{self.cfg.full_schema}.{inv.DETAIL_TABLE}"
+        ts = now()
+        detail = []
+        for tid, (records, headline) in results.items():
+            text, ev = inv.summary(tid, records, headline=headline, collected_by=collected_by)
+            meta = cat.get(tid, {})
+            self.guarded_results_insert(dep, res_t, {
+                "run_id": suite, "test_id": tid, "layer": int(meta.get("layer", 0)), "title": meta.get("title", tid),
+                "persona": "admin", "status": "INFO", "expected": "", "observed": text[:2000],
+                "evidence": json.dumps(ev, default=str)[:8000], "doc_url": meta.get("doc", ""), "ts": ts})
+            detail += inv.detail_rows(suite, tid, records, collected_by, ts=ts)
+        for i in range(0, len(detail), 500):
+            self.guarded_results_insert_many(dep, det_t, inv.DETAIL_TABLE_COLS, detail[i:i + 500])
+        self.log(f"account inventory: {len(results)} summary row(s), {len(detail)} detail row(s) written")
+
+    def guarded_results_insert_many(self, dep: Deployment, full: str, columns: str, rows: list):
+        """Insert many rows into a protected results table in one statement, after the same just-in-time UC identity
+        check as guarded_results_insert."""
+        table = full.rsplit(".", 1)[-1]
+        if table not in AUDIT_RESULT_TABLES:
+            raise Stop(f"{full} isn't a protected results table: write blocked")
+        ids = json.loads(self.sealed_results_ids(dep))
+        if table not in ids:
+            raise Stop(f"{full} has no sealed table ID for this generation: write blocked")
+        try:
+            verify_sealed_table_id(full, ids, self.w)
+        except RuntimeError as e:
+            raise Stop(str(e)) from e
+        self.tables.insert_many(full, columns, rows)
+
+    def detail_rows(self, suite: str | None = None) -> list:
+        """Inventory detail rows of one run (all runs: None), oldest first; [] if the table doesn't exist."""
+        t = f"{self.cfg.full_schema}.{inv.DETAIL_TABLE}"
+        if not self.tables.exists(t):
+            return []
+        rows = self.tables.rows(t, {"run_id": suite} if suite else None)
+        return sorted(rows, key=lambda r: (str(r.get("run_id")), str(r.get("test_id")), int(r.get("seq") or 0)))
 
     # ---- results dashboard (a bundle resource: resources/results.dashboard.yml) ------------------
     def dashboard_check(self, dep: Deployment) -> tuple:
@@ -4066,6 +4200,7 @@ class Runner:
         rows = self.result_rows(suite)
         s = summarize_results(rows)
         s["rows"] = rows
+        s["detail_rows"] = self.detail_rows(s["suite"]) if isinstance(s["suite"], str) else []
         self.display([{k: r.get(k) for k in ("test_id", "persona", "status", "expected", "observed", "title",
                                               "suite_run_id")} for r in rows])
         self.log(f"{'run' if suite else 'latest finished ' + self.cfg.run_label + ' run'} {s['suite']} "
@@ -4097,11 +4232,12 @@ class Runner:
     # ---- export ------------------------------------------------------------------------------
     def export(self, dep: Deployment) -> dict:
         """Every run of the register (the run history goes with the tables at uninstall; this CSV remains)."""
-        rows = self.all_result_rows()
-        if not rows:
+        results = self.all_result_rows()
+        if not results:
             raise Stop("the results query returned no rows; nothing to export")
+        suites = sorted({r["suite_run_id"] for r in results if r.get("suite_run_id")})
+        rows = export_rows(results, self.detail_rows())
         text = rows_csv(rows)
-        suites = sorted({r["suite_run_id"] for r in rows if r.get("suite_run_id")})
         folder = f"/Workspace/Users/{self.me.user_name}/{EXPORT_DIR}"
         base = f"{folder}/results-{self.cfg.full_schema}-{suites[0] if len(suites) == 1 else 'all-runs'}"
         out, n = base + ".csv", 1

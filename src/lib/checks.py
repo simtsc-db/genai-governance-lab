@@ -53,7 +53,8 @@ SUITE_RUNS_COLS = ("run_id STRING, mode STRING, started_at TIMESTAMP, finished_a
 RUN_MODES = {"LAB": "demo", "AUDIT": "audit"}       # run mode -> the controls.yml suite it runs
 CATALOGUE_COLS = "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING"
 SETUP_STATUS_COLS = "key STRING, value STRING"
-SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status"))
+SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status",
+                           "test_results_detail"))     # the last: inventory detail rows (src/lib/inventory.py)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EXPECT = os.path.join(_HERE, "..", "..", "expectations", "controls.yml")
