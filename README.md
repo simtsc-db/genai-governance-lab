@@ -31,22 +31,28 @@ in `<catalog>.<prefix>_genai_<target>.test_results` and on the dashboard **GenAI
 shows the latest run and marks missing tests.
 
 ## Quickstart
-Settings: **catalog** (existing), **prefix** (names everything the lab creates; default `lab`), **warehouse**
-(blank = the first available serverless SQL warehouse) and, for `lab`, your **account ID** (Account console > your
-profile menu). Optional endpoints (a vector search endpoint and a synthetic agent, each tagged `lab_synthetic=true`, and a
+Settings: **catalog** (existing), **prefix** (names everything the lab creates; default `lab`), the **SQL warehouse**
+(your choice, never picked for you: an existing warehouse, or a dedicated lab warehouse that the bundle creates and
+uninstall deletes) and, for `lab`, your **account ID** (Account console > your profile menu). Optional endpoints (a vector search endpoint and a synthetic agent, each tagged `lab_synthetic=true`, and a
 Knowledge Assistant) are discovered, or their tests SKIP with the reason.
 
 ### From a shell
 Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and Python 3.10+.
 ```bash
 ./lab install lab -p <profile>      # or: ./lab install audit -p <profile>   (asks, previews, confirms, deploys)
+                                    # the SQL warehouse: a numbered list (1 = create a dedicated lab warehouse,
+                                    # then your warehouses); non-interactive: --warehouse <ID|name> or
+                                    # --create-warehouse
 ./lab run                           # shows what it will do, asks, runs; run again to resume
 ./lab results                       # latest suite; MISSING / PENDING / MANUAL; CSV in evidence/
 ./lab uninstall                     # shows the plan, asks, removes everything the lab created
 ```
 
 ### From a Git folder (no CLI)
-1. Clone this repository as a **Git folder**; optionally edit `catalog` / `prefix` at the top of `databricks.yml`.
+1. Clone this repository as a **Git folder**; edit `catalog` / `prefix` in `databricks.yml` and choose the SQL
+   warehouse there: uncomment exactly one of the two include lines, `warehouse/existing.yml` (then put your warehouse's
+   ID on its `default:` line) or `warehouse/lab_created.yml` (a dedicated lab warehouse). Deploy fails clearly with
+   neither or both.
 2. In the Git folder's bundle panel pick target **`lab`** or **`audit`** and click **Deploy**.
 3. Open the **`RUN`** notebook (serverless): `action=preflight`, then `action=run` with `confirm=yes`. Later
    `results`, and at the end `uninstall-plan`, then `uninstall` with `confirm=yes`.
@@ -77,7 +83,9 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
 ## Prerequisites
 * A **workspace admin** with `CREATE SCHEMA` and `MANAGE` on the catalog. Run the audit as a **metastore admin** for a
   conclusive B-06.
-* A serverless SQL warehouse; serverless notebooks and jobs.
+* A SQL warehouse you choose (serverless recommended), or permission to create one (workspace admin or the
+  `allow-cluster-create` entitlement, serverless SQL enabled) for the dedicated lab warehouse; serverless notebooks
+  and jobs.
 * `lab` only: permission to create account service principals and groups (or pre-provisioned personas, see
   [workspace-setup.md](docs/workspace-setup.md#personas)), and `SELECT` on `system.access.audit` and
   `system.ai_gateway.usage` for the evidence run.

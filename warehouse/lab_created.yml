@@ -1,0 +1,26 @@
+# SQL warehouse, choice B: a DEDICATED lab warehouse that Deploy creates and uninstall removes (with the deployment,
+# only as this bundle's own resource: its ID in the bundle state and in the sealed bundle inventory).
+# Git folder: uncomment `- warehouse/lab_created.yml` in databricks.yml's include list (and leave warehouse_id unset).
+# ./lab install --create-warehouse writes the same file into .databricks/lab/warehouse/choice.yml.
+#
+# The resource key lab_warehouse is shared with the choice marker of warehouse/existing.yml on purpose: strict
+# validation fails if both choices are enabled. The jobs and the dashboard use ${var.warehouse_id} in both choices; here
+# it is this warehouse.
+variables:
+  warehouse_id:
+    description: The lab's own SQL warehouse (choice B).
+    default: ${resources.sql_warehouses.lab_warehouse.id}
+resources:
+  sql_warehouses:
+    lab_warehouse:
+      name: ${var.prefix}_genai_${bundle.target}_wh
+      cluster_size: 2X-Small
+      enable_serverless_compute: true
+      warehouse_type: PRO
+      min_num_clusters: 1
+      max_num_clusters: 1
+      auto_stop_mins: 10
+      tags:
+        custom_tags:
+          - key: genai_governance_lab
+            value: ${var.prefix}_${bundle.target}

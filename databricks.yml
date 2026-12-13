@@ -12,15 +12,26 @@
 #
 # The workspace comes from your CLI profile (-p) or from the Git folder; it is never written here.
 # Identities (persona service principals and groups) don't exist at deploy time: the runner creates them and binds
-# run_as, grants, the model service's rate limit and notebook read access at run time. The results dashboard is
-# also created at run time (bound to the warehouse the run uses) and removed by uninstall.
+# run_as, grants, the model service's rate limit and notebook read access at run time. The results dashboard is a
+# bundle resource (resources/results.dashboard.yml), bound to warehouse_id; uninstall removes it with the deployment.
+# The lab never picks compute: the SQL warehouse is an explicit choice (see `include`): an existing warehouse or a
+# dedicated lab warehouse the bundle creates. Every job and the dashboard use exactly that one (${var.warehouse_id}).
 
 bundle:
   name: genai-governance-lab
 
 include:
-  - resources/*.yml          # both targets: results schema and the <prefix>_audit job
+  - resources/*.yml          # both targets: results schema, the <prefix>_audit job and the results dashboard
   - resources/lab/*.yml      # lab target only (each file attaches its resources under targets.lab)
+  - .databricks/lab/warehouse/*.yml   # the SQL warehouse choice ./lab install writes (gitignored; absent otherwise)
+  # ---- SQL warehouse: choose exactly ONE (the lab never picks compute). ./lab install chooses for you. ----
+  # Git folder, before Deploy, uncomment ONE of the two lines:
+  #   A) an existing warehouse: also set its ID on the `default:` line in warehouse/existing.yml
+  # - warehouse/existing.yml
+  #   B) a dedicated lab warehouse (serverless, 2X-Small, auto-stop 10 min), created by Deploy, removed by uninstall
+  # - warehouse/lab_created.yml
+  # Strict validation fails with neither ("no value assigned to required variable warehouse_id") or both ("multiple
+  # resources or scripts have been defined with the same key: lab_warehouse").
 
 # The deployer keeps CAN_MANAGE (strict validation requires it to be explicit). No identity is referenced at deploy
 # time; the runner grants the personas what they need when it runs.
@@ -29,8 +40,13 @@ permissions:
     user_name: ${workspace.current_user.userName}
 
 variables:
-  # ---- the two deploy-time settings (./lab install asks for them; in a Git folder edit the defaults here) ----
-  # The third setting, the SQL warehouse, is chosen at run time (blank = the first available serverless warehouse).
+  # ---- deploy-time settings (./lab install asks for them; in a Git folder edit them here before Deploy) ----
+  warehouse_id:
+    description: >-
+      SQL warehouse the jobs, the Genie Agent and the results dashboard use. Required, never picked for you: set by
+      the warehouse choice (see `include`): warehouse/existing.yml (its ID) or warehouse/lab_created.yml (the lab's
+      own). Don't set it here. The lab target grants its persona groups CAN_USE on it at run time, so you need
+      CAN_MANAGE on it (or be a workspace admin).
   catalog:
     description: Existing catalog for the lab schema. The deployer needs CREATE SCHEMA on it.
     default: main
@@ -76,7 +92,7 @@ variables:
 
 targets:
   # Read-only check of an existing workspace. Deploys only the results schema (no grants), <prefix>_audit and the
-  # dashboard: no personas, no sandbox data, no model service, no grants or ACLs.
+  # results dashboard: no personas, no sandbox data, no model service, no grants or ACLs.
   audit: {}
 
   # Sandbox plus every test. Use a workspace where lab identities are allowed (docs/workspace-setup.md).

@@ -20,8 +20,8 @@ persona tests -> collect -> audit -> results -> [lab: evidence run ~24 h later] 
 
 ## The two targets
 * **`audit`**: a read-only check of an existing workspace. Deploys the results schema `<prefix>_genai_audit` (no
-  grants) and the job `<prefix>_audit`; `run` adds the results dashboard. No personas, no sandbox data, no model
-  service, no grants or ACLs.
+  grants), the job `<prefix>_audit` and the results dashboard. No personas, no sandbox data, no model service, no
+  grants or ACLs.
 * **`lab`**: the sandbox (schemas `<prefix>_genai_lab` and `<prefix>_genai_lab_tools`, synthetic data, UC policies,
   Genie Agent, model service `<prefix>_chat`, persona jobs) and every test, including the audit checks against the
   sandbox.
@@ -34,7 +34,7 @@ from the Git folder; it is never written into the repository. Both targets can b
 |---|---|---|
 | `catalog` | `./lab install` asks (`--catalog`); Git folder: `databricks.yml` default, notebook widget | existing catalog; you need `CREATE SCHEMA` and `MANAGE` on it |
 | `prefix` | same (`--prefix`) | 2-16 lowercase letters/digits; names everything the lab creates (default `lab`) |
-| `warehouse_id` | `./lab install` (`--warehouse`); notebook widget | serverless SQL warehouse; blank = the first available one (running ones first) |
+| SQL warehouse | `./lab install`: a numbered list (`--warehouse <ID or exact name>` or `--create-warehouse`); Git folder: one include line in `databricks.yml` | **A** an existing warehouse, or **B** a dedicated lab warehouse `<prefix>_genai_<target>_wh` (serverless, 2X-Small, 1 cluster, auto-stop 10 min) that the bundle creates and uninstall deletes. Never picked for you. Jobs and dashboard use it through `${var.warehouse_id}` |
 | `account_id` | `lab` only: `./lab install` (`--account-id`); notebook widget | account UUID (Account console > your profile menu); blank = the CLI profile's, if it has one |
 
 Nothing else is needed. The shell keeps the settings in the untracked `.databricks/lab/<target>.json`; the notebook
@@ -74,7 +74,10 @@ preflight checks items 4 and 5 and lists the rest as a *manual step*.
 
 ## Prerequisites
 * A **workspace admin** runs the lab (checklist item 4), with `CREATE SCHEMA` and `MANAGE` on the catalog.
-* A **serverless SQL warehouse**, serverless notebooks and jobs; for the Git-folder path, Git folders.
+* A **SQL warehouse** you choose (serverless recommended), or, for choice B, permission to create one (workspace
+  admin or the `allow-cluster-create` entitlement) with serverless SQL enabled; preflight (and `./lab install`) stop
+  with that reason and suggest an existing warehouse otherwise. Serverless notebooks and jobs; for the Git-folder
+  path, Git folders.
 * Shell path: the Databricks CLI, signed in (`databricks auth login -p <profile>`), and Python 3.10+. If the Python
   found doesn't have exactly the versions pinned in `src/constraints.txt`, `./lab` installs them into
   `.databricks/lab/venv` (once) and uses that.
@@ -109,17 +112,24 @@ or exclude the lab's `prefix` from the sync.
 
 ## Install
 **Shell.** `./lab install lab -p <profile>` (or `audit`). It asks for the settings (or takes `--catalog`, `--prefix`,
-`--warehouse`, `--account-id`; `--yes` for no questions), resolves a blank warehouse to the first available serverless
-one, prints a preview of what the deploy creates (target, workspace, user, catalog and schemas, every job, the model
-service, the files) and asks for confirmation (non-interactive: `--yes` is required). Only then does it save the
+`--account-id`; `--yes` for no questions) and for the SQL warehouse: a numbered list of the warehouses your profile
+can see (name, type serverless/pro/classic, size, state), headed by *Create a dedicated lab warehouse (serverless,
+2X-Small, auto-stop 10 min)*. Non-interactive, pass exactly one of `--warehouse <ID or exact name>` (checked against
+that list) or `--create-warehouse`; without either it stops and prints the list. The choice is saved with the
+settings and written to the untracked `.databricks/lab/warehouse/choice.yml` (a copy of `warehouse/existing.yml` or
+`warehouse/lab_created.yml`), which `databricks.yml` includes. It prints a preview of what the deploy creates (target, workspace, user, catalog and schemas, every job, the model
+service, the files, the dashboard, and the SQL warehouse: EXISTING (never changed) or CREATE) and asks for
+confirmation (non-interactive: `--yes` is required). Only then does it save the
 settings and run `databricks bundle validate --strict` and `databricks bundle deploy` for that target. Run it again to
 redeploy (for example after pulling a new version); a redeploy through `./lab install` re-seals the deployment's
 inventory (see [Uninstall](#uninstall)). After a Git-folder redeploy, the next `run` shows *re-seal* in its preflight
 and re-seals only once you confirm.
 
 **Git folder.** Workspace > your user folder > **Create > Git folder**, paste the repository URL, check out the branch
-(your Git credentials need read access: Settings > Linked accounts). Optionally edit the `catalog` / `prefix` defaults
-at the top of `databricks.yml`. Open the bundle panel (the **Deployments** / bundle icon), pick target `audit` or
+(your Git credentials need read access: Settings > Linked accounts). Edit the `catalog` / `prefix` defaults in
+`databricks.yml` and choose the SQL warehouse: in its `include` list uncomment exactly one line,
+`- warehouse/existing.yml` (then set your warehouse's ID on the `default:` line in `warehouse/existing.yml`) or
+`- warehouse/lab_created.yml` (the bundle creates the dedicated lab warehouse). Open the bundle panel (the **Deployments** / bundle icon), pick target `audit` or
 `lab` and click **Deploy**.
 
 Deploying references **no identity**: the personas don't exist yet. Jobs have no `run_as`, schemas no grants, the
@@ -165,9 +175,17 @@ warns, and that suite's O-01 … O-03 / G-04 stay PENDING). If the schedule can'
 the next day run `./lab evidence` (notebook: `action=evidence`), which runs the job for the latest finished suite with
 its persona IDs and sealed table IDs.
 
-**Results dashboard.** The runner creates it once per deployment (in the deployment folder, recorded in the sealed
-generation record), binds it to the warehouse of the run and publishes it. A dashboard of the same name that the
-lab has no record of is never adopted (a manual note; `results` shows the same rows).
+**Results dashboard.** A bundle resource of both targets (`resources/results.dashboard.yml`), deployed into the
+bundle folder and bound to `${var.warehouse_id}` and the lab schema. Preflight shows it and the warehouse it uses;
+uninstall trashes it only as this deployment's own resource (below).
+
+**SQL warehouse.** The runner never picks one: every job gets the deployment's `warehouse_id` and preflight shows it
+(name, type, size, state, existing or the lab's own). Preflight stops if it is unset, not accessible, or not the one
+`./lab install` chose. The Git-folder choice in `databricks.yml` is exactly one include line: neither makes strict
+validation fail ("no value assigned to required variable warehouse_id"), both too ("multiple resources or scripts
+have been defined with the same key: lab_warehouse"; `warehouse/existing.yml` carries a script of that name as its
+marker). Before a choice-B deployment exists, the RUN notebook's preflight checks that you may create a serverless
+warehouse.
 
 ## Results
 `results` shows the latest suite exactly as the dashboard does: **MISSING** (no result recorded), **PENDING** (the
@@ -250,13 +268,18 @@ uninstall still removes those. You still need the Service Principal User role on
      Provided identities are released, not deleted. Anything else is **unresolved**: it stays recorded and the
      teardown stops before touching the schemas or jobs;
   4. removes this deployment's own bundle resources, as recorded in its bundle state and generation record: model service,
-     the results dashboard (only if its live ID, name and folder still match the record), the
+     the results dashboard (only if its ID is in the bundle state **and** the sealed inventory and it still lives in
+     the deployment folder), the
      runner's own tables (each verified as the runner's), then each lab schema **only if it is empty** (tables, views,
      functions, volumes, models, AI services and connections are checked; anything left is listed for manual review
-     and nothing is dropped; never `CASCADE`), then the jobs and finally the bundle's deployment folder. The folder is never deleted recursively, and where an
+     and nothing is dropped; never `CASCADE`), then the jobs, then (choice B only) the lab's own SQL warehouse (only
+     if its ID is the sealed inventory's `lab_warehouse` and it still has the lab's name and tag; an existing
+     warehouse is never in the bundle state and is never touched beyond the `CAN_USE` entries above), and finally the
+     bundle's deployment folder. The folder is never deleted recursively, and where an
      object sits is never taken as proof of ownership. An object is deleted only if the **sealed inventory** names it.
-     The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), its
-     deployment ID and seq, the expected folders and a checksum, kept in the sealed generation record. It is never
+     The inventory is every file the bundle deployed (exact path and type, from its `state/deployment.json`), the
+     IDs of the bundle's dashboard and (choice B) SQL warehouse from its bundle state, its deployment ID and seq, the
+     expected folders and a checksum, kept in the sealed generation record. It is never
      sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
      and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
      only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals
@@ -273,7 +296,7 @@ uninstall still removes those. You still need the Service Principal User role on
      deleted). Before the first deletion the inventory is copied into the uninstall checkpoint (deployment folder and
      home folder), and a resumed uninstall uses that copy, so it can still finish after `deployment.json` itself was
      deleted. The bundle's and the runner's own record files are deleted last. Besides the inventory, only the
-     runner's own records and the recorded dashboards (ID and path) are deleted; folders only if they are on the
+     runner's own records and the sealed dashboard (by ID) are deleted; folders only if they are on the
      sealed folder list and empty by then. Anything else (a file under `state/` or `artifacts/` the bundle didn't
      record, an extra folder, a same-name dashboard the lab has no record of, a file of an earlier lab version) is
      listed for manual review: nothing in the folder is deleted and uninstall stops; run it again once you removed or
@@ -314,7 +337,8 @@ the lab's. Check each item, remove it by hand if it is, then run `uninstall` aga
 done). The cases are:
 - audit results tables that existed before the deployment's first run, have no recorded table ID, or were replaced;
 - identities or ACL entries whose live state no longer matches their receipt;
-- a results dashboard that was renamed or moved, or whose folder can't be read;
+- a results dashboard or lab SQL warehouse whose ID isn't in the sealed inventory, a dashboard moved out of the
+  deployment folder, a lab warehouse that was renamed or lost its tag;
 - anything in the deployment folder the lab can't prove it created (see the last uninstall phase);
 - Genie spaces without creation proof;
 - objects left in a schema after the scoped cleanup.

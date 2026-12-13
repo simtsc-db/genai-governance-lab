@@ -1,5 +1,5 @@
 """Tests for the simple install: two targets, one runner (shell and Git folder), preflight table and confirmation,
-discovery, resume, the evidence schedule, the runner-made dashboard, the warehouse SQL backend and the ./lab CLI.
+discovery, resume, the evidence schedule, the bundle dashboard and SQL warehouse choice, the warehouse SQL backend and the ./lab CLI.
 Run through: python3 src/lib/test_checks.py (no Databricks needed; tests that need databricks-sdk are reported as
 skipped when it isn't installed)."""
 import datetime as dt
@@ -27,8 +27,20 @@ def _needs_sdk():
         raise unittest.SkipTest("databricks-sdk not installed")
 
 
-def _wh(i, name, serverless=True, state="STOPPED"):
-    return NS(id=i, name=name, enable_serverless_compute=serverless, state=NS(value=state))
+def _wh(i, name, serverless=True, state="STOPPED", size="Small", wtype="PRO", tags=None):
+    return NS(id=i, name=name, enable_serverless_compute=serverless, state=NS(value=state), cluster_size=size,
+              warehouse_type=NS(value=wtype), tags=NS(custom_tags=[NS(key=k, value=v) for k, v in (tags or {}).items()]))
+
+
+def _warehouses(*whs):
+    """warehouses.list / warehouses.get fake (get: a structured NotFound for an unknown ID)."""
+    by_id = {w.id: w for w in whs}
+
+    def get(i):
+        if i not in by_id:
+            raise NotFound(f"warehouse {i} does not exist")
+        return by_id[i]
+    return NS(list=lambda: list(whs), get=get, by_id=by_id)
 
 
 # ---------------------------------------------------------------------------------------------- targets / bundle
@@ -43,11 +55,16 @@ def test_si_bundle_has_exactly_two_targets_and_no_workspace_or_mode():
     assert "workspace" not in b and not any("workspace" in (t or {}) for t in b["targets"].values())
     assert {"catalog", "prefix"} <= set(b["variables"])
     for gone in ("lab_mode", "mode", "schema", "resource_prefix", "persona_prefix", "clinician_sp", "pii_reader_sp",
-                 "outsider_sp", "vs_endpoint", "agent_endpoint", "ka_endpoint", "warehouse_id"):
+                 "outsider_sp", "vs_endpoint", "agent_endpoint", "ka_endpoint"):
         assert gone not in b["variables"], gone
-    for v in b["variables"].values():
-        assert "default" in v                       # strict validation works without any --var
-    assert b["include"] == ["resources/*.yml", "resources/lab/*.yml"]
+    for k, v in b["variables"].items():
+        # every setting has a default, except the SQL warehouse: required, never picked for the user
+        assert ("default" in v) == (k != "warehouse_id"), k
+    # the warehouse choice: the installer's overlay, and two commented choice lines for the Git folder
+    assert b["include"] == ["resources/*.yml", "resources/lab/*.yml", ".databricks/lab/warehouse/*.yml"]
+    text = open(os.path.join(REPO, "databricks.yml")).read()
+    assert "  # - warehouse/existing.yml\n" in text and "  # - warehouse/lab_created.yml\n" in text
+    assert R.OVERLAY_FILE == os.path.join(".databricks", "lab", "warehouse", "choice.yml")
 
 
 def test_si_lab_resources_attach_only_to_the_lab_target_and_carry_no_identity():
@@ -76,15 +93,41 @@ def test_si_old_scripts_and_overlays_are_gone():
 
 
 # ---------------------------------------------------------------------------------------------- discovery
-def test_si_warehouse_discovery():
-    whs = [_wh("b2", "beta"), _wh("a1", "alpha"), _wh("c3", "classic", serverless=False, state="RUNNING"),
-           _wh("d4", "delta", state="RUNNING")]
-    assert R.pick_warehouse(whs)[0] == "d4"                                   # running serverless first
-    assert R.pick_warehouse(whs[:2])[0] == "a1"                               # then by name
-    assert R.pick_warehouse(whs, "b2")[0] == "b2"
-    assert R.pick_warehouse(whs, "c3") == (None, "warehouse classic (c3) is not serverless")
-    assert R.pick_warehouse(whs, "zz")[0] is None
-    assert "no serverless" in R.pick_warehouse([whs[2]])[1]
+def test_si_no_warehouse_discovery_remains():
+    """The lab never picks compute: no automatic warehouse selection in the runner, CLI, RUN notebook or docs."""
+    assert not hasattr(R, "pick_warehouse")
+    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "RUN.py", "databricks.yml", "README.md"] + \
+        [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "docs", "*.md"))] + \
+        [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "resources", "**", "*.yml"), recursive=True)]
+    for f in files:
+        text = open(os.path.join(REPO, f)).read().lower()
+        for phrase in ("first available serverless", "first serverless", "pick_warehouse", "blank = first",
+                       "the one it discovered", "warehouses.list("):
+            if f.endswith("lab_cli.py") and phrase == "warehouses.list(":
+                continue                                    # the install picker lists them for the user to choose
+            assert phrase not in text, (f, phrase)
+    for f in ("resources/lab_audit.job.yml", "resources/lab/lab_setup.job.yml", "resources/lab/personas.yml"):
+        assert '{name: warehouse_id, default: "${var.warehouse_id}"}' in open(os.path.join(REPO, f)).read(), f
+
+
+def test_si_runtime_uses_exactly_the_deployed_warehouse():
+    r, w, *_ = make(action="run", warehouse_id="")
+    r._wh = None
+    w.warehouses = _warehouses(_wh("w1", "deployed one"), _wh("w2", "running other", state="RUNNING"))
+    assert r.warehouse() == "w1" and "deployed one" in r._wh[1] and "an existing warehouse" in r._wh[1]
+    r2, w2, *_ = make(action="run", warehouse_id="w2")      # this install chose w2, but w1 is deployed
+    r2._wh, w2.warehouses = None, w.warehouses
+    assert "./lab install lab again" in raises(r2.warehouse)
+    r3, w3, *_ = make(action="run", warehouse_id="")
+    r3._wh, r3._dep.warehouse_id, w3.warehouses = None, "", w.warehouses
+    assert "warehouse_id is empty" in raises(r3.warehouse)       # never falls back to another warehouse
+    r4, w4, *_ = make(action="run", warehouse_id="")
+    r4._wh, r4._dep.warehouse_id, w4.warehouses = None, "w404", w.warehouses
+    assert "not accessible" in raises(r4.warehouse)
+    r5, w5, *_ = make(action="run", warehouse_id="")
+    r5._wh, r5._dep.sql_warehouses, w5.warehouses = None, {"lab_warehouse": "w1"}, w.warehouses
+    r5.warehouse()
+    assert "the lab's own warehouse" in r5._wh[1]
 
 
 def test_si_endpoint_discovery_touches_only_tagged_agents():
@@ -291,12 +334,13 @@ def test_si_table_and_manual_lists():
 
 def _preflight_runner(target="audit", **kw):
     kw.setdefault("account_id", "" if target == "audit" else ACCOUNT)
-    kw.setdefault("warehouse_id", "")                  # blank: the first available serverless warehouse
+    kw.setdefault("warehouse_id", "")                  # blank: whatever the deployment uses (never picked)
     r, w, tables, fs, calls = make(action="preflight", mode=target, **kw)
     del r.preflight
     r._wh = None
+    r._dep.warehouse_id = "w9"                         # the deployment's warehouse_id (bundle variable)
     w.catalogs = NS(get=lambda c: NS(name=c))
-    w.warehouses = NS(list=lambda: [_wh("w9", "serverless one")])
+    w.warehouses = _warehouses(_wh("w9", "serverless one"), _wh("w8", "another one"))
     w.serving_endpoints = NS(list=lambda: [])
     w.vector_search_endpoints = NS(list_endpoints=lambda: [])
     w.workspace_settings_v2 = NS(get_public_workspace_setting=lambda k: (_ for _ in ()).throw(RuntimeError("x")))
@@ -304,7 +348,8 @@ def _preflight_runner(target="audit", **kw):
     r._endpoints = None
     if target == "audit":
         r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="audit", jobs={"lab_audit": "2"},
-                              schemas={"lab": "cat.lab_s"}, source_root=ROOT + "/files", audit_mode="audit")
+                              schemas={"lab": "cat.lab_s"}, source_root=ROOT + "/files", audit_mode="audit",
+                              warehouse_id="w9")
     return r, w, tables, fs
 
 
@@ -321,12 +366,15 @@ def test_si_preflight_reads_only_and_lists_what_run_would_do():
     assert items["manual steps"][0] == R.ST_MANUAL and "M-04" in items["manual steps"][1]
     assert "personas" not in items and "account_id" not in items and "evidence" not in items
     assert "PREFLIGHT" in logs[0] and "will SKIP" in logs[0]
-    # not an admin, no warehouse: STOP rows, still nothing changed
+    assert "the deployment's warehouse_id" in items["SQL warehouse"][1] and "existing" in items["SQL warehouse"][1]
+    # not an admin, no warehouse deployed: STOP rows (nothing picked instead), still nothing changed
     w.current_user = NS(me=lambda: NS(user_name="someone", groups=[]))
     r._me, r._wh = None, None
-    w.warehouses = NS(list=lambda: [])
+    r._dep.warehouse_id = ""
     rep = r.preflight()
     assert {i for _, i, _ in rep["blockers"]} == {"workspace admin", "SQL warehouse"} and not fs.files
+    stop = next(d for _, i, d in rep["blockers"] if i == "SQL warehouse")
+    assert "warehouse_id is empty" in stop and "databricks.yml" in stop and "w8" not in stop
 
 
 def test_si_preflight_lab_needs_an_account_id_and_plans_the_personas():
@@ -380,64 +428,75 @@ def test_si_uninstall_shows_the_plan_then_needs_confirmation():
 
 
 # ---------------------------------------------------------------------------------------------- dashboard
-def test_si_dashboard_decisions():
-    t = R.dashboard_title("labtest", "lab")
-    assert R.dashboard_decision([], None, t) == ("create", None)
-    assert R.dashboard_decision([{"id": "d1", "path": "p"}], {"id": "d1"}, t) == ("reuse", "d1")
-    assert R.dashboard_decision([{"id": "d2", "path": "p"}], None, t)[0] == "manual"      # never adopted
-    assert R.dashboard_decision([{"id": "d2", "path": "p"}], {"id": "d1"}, t)[0] == "manual"
-    assert R.dashboard_decision([], {"id": "d1"}, t)[0] == "manual"
-    rec = {"id": "d1", "title": t, "parent": ROOT}
-    live = NS(display_name=t, parent_path=ROOT[len("/Workspace"):])
-    assert R.dashboard_trash_check(rec, "d1", live) is None
-    assert "name is now" in R.dashboard_trash_check(rec, "d1", NS(display_name="renamed", parent_path=ROOT))
-    assert "the record says" in R.dashboard_trash_check(rec, "d1", NS(display_name=t, parent_path="/Users/x"))
-    for missing in (None, "", "/"):                       # a folder that can't be read never matches (item 2)
-        assert "can't be matched" in R.dashboard_trash_check(rec, "d1", NS(display_name=t, parent_path=missing))
-    assert R.dashboard_trash_check({**rec, "parent": ""}, "d1", live)               # a record without a folder
-    assert "no creation record" in R.dashboard_trash_check({}, "d1", live)
+def test_si_dashboard_is_a_bundle_resource_of_both_targets_on_the_warehouse_variable():
+    d = _yaml("resources/results.dashboard.yml")
+    assert "targets" not in d                                   # resources/*.yml: both targets
+    dash = d["resources"]["dashboards"]["lab_results"]
+    assert dash["warehouse_id"] == "${var.warehouse_id}" and dash["file_path"] == "../src/dashboards/results.lvdash.json"
+    assert dash["dataset_catalog"] == "${var.catalog}" and dash["dataset_schema"] == "${resources.schemas.lab.name}"
+    assert dash["display_name"].replace("${var.prefix}", "p").replace("${bundle.target}", "audit") == \
+        R.dashboard_title("p", "audit")
+    assert R.BUNDLE_DECLARED["dashboards"] == {"lab_results": "resources/results.dashboard.yml"}
+    for gone in ("ensure_dashboard", "dashboard_state", "recorded_dashboards"):
+        assert not hasattr(R.Runner, gone), gone
+    assert not hasattr(R, "dashboard_decision") and not hasattr(R, "dashboard_trash_check")
 
 
-def test_si_dashboard_created_once_recorded_and_trashed_only_if_unchanged():
-    _needs_sdk()
-    r, w, tables, fs, _ = make(action="run")
-    del r.ensure_dashboard
-    r.generation(r._dep, create=True)
-    made, published, state = [], [], {"objs": [], "life": "ACTIVE", "name": None}
+def _dash_runner(sealed_ids=("d1",), parent=None, life="ACTIVE"):
+    r, w, *_ = make()
+    trashed = []
+    state = {"life": life}
+    w.lakeview = NS(get=lambda i: NS(warehouse_id="w1", display_name="x", lifecycle_state=NS(value=state["life"]),
+                                     parent_path=parent if parent is not None else ROOT[10:] + "/resources"),
+                    trash=lambda i: trashed.append(i) or state.update(life="TRASHED"))
+    cp = {"deployment": r._dep.as_dict(),
+          "bundle_inventory": {"dashboards": {"lab_results": x for x in sealed_ids}} if sealed_ids else {}}
+    return r, cp, trashed
 
-    def create(d, dataset_catalog=None, dataset_schema=None):
-        made.append((d.display_name, d.warehouse_id, dataset_catalog, dataset_schema, d.parent_path))
-        state["objs"] = [NS(object_type=NS(value="DASHBOARD"), path=f"{d.parent_path}/{d.display_name}.lvdash.json",
-                            resource_id="d1")]
-        state["name"] = d.display_name
-        return NS(dashboard_id="d1")
 
-    def trash(i):
-        state["life"] = "TRASHED"
-    w.workspace.list = lambda p: state["objs"]
-    w.lakeview = NS(create=create, publish=lambda i, warehouse_id=None, embed_credentials=None: published.append(i),
-                    get=lambda i: NS(warehouse_id="w1", display_name=state["name"], parent_path=ROOT[10:],
-                                     lifecycle_state=NS(value=state["life"])), trash=trash)
-    notes = []
-    assert r.ensure_dashboard(r._dep, notes) == "d1" and not notes
-    t = R.dashboard_title("labtest", "lab")
-    assert made == [(t, "w1", "cat", "lab_s", ROOT[10:])] and published == ["d1"]
-    rec = r.generation_record(r._dep)["dashboard"]
-    assert rec["id"] == "d1" and rec["absent_before"] is True
-    assert r.ensure_dashboard(r._dep, notes) == "d1" and len(made) == 1          # second run: reused
-    assert ("runner_dashboard", "d1") in r.bundle_resources(r._dep, r.generation_record(r._dep))
-    state["name"] = "renamed by someone"
-    assert "not trashed" in raises(lambda: r._destroy("runner_dashboard", "d1", {"dashboard": rec}, None))
-    state["name"] = t
-    r._destroy("runner_dashboard", "d1", {"dashboard": rec}, None)
-    assert state["life"] == "TRASHED"
-    # a same-name dashboard without a record is never adopted (a manual note, the run goes on)
-    r2, w2, *_ = make(action="run")
-    del r2.ensure_dashboard
-    r2.generation(r2._dep, create=True)
-    w2.workspace.list = lambda p: state["objs"]
-    notes2 = []
-    assert r2.ensure_dashboard(r2._dep, notes2) is None and "never adopted" in notes2[0]
+def test_si_uninstall_trashes_only_the_bundle_dashboard_of_the_sealed_inventory():
+    r, cp, trashed = _dash_runner()
+    r._dep.dashboards = {"lab_results": "d1"}
+    assert ("dashboard", "d1") in r.bundle_resources(r._dep) and \
+        not any(k == "runner_dashboard" for k, _ in r.bundle_resources(r._dep))
+    r._destroy("dashboard", "d1", cp, None)
+    assert trashed == ["d1"]
+    r, cp, trashed = _dash_runner(sealed_ids=())                              # in no sealed inventory
+    assert "not in the sealed bundle inventory" in raises(lambda: r._destroy("dashboard", "d1", cp, None))
+    r, cp, trashed = _dash_runner(sealed_ids=("d2",))                         # another ID was sealed
+    assert "not in the sealed" in raises(lambda: r._destroy("dashboard", "d1", cp, None)) and not trashed
+    r, cp, trashed = _dash_runner(parent="/Users/someone/elsewhere")          # moved out of the deployment folder
+    assert "outside the deployment folder" in raises(lambda: r._destroy("dashboard", "d1", cp, None)) and not trashed
+    r, cp, trashed = _dash_runner(life="TRASHED")
+    r._destroy("dashboard", "d1", cp, None)
+    assert not trashed                                                        # already trashed: nothing to do
+    # a checkpoint of an earlier version (runner-made dashboard): never trashed by this version
+    r, cp, trashed = _dash_runner()
+    r._destroy("runner_dashboard", "d9", cp, None)
+    assert not trashed
+
+
+def test_si_inventory_seals_the_bundle_dashboard_and_warehouse():
+    plain = R.inventory_from(DEPLOY_DOC)
+    inv = R.inventory_from(DEPLOY_DOC, {"dashboards": {"lab_results": "d1"}, "sql_warehouses": {}})
+    assert plain["sha256"] != inv["sha256"] and inv["dashboards"] == {"lab_results": "d1"}
+    assert "sql_warehouses" not in inv and "resources" in inv["dirs"]
+    assert R.inventory_sha({k: v for k, v in plain.items()}) == plain["sha256"]   # unchanged without them
+    moved = R.inventory_from({**DEPLOY_DOC, "seq": 4}, {"dashboards": {"lab_results": "d2"}})
+    assert R.inventory_change(inv, moved)[0] == "redeploy"                    # a new dashboard ID: confirm first
+    assert ("changed", "dashboards:lab_results", "DASHBOARDS d1", "DASHBOARDS d2") in R.inventory_delta(inv, moved)
+    same = R.inventory_from({**DEPLOY_DOC, "seq": 4}, {"dashboards": {"lab_results": "d1"}})
+    assert R.inventory_change(inv, same)[0] == "seq_only"
+    src = _source()
+    ok = R.source_mismatches(inv["objects"], src, None, inv)
+    assert any("dashboards lab_results" in m for m in ok)                    # this source doesn't declare it
+    for rel in ("resources/results.dashboard.yml", "warehouse/lab_created.yml"):
+        os.makedirs(os.path.join(src, os.path.dirname(rel)), exist_ok=True)
+        open(os.path.join(src, rel), "w").write("resources: {}\n")
+    assert not R.source_mismatches(inv["objects"], src, None, inv)
+    wh = R.inventory_from(DEPLOY_DOC, {"sql_warehouses": {"lab_warehouse": "wh7"}})
+    assert not R.source_mismatches(wh["objects"], src, None, wh)
+    assert R.source_mismatches(wh["objects"], src, None, {"sql_warehouses": {"other_wh": "x"}})
 
 
 # ---------------------------------------------------------------------------------------------- warehouse SQL
@@ -527,36 +586,224 @@ def test_si_cli_settings_and_bundle_commands():
     cfg = CLI.config_for("uninstall", "audit", {"catalog": "c", "prefix": "p1"}, confirm=False)
     assert cfg.action == "uninstall" and cfg.target == "audit" and cfg.confirm is False
     assert CLI.config_for("install", "lab", {"catalog": "c"}).action == "preflight"
-    v, dep = CLI.bundle_commands("lab", "prof", {"catalog": "c", "prefix": "p1"})
+    v, dep = CLI.bundle_commands("lab", "prof", {"catalog": "c", "prefix": "p1", "warehouse_id": "w5"})
     assert v[:4] == ["databricks", "bundle", "validate", "--strict"] and dep[:3] == ["databricks", "bundle", "deploy"]
-    assert v[4:] == dep[3:] == ["-t", "lab", "-p", "prof", "--var", "catalog=c", "--var", "prefix=p1"]
-    assert "-p" not in CLI.bundle_commands("audit", None, {"catalog": "c", "prefix": "p"})[0]
+    assert v[4:] == dep[3:] == ["-t", "lab", "-p", "prof", "--var", "catalog=c", "--var", "prefix=p1",
+                                "--var", "warehouse_id=w5"]
+    created = CLI.bundle_commands("audit", None, {"catalog": "c", "prefix": "p", "warehouse_mode": "created"})[0]
+    assert "-p" not in created and not any(x.startswith("warehouse_id=") for x in created)   # from the overlay
 
 
-def test_si_cli_install_validates_then_deploys_and_saves_the_warehouse():
+def _cli_ws(*whs, admin=True):
+    return NS(warehouses=NS(list=lambda: list(whs),
+                            get_workspace_warehouse_config=lambda: NS(enable_serverless_compute=True)),
+              config=NS(account_id=ACCOUNT, host="https://x"), groups=NS(get=lambda i: NS(entitlements=[])),
+              current_user=NS(me=lambda: NS(user_name="someone", entitlements=[],
+                                            groups=[NS(display="admins", value="g1")] if admin else [])))
+
+
+def _install(argv, d, w, read=None, rc=0):
+    """Run CLI.install against fakes; -> (commands run, stdout, overlay text or None)."""
+    ran, out = [], io.StringIO()
+    orig = (CLI.workspace_client, CLI.shutil.which, CLI.Runner)
+    CLI.workspace_client, CLI.shutil.which = (lambda p: w), (lambda x: "/bin/databricks")
+
+    class _R:                                   # the runner parts install uses (sealing is tested separately)
+        def __init__(self, *a, **k):
+            pass
+
+        def installed_inventory(self):
+            return None
+
+        def reseal_after_install(self, *a):
+            return "sealed"
+
+        def deployment(self):
+            return NS(warehouse_id="wh-created")
+    CLI.Runner = _R
+    try:
+        with redirect_stdout(out):
+            CLI.install(CLI.parse_args(argv), d, run=lambda cmd, cwd=None: ran.append(cmd) or NS(returncode=rc),
+                        **({"read": read} if read else {}))
+    finally:
+        CLI.workspace_client, CLI.shutil.which, CLI.Runner = orig
+        out_text = out.getvalue()
+    ov = os.path.join(d, R.OVERLAY_FILE)
+    return ran, out_text, (open(ov).read() if os.path.exists(ov) else None)
+
+
+WHS = (_wh("w5", "beta wh"), _wh("w3", "alpha wh", serverless=False, size="Medium", state="RUNNING"),
+       _wh("w7", "classic wh", serverless=False, wtype="CLASSIC"))
+
+
+def test_si_picker_lists_create_first_then_every_warehouse_without_ids():
+    menu = CLI.warehouse_menu(list(WHS))
+    assert [m for m, _ in menu] == ["created", "existing", "existing", "existing"]
+    text = CLI.render_menu(menu)
+    assert text.splitlines() == [
+        "  1) Create a dedicated lab warehouse (serverless, 2X-Small, auto-stop 10 min)",
+        "  2) alpha wh (pro, Medium, RUNNING)", "  3) beta wh (serverless, Small, STOPPED)",
+        "  4) classic wh (classic, Small, STOPPED)"]
+    assert not any(x.id in text for x in WHS)                                   # no IDs in the prompt
+
+
+def test_si_picker_choice_by_number_flag_by_id_or_name_and_errors():
+    a = CLI.parse_args(["install", "audit"])
+    assert CLI.choose_warehouse(a, list(WHS), True, read=lambda p: "3") == ("existing", WHS[0])
+    assert CLI.choose_warehouse(a, list(WHS), True, read=lambda p: "1") == ("created", None)
+    for bad in ("0", "5", "x", ""):
+        assert "invalid choice" in raises(lambda: CLI.choose_warehouse(a, list(WHS), True, read=lambda p: bad))
+    assert "no answer" in raises(lambda: CLI.choose_warehouse(a, list(WHS), True,
+                                                               read=lambda p: (_ for _ in ()).throw(EOFError())))
+    msg = raises(lambda: CLI.choose_warehouse(a, list(WHS), False))              # non-interactive, no flag
+    assert "--warehouse" in msg and "--create-warehouse" in msg and "1) Create a dedicated" in msg and "beta wh" in msg
+    by_id = CLI.parse_args(["install", "audit", "--warehouse", "w3"])
+    by_name = CLI.parse_args(["install", "audit", "--warehouse", "beta wh"])
+    assert CLI.choose_warehouse(by_id, list(WHS), False)[1] is WHS[1]
+    assert CLI.choose_warehouse(by_name, list(WHS), False)[1] is WHS[0]
+    unknown = CLI.parse_args(["install", "audit", "--warehouse", "nope"])
+    assert "no SQL warehouse you can see" in raises(lambda: CLI.choose_warehouse(unknown, list(WHS), False))
+    twice = list(WHS) + [_wh("w9", "beta wh")]
+    assert "several" in raises(lambda: CLI.choose_warehouse(by_name, twice, False))
+    assert CLI.choose_warehouse(CLI.parse_args(["install", "audit", "--create-warehouse"]), [], False) == \
+        ("created", None)
+    for bad in (["install", "audit", "--warehouse", "w3", "--create-warehouse"], ["run", "--create-warehouse"]):
+        with redirect_stderr(io.StringIO()):
+            try:
+                CLI.parse_args(bad)
+                assert False, bad
+            except SystemExit:
+                pass
+
+
+def test_si_cli_install_existing_warehouse_validates_then_deploys_and_saves_it():
     with tempfile.TemporaryDirectory() as d:
-        ran = []
-        w = NS(warehouses=NS(list=lambda: [_wh("w5", "serverless")]), config=NS(account_id=ACCOUNT, host="https://x"),
-               current_user=NS(me=lambda: NS(user_name="someone")))
-        orig = (CLI.workspace_client, CLI.shutil.which)
-        CLI.workspace_client, CLI.shutil.which = (lambda p: w), (lambda x: "/bin/databricks")
+        ran, out, ov = _install(["install", "lab", "--catalog", "c", "--yes", "-p", "prof", "--warehouse", "beta wh"],
+                                d, _cli_ws(*WHS))
+        assert [c[2] for c in ran] == ["validate", "deploy"] and all("warehouse_id=w5" in c for c in ran)
+        assert "scripts:" in ov and "sql_warehouses" not in ov                 # choice A: the marker only
+        assert "EXISTING beta wh (serverless, Small, STOPPED) [w5]" in out and "CAN_USE" in out
+        s = CLI.load_settings(d, "lab")
+        assert (s["warehouse_id"], s["warehouse_mode"], s["account_id"], s["profile"]) == \
+            ("w5", "existing", ACCOUNT, "prof")
+        # non-interactive without a choice: the list, nothing deployed
+        ran2 = []
+        msg = raises(lambda: ran2.extend(_install(["install", "lab", "--catalog", "c", "--yes"], d, _cli_ws(*WHS))[0]))
+        assert "--create-warehouse" in msg and not ran2
+        bad = CLI.parse_args(["install", "lab", "--catalog", "a`b", "--yes", "--warehouse", "w5"])
+        assert raises(lambda: CLI.install(bad, d), R.ConfigError)
+
+
+def test_si_cli_install_failed_validate_stops_before_deploy():
+    with tempfile.TemporaryDirectory() as d:
         try:
-            args = CLI.parse_args(["install", "lab", "--catalog", "c", "--yes", "-p", "prof"])
-            with redirect_stdout(io.StringIO()):
-                assert CLI.install(args, d, run=lambda cmd, cwd=None: ran.append(cmd) or NS(returncode=0)) == 0
-            assert [c[2] for c in ran] == ["validate", "deploy"]
-            s = CLI.load_settings(d, "lab")
-            assert s["warehouse_id"] == "w5" and s["account_id"] == ACCOUNT and s["profile"] == "prof"
-            # a failed validate stops before deploy
-            ran.clear()
-            with redirect_stdout(io.StringIO()):
-                msg = raises(lambda: CLI.install(args, d, run=lambda cmd, cwd=None: ran.append(cmd) or
-                                                 NS(returncode=1)))
-            assert "failed" in msg and [c[2] for c in ran] == ["validate"]
-            bad = CLI.parse_args(["install", "lab", "--catalog", "a`b", "--yes"])
-            assert raises(lambda: CLI.install(bad, d), R.ConfigError)
-        finally:
-            CLI.workspace_client, CLI.shutil.which = orig
+            _install(["install", "audit", "--catalog", "c", "--yes", "--warehouse", "w5"], d, _cli_ws(*WHS), rc=1)
+            assert False
+        except R.Stop as e:
+            assert "failed" in str(e)
+
+
+def test_si_cli_install_created_warehouse_uses_the_overlay_and_remembers_the_id():
+    with tempfile.TemporaryDirectory() as d:
+        ran, out, ov = _install(["install", "audit", "--catalog", "c", "--prefix", "p3", "--yes",
+                                 "--create-warehouse"], d, _cli_ws(*WHS))
+        assert ov == open(os.path.join(REPO, "warehouse", "lab_created.yml")).read()
+        assert not any(x.startswith("warehouse_id=") for c in ran for x in c)
+        assert "CREATE p3_genai_audit_wh" in out and "uninstall deletes it" in out
+        s = CLI.load_settings(d, "audit")
+        assert s["warehouse_mode"] == "created" and s["warehouse_id"] == "wh-created"
+        # piped choice 1 = the create entry; then the confirmation needs a terminal (nothing deployed)
+        try:
+            _install(["install", "audit", "--catalog", "c"], d, _cli_ws(*WHS), read=lambda p: "1")
+            assert False
+        except R.NotConfirmed:
+            pass
+        # not allowed to create warehouses, or no serverless SQL: STOP before anything is deployed
+        msg = raises(lambda: _install(["install", "audit", "--catalog", "c", "--yes", "--create-warehouse"], d,
+                                      _cli_ws(*WHS, admin=False)))
+        assert "allow-cluster-create" in msg and "choose an existing warehouse" in msg
+        w = _cli_ws(*WHS)
+        w.warehouses.get_workspace_warehouse_config = lambda: NS(enable_serverless_compute=False)
+        assert "serverless SQL warehouses are not enabled" in raises(lambda: _install(
+            ["install", "audit", "--catalog", "c", "--yes", "--create-warehouse"], d, w))
+
+
+def test_si_warehouse_choice_files_collide_on_purpose():
+    ex, cr = _yaml("warehouse/existing.yml"), _yaml("warehouse/lab_created.yml")
+    assert set(ex) == {"scripts", "variables"} and "default" not in ex["variables"]["warehouse_id"]
+    wh = cr["resources"]["sql_warehouses"]["lab_warehouse"]
+    assert set(ex["scripts"]) == set(cr["resources"]["sql_warehouses"]) == {"lab_warehouse"}   # same key
+    assert cr["variables"]["warehouse_id"]["default"] == "${resources.sql_warehouses.lab_warehouse.id}"
+    assert (wh["name"], wh["cluster_size"], wh["enable_serverless_compute"], wh["warehouse_type"],
+            wh["min_num_clusters"], wh["max_num_clusters"], wh["auto_stop_mins"]) == \
+        ("${var.prefix}_genai_${bundle.target}_wh", "2X-Small", True, "PRO", 1, 1, 10)
+    assert wh["tags"]["custom_tags"] == [{"key": R.LAB_WAREHOUSE_TAG, "value": "${var.prefix}_${bundle.target}"}]
+    assert R.lab_warehouse_name("p3", "audit") == "p3_genai_audit_wh"
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "databricks.yml"), "w").write("include: [resources/*.yml]\n")
+        assert R.warehouse_choice(d) is None
+        open(os.path.join(d, "databricks.yml"), "w").write("include: [warehouse/lab_created.yml]\n")
+        assert R.warehouse_choice(d) == "created"
+        os.makedirs(os.path.dirname(os.path.join(d, R.OVERLAY_FILE)))
+        open(os.path.join(d, R.OVERLAY_FILE), "w").write("scripts: {lab_warehouse: {content: x}}\n")
+        assert R.warehouse_choice(d) == "both"
+
+
+def _wh_runner(live, sealed="wh7"):
+    r, w, *_ = make()
+    deleted = []
+    state = {"wh": live}
+
+    def get(i):
+        if state["wh"] is None:
+            raise NotFound("gone")
+        return state["wh"]
+    w.warehouses = NS(get=get, delete=lambda i: deleted.append(i) or state.update(wh=None))
+    cp = {"deployment": r._dep.as_dict(),
+          "bundle_inventory": {"sql_warehouses": {"lab_warehouse": sealed}} if sealed else {}}
+    return r, cp, deleted
+
+
+def test_si_uninstall_deletes_only_the_bundles_own_warehouse():
+    own = _wh("wh7", "labtest_genai_lab_wh", tags={R.LAB_WAREHOUSE_TAG: "labtest_lab"})
+    r, cp, deleted = _wh_runner(own)
+    r._dep.sql_warehouses = {"lab_warehouse": "wh7"}
+    res = r.bundle_resources(r._dep)
+    assert res[-2] == ("sql_warehouse", "wh7") and res[-1][0] == "bundle_folder"   # after the jobs, before the folder
+    r._destroy("sql_warehouse", "wh7", cp, None)
+    assert deleted == ["wh7"]
+    # an existing warehouse is never in the bundle state, so never listed
+    r2, *_ = _wh_runner(own)
+    r2._dep.warehouse_id = "w5"
+    assert not any(k == "sql_warehouse" for k, _ in r2.bundle_resources(r2._dep))
+    for live, sealed, why in ((own, None, "not the lab warehouse of the sealed"),
+                              (own, "wh8", "not the lab warehouse of the sealed"),
+                              (_wh("wh7", "renamed", tags={R.LAB_WAREHOUSE_TAG: "labtest_lab"}), "wh7", "its name is"),
+                              (_wh("wh7", "labtest_genai_lab_wh"), "wh7", "doesn't carry the tag")):
+        r3, cp3, deleted3 = _wh_runner(live, sealed)
+        assert why in raises(lambda: r3._destroy("sql_warehouse", "wh7", cp3, None)) and not deleted3
+    r4, cp4, deleted4 = _wh_runner(None)                                         # already gone: nothing to do
+    r4._destroy("sql_warehouse", "wh7", cp4, None)
+    assert not deleted4
+
+
+def test_si_preflight_stops_when_choice_b_cannot_create_the_warehouse():
+    r, w, tables, fs = _preflight_runner("audit")
+    def none():
+        raise R.NoDeployment("No installed audit target")
+    r.deployment = none
+    w.groups = NS(get=lambda i: NS(entitlements=[]))
+    w.warehouses.get_workspace_warehouse_config = lambda: NS(enable_serverless_compute=True)
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "databricks.yml"), "w").write("include: [warehouse/lab_created.yml]\n")
+        r.source_dir = d
+        rows = {i: (st, x) for st, i, x in r.preflight()["rows"]}
+        assert rows["SQL warehouse"][0] == R.ST_RUN and "labtest_genai_audit_wh" in rows["SQL warehouse"][1]
+        w.current_user = NS(me=lambda: NS(user_name="someone", groups=[NS(display="users", value="g2")],
+                                          entitlements=[]))
+        r._me = None
+        rows = {i: (st, x) for st, i, x in r.preflight()["rows"]}
+        assert rows["SQL warehouse"][0] == R.ST_STOP and "choose an existing warehouse" in rows["SQL warehouse"][1]
 
 
 def test_si_cli_needs_an_install_first_and_exports_without_overwriting():
@@ -582,7 +829,7 @@ TITLE = "GenAI governance lab – results (labtest, lab)"
 
 def _folder(extra=()):
     """A deployment folder as the Workspace API lists it (shape seen in real CLI deployments): bundle state, an empty
-    artifacts/.internal, synced lab files, runner records and the runner's dashboard."""
+    artifacts/.internal, synced lab files, runner records and the bundle's dashboard (in resources/)."""
     objs = [(f"{WS_ROOT}/state", "DIRECTORY", None), (f"{WS_ROOT}/state/deployment.json", "FILE", None),
             (f"{WS_ROOT}/state/terraform.tfstate", "FILE", None), (f"{WS_ROOT}/state/metadata.json", "FILE", None),
             (f"{WS_ROOT}/artifacts", "DIRECTORY", None), (f"{WS_ROOT}/artifacts/.internal", "DIRECTORY", None),
@@ -590,13 +837,14 @@ def _folder(extra=()):
             (f"{WS_ROOT}/files/src/notebooks", "DIRECTORY", None),
             (f"{WS_ROOT}/files/src/notebooks/20_audit_settings", "NOTEBOOK", None),
             (f"{WS_ROOT}/files/databricks.yml", "FILE", None), (f"{WS_ROOT}/runner", "DIRECTORY", None),
-            (f"{WS_ROOT}/runner/generation.json", "FILE", None),
-            (f"{WS_ROOT}/{TITLE}.lvdash.json", "DASHBOARD", "d1")]
+            (f"{WS_ROOT}/runner/generation.json", "FILE", None), (f"{WS_ROOT}/resources", "DIRECTORY", None),
+            (f"{WS_ROOT}/resources/{TITLE}.lvdash.json", "DASHBOARD", "d1")]
     return objs + list(extra)
 
 
 RECORDED = R.deployed_objects(DEPLOY_DOC)
-DASH = {"d1": f"{TITLE}.lvdash.json"}
+DASH = {"d1": None}                                 # the bundle state's dashboard: proven by ID
+STATE_WITH_DASH = json.dumps({"state": {"resources.dashboards.lab_results": {"__id__": "d1"}}})
 
 
 def test_si_deployed_objects_come_from_the_bundle_record():
@@ -626,7 +874,7 @@ def test_si_folder_reviewer_reproductions_are_kept_for_manual_review():
         assert len(manual) == 1 and extra[0] in manual[0], (extra, manual)
     for extra, why in (
             ((f"{WS_ROOT}/{TITLE}.lvdash.json", "DASHBOARD", "d9"), "not a dashboard the lab recorded"),
-            ((f"{WS_ROOT}/resources/{TITLE}.lvdash.json", "DASHBOARD", "d1"), "not a dashboard the lab recorded"),
+            ((f"{WS_ROOT}/resources/other.lvdash.json", "DASHBOARD", "d7"), "not a dashboard the lab recorded"),
             ((f"{WS_ROOT}/files/src/notebooks/old_notebook", "NOTEBOOK", None), "not recorded"),
             ((f"{WS_ROOT}/files/databricks", "NOTEBOOK", None), "not recorded"),
             ((f"{WS_ROOT}/runner/other.json", "FILE", None), "not recorded"),
@@ -679,6 +927,8 @@ def first_seal(r):
 def _folder_runner(extra=(), live_doc=DEPLOY_DOC, sealed_doc=DEPLOY_DOC, fail_after=None):
     """A runner whose generation sealed `sealed_doc`'s inventory; the live state/deployment.json is `live_doc`."""
     r, w, tables, fs, _ = make()
+    fs.files[f"{ROOT}/state/resources.json"] = STATE_WITH_DASH
+    r._dep.dashboards = {"lab_results": "d1"}
     if sealed_doc is not None:
         fs.files[f"{ROOT}/state/deployment.json"] = json.dumps(sealed_doc)
     gen = r.generation(r._dep, create=True)
@@ -691,7 +941,7 @@ def _folder_runner(extra=(), live_doc=DEPLOY_DOC, sealed_doc=DEPLOY_DOC, fail_af
     wsf = _Folder(_folder(extra), fs, fail_after)
     w.workspace = wsf
     rec = r.generation_record(r._dep)
-    cp = {"dashboard": {"id": "d1", "title": TITLE}, "deployment": r._dep.as_dict(), "generation": gen,
+    cp = {"deployment": r._dep.as_dict(), "generation": gen,
           "binding": r.binding(), "phases": {}, "bundle_inventory": rec["bundle_inventory"]}
     return r, cp, wsf, fs
 
@@ -842,13 +1092,13 @@ def test_si_install_reseal_refuses_entries_without_a_source_counterpart():
         try:
             out = io.StringIO()
             with redirect_stdout(out):
-                assert CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d, run=deploy) == 0
+                assert CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes", "--warehouse", "w5"]), d, run=deploy) == 0
             assert "bundle inventory: not sealed" in out.getvalue() and "foreign" in out.getvalue()
             assert r.generation_record(r._dep)["bundle_inventory"]["seq"] == 3                # nothing sealed
             # a deploy whose record didn't advance can't be bound to it either
             out = io.StringIO()
             with redirect_stdout(out):
-                CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes"]), d,
+                CLI.install(CLI.parse_args(["install", "lab", "--catalog", "c", "--yes", "--warehouse", "w5"]), d,
                             run=lambda c, cwd=None: NS(returncode=0))
             assert "seq didn't advance" in out.getvalue()
         finally:
@@ -1078,11 +1328,13 @@ def test_si_install_previews_and_needs_confirmation():
         orig = (CLI.workspace_client, CLI.shutil.which, CLI.confirmer, sys.stdin)
         CLI.workspace_client, CLI.shutil.which = (lambda p: w), (lambda x: "/bin/databricks")
         try:
-            # non-interactive without --yes: refused before anything
+            # no terminal and nothing piped: no warehouse is chosen, refused before anything
             sys.stdin = io.StringIO()
             args = CLI.parse_args(["install", "lab", "--catalog", "c"])
-            assert "--yes" in raises(lambda: CLI.install(args, d, run=lambda c, cwd=None: ran.append(c)))
+            with redirect_stdout(io.StringIO()):
+                assert "--warehouse" in raises(lambda: CLI.install(args, d, run=lambda c, cwd=None: ran.append(c)))
             assert not ran and CLI.load_settings(d, "lab") == {}
+            args.warehouse_id = "w5"
             # declined at the preview: nothing deployed, nothing saved
             CLI.confirmer = lambda a: (lambda text: False)
             args.yes = True                                       # skip the questions, still ask the final confirm
@@ -1160,7 +1412,8 @@ def test_si_uninstall_plan_lists_unproven_folder_content():
     before = dict(fs.files)
     rep = r.teardown(apply=False)
     kept = rep["deployment_folder"]["kept for manual review (uninstall stops before the folder)"]
-    assert len(kept) == 2 and any("unowned.txt" in k for k in kept)      # + the dashboard (not recorded here)
+    assert len(kept) == 3 and any("unowned.txt" in k for k in kept)      # + the dashboard and its folder (no bundle
+    assert any("dashboard d1" in k for k in kept)                         # state records it here: never trashed)
     assert fs.files == before                                              # read only
 
 

@@ -3,10 +3,10 @@ resources:
     lab_audit:
       name: ${var.prefix}_audit
       description: "Read-only checks of workspace settings plus non-destructive probes. Changes nothing except writing its own results to the lab schema. Started by the runner (./lab run or the RUN notebook)."
-      # Job-level parameters: the runner passes its values at run time (blank warehouse_id = the one it discovered).
+      # Job-level parameters: the runner passes its values at run time (warehouse_id: always the deployed one).
       parameters:
         - {name: suite_run_id, default: ""}
-        - {name: warehouse_id, default: ""}
+        - {name: warehouse_id, default: "${var.warehouse_id}"}
         - {name: ka_endpoint, default: ""}
         - {name: approved_builders, default: "${var.approved_builders}"}
         - {name: cleartext_groups, default: "${var.cleartext_groups}"}

@@ -7,15 +7,17 @@
                   personas -> setup -> persona tests -> collect -> audit -> results, then one evidence run scheduled
                   about 24 hours later. Finished steps are skipped; an unfinished suite is resumed. Asks for
                   confirmation (shell prompt / notebook `confirm` widget) before it changes anything.
-  results         the latest suite, MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard.
+  results         the latest suite, MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard
+                  link.
   evidence        lab target: run the evidence job now for the latest finished suite (the fallback when its
                   scheduled run didn't happen).
   uninstall-plan  what uninstall would remove (changes nothing).
-  uninstall       export -> everything the lab created, incl. personas, dashboard, schedule, jobs, schemas.
+  uninstall       export -> everything the lab created, incl. personas, schedule, dashboard, jobs, schemas.
 
 Two bundle targets, each with a fixed suite (no mode setting): `audit` (read-only checks, results schema, one job)
-and `lab` (sandbox + personas + every test). Settings: catalog, prefix, warehouse (blank = first available serverless
-warehouse) and, for the lab target, the account ID. Optional endpoints are discovered or SKIP with a reason.
+and `lab` (sandbox + personas + every test). Settings: catalog, prefix, the SQL warehouse (the required bundle variable
+warehouse_id: the runner never picks compute, it uses exactly the deployed one) and, for the lab target, the account
+ID. Optional endpoints are discovered or SKIP with a reason.
 
 Rule: when ownership or state can't be proven, fail closed (stop, record unresolved, or list for manual review).
 
@@ -46,9 +48,10 @@ Rule: when ownership or state can't be proven, fail closed (stop, record unresol
 * Persona jobs run as the persona service principals: run_as is set on the deployed jobs after the personas exist and
   re-asserted before every run (a redeploy resets it). A persona job that runs as anyone else fails; the runner
   records the SKIPs and stops, and the next run resumes that step and everything after it.
-* The results dashboard is created by the runner (once per deployment generation, in the deployment folder, recorded
-  in the generation record) and bound to the warehouse the run uses; uninstall trashes it only if its live ID and
-  name still match the record. The evidence job's one-off schedule is recorded the same way and removed first.
+* The results dashboard is a bundle resource (resources/results.dashboard.yml) bound to warehouse_id. Its ID is part
+  of the sealed bundle inventory; uninstall trashes it only if that ID is in the bundle state AND the sealed inventory
+  and the dashboard still lives in the deployment folder. The evidence job's one-off schedule is recorded in the
+  generation record and removed first.
 * Nothing the runner changes happens before the preflight table was shown and confirmed.
 
 Pure helpers are unit-tested in test_checks.py / test_runner.py; everything that calls Databricks takes the
@@ -101,19 +104,25 @@ WAREHOUSE_ROLES = ("clinicians", "pii_readers", "outsiders")   # persona groups 
 EVIDENCE_DELAY_H = 24                              # audit logs and gateway usage arrive within about a day
 
 # (key, default, label): the notebook widgets and the shell settings. No default points at a specific workspace,
-# catalog, warehouse or identity. The two manual_* keys are an optional fallback for pre-provisioned personas.
+# catalog, warehouse or identity. The two manual_* keys are an optional fallback for pre-provisioned personas. There is
+# no warehouse widget: the warehouse is the deployment's (bundle variable warehouse_id, set before Deploy).
 WIDGETS = [
     ("action", "preflight", "action"),
     ("target", "lab", "target (the one you deployed)"),
     ("catalog", "", "catalog"),
     ("prefix", DEFAULT_PREFIX, "prefix"),
-    ("warehouse_id", "", "warehouse_id (blank = first serverless)"),
     ("account_id", "", "account_id (lab target)"),
     ("confirm", "no", "confirm (yes = make the changes preflight lists)"),
     ("manual_app_ids", "", "optional: existing persona app IDs clinician,pii_reader,outsider"),
     ("manual_groups", "", "optional: existing groups clinicians,pii_readers,all_facilities,outsiders"),
 ]
 SETTINGS = ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups")
+# Bundle resources beyond jobs/schemas/model services that the sealed inventory covers: kind -> {resource key: the
+# source file declaring it} (the source-counterpart check). lab_warehouse exists only with warehouse choice B.
+BUNDLE_DECLARED = {"dashboards": {"lab_results": "resources/results.dashboard.yml"},
+                   "sql_warehouses": {"lab_warehouse": "warehouse/lab_created.yml"}}
+INVENTORY_KINDS = tuple(BUNDLE_DECLARED)
+WAREHOUSE_CHOICES = {"existing": "warehouse/existing.yml", "created": "warehouse/lab_created.yml"}
 
 # Bounded waits (seconds) per job; persona jobs include two 65 s rate-limit pauses.
 JOB_TIMEOUT = {"lab_setup": 3600, "lab_persona_clinician": 2700, "lab_persona_pii_reader": 2700,
@@ -171,7 +180,7 @@ class Config:
     target: str
     catalog: str
     prefix: str
-    warehouse_id: str = ""
+    warehouse_id: str = ""          # shell: the warehouse ./lab install chose; must be the deployed one (blank: any)
     account_id: str = ""
     confirm: bool = False
     manual_app_ids: tuple = ()
@@ -213,6 +222,7 @@ def _fail(msg):
 def parse_config(raw: dict) -> Config:
     """Validate every setting; raises ConfigError listing every problem at once."""
     g = {k: str(raw.get(k, d) if raw.get(k) is not None else d).strip() for k, d, _ in WIDGETS}
+    g["warehouse_id"] = str(raw.get("warehouse_id") or "").strip()      # shell only (saved by ./lab install)
     errors, out = [], {}
 
     def check(key, fn):
@@ -269,8 +279,10 @@ class Deployment:
     dashboards: dict = field(default_factory=dict)      # key -> dashboard ID
     model_services: dict = field(default_factory=dict)  # key -> catalog.schema.name
     schemas: dict = field(default_factory=dict)         # key -> catalog.schema
+    sql_warehouses: dict = field(default_factory=dict)  # key -> warehouse ID (only the lab's own, choice B)
     source_root: str | None = None                      # folder holding src/ (Git folder or bundle files)
     audit_mode: str | None = None                       # mode the deployed lab_audit job was given
+    warehouse_id: str | None = None                     # the deployed lab_audit job's warehouse_id (bundle variable)
 
     @property
     def mode(self) -> str:
@@ -278,20 +290,22 @@ class Deployment:
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in ("root", "state_dir", "target", "jobs", "dashboards", "model_services",
-                                               "schemas", "source_root", "audit_mode")}
+                                               "schemas", "sql_warehouses", "source_root", "audit_mode",
+                                               "warehouse_id")}
 
 
 def parse_bundle_state(resources: dict | None = None, tfstate: dict | None = None) -> dict:
     """Resource IDs a bundle deployment recorded: {'jobs': {key: id}, 'dashboards', 'model_services', 'schemas'}.
     resources: state/resources.json (direct engine); tfstate: state/terraform.tfstate (terraform engine)."""
-    out = {"jobs": {}, "dashboards": {}, "model_services": {}, "schemas": {}}
+    out = {"jobs": {}, "dashboards": {}, "model_services": {}, "schemas": {}, "sql_warehouses": {}}
     if resources:
         for k, v in ((resources or {}).get("state") or {}).items():
             parts = k.split(".")
             if len(parts) == 3 and parts[0] == "resources" and parts[1] in out and isinstance(v, dict) and v.get("__id__"):
                 out[parts[1]][parts[2]] = str(v["__id__"])
     elif tfstate:
-        kinds = {"databricks_job": "jobs", "databricks_dashboard": "dashboards", "databricks_schema": "schemas"}
+        kinds = {"databricks_job": "jobs", "databricks_dashboard": "dashboards", "databricks_schema": "schemas",
+                 "databricks_sql_endpoint": "sql_warehouses"}
         for r in tfstate.get("resources", []) or []:
             kind = kinds.get(r.get("type"))
             if kind and r.get("mode") == "managed":
@@ -377,10 +391,11 @@ def find_deployment(w, cfg: Config, read_text) -> Deployment:
         tasks = full.settings.tasks or []
         settings_task = next((t for t in tasks if t.task_key == "settings"), tasks[0] if tasks else None)
         nb = settings_task.notebook_task if settings_task else None
+        wh = next((str(p.default or "") for p in (full.settings.parameters or []) if p.name == "warehouse_id"), "")
         matches.append(Deployment(root=posixpath.dirname(state_dir), state_dir=state_dir, target=target,
                                   source_root=source_root_of(nb.notebook_path if nb else None),
                                   audit_mode=suite_mode_of((nb.base_parameters or {}).get("mode") if nb else None),
-                                  **st))
+                                  warehouse_id=wh, **st))
     if not matches:
         raise NoDeployment(f"No installed {cfg.target} target of the lab found for {cfg.full_schema} with prefix "
                    f"'{cfg.prefix}' (looked for the job '{audit}'). Install it first: ./lab install {cfg.target} "
@@ -838,21 +853,80 @@ def _v(x):
     return getattr(x, "value", x)
 
 
-def pick_warehouse(warehouses: list, wanted: str = "") -> tuple:
-    """(warehouse_id, note) or (None, why). wanted: the configured ID (must exist and be serverless). Blank: the first
-    available serverless warehouse, RUNNING ones first, then by name (stable)."""
-    serverless = [x for x in warehouses if getattr(x, "enable_serverless_compute", False)]
-    if wanted:
-        hit = [x for x in warehouses if str(getattr(x, "id", "")) == wanted]
-        if not hit:
-            return None, f"warehouse {wanted} not found (or not visible to you)"
-        if not getattr(hit[0], "enable_serverless_compute", False):
-            return None, f"warehouse {hit[0].name} ({wanted}) is not serverless"
-        return wanted, f"{hit[0].name} ({_v(hit[0].state)})"
-    if not serverless:
-        return None, "no serverless SQL warehouse is available: create one (SQL > SQL warehouses), or set warehouse_id"
-    best = sorted(serverless, key=lambda x: (_v(x.state) != "RUNNING", str(x.name or ""), str(x.id)))[0]
-    return str(best.id), f"{best.name} ({_v(best.state)}), first available serverless warehouse"
+def warehouse_choice(source_dir: str | None) -> str | None:
+    """'existing' | 'created' | 'both' | None: the SQL warehouse choice a bundle source makes (databricks.yml's include
+    lines, plus the overlay ./lab install writes). Used before anything is deployed, to check choice B early."""
+    import yaml
+    if not source_dir:
+        return None
+    found = set()
+    try:
+        with open(os.path.join(source_dir, "databricks.yml")) as f:
+            inc = (yaml.safe_load(f) or {}).get("include") or []
+    except (OSError, ValueError, AttributeError):
+        inc = []
+    found |= {k for k, path in WAREHOUSE_CHOICES.items() if path in inc}
+    try:
+        with open(os.path.join(source_dir, OVERLAY_FILE)) as f:
+            ov = yaml.safe_load(f) or {}
+        found.add("created" if ((ov.get("resources") or {}).get("sql_warehouses")) else "existing")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "both" if len(found) > 1 else (found.pop() if found else None)
+
+
+OVERLAY_FILE = os.path.join(".databricks", "lab", "warehouse", "choice.yml")   # written by ./lab install
+
+
+def warehouse_kind(wh) -> str:
+    """serverless | pro | classic, from a SQL warehouse's API object."""
+    if getattr(wh, "enable_serverless_compute", False):
+        return "serverless"
+    return "pro" if str(_v(getattr(wh, "warehouse_type", "")) or "").upper() == "PRO" else "classic"
+
+
+def lab_warehouse_name(prefix: str, target: str) -> str:
+    """The name warehouse/lab_created.yml gives the lab's own warehouse (choice B)."""
+    return f"{prefix_ok(prefix, 'prefix')}_genai_{target}_wh"
+
+
+LAB_WAREHOUSE_TAG = "genai_governance_lab"         # custom tag of the lab's own warehouse: <prefix>_<target>
+
+
+def lab_warehouse_check(w, admin: bool, me=None) -> str | None:
+    """None if the caller can let the bundle create the lab's own serverless warehouse (choice B), else why not:
+    creating a SQL warehouse needs workspace admin or the allow-cluster-create entitlement (directly or through a
+    group), and serverless SQL must be enabled in the workspace."""
+    why = []
+    if not admin:
+        ents = {str(_v(getattr(e, "value", e))) for e in (getattr(me, "entitlements", None) or [])}
+        for g in (getattr(me, "groups", None) or []):
+            if "allow-cluster-create" in ents:
+                break
+            try:
+                ents |= {str(_v(getattr(e, "value", e))) for e in (w.groups.get(g.value).entitlements or [])}
+            except Exception:  # noqa: BLE001 - an unreadable group grants nothing provable
+                pass
+        if "allow-cluster-create" not in ents:
+            why.append("you may not create SQL warehouses (not a workspace admin, no allow-cluster-create "
+                       "entitlement)")
+    try:
+        on = getattr(w.warehouses.get_workspace_warehouse_config(), "enable_serverless_compute", None)
+    except Exception as e:  # noqa: BLE001
+        on, err = None, first_line(e, 120)
+    else:
+        err = None
+    if on is False:
+        why.append("serverless SQL warehouses are not enabled in this workspace")
+    elif on is None:
+        why.append(f"serverless SQL availability can't be read ({err or 'no answer'})")
+    return "; ".join(why) + ": choose an existing warehouse instead" if why else None
+
+
+def warehouse_label(wh) -> str:
+    """'name (serverless, Small, RUNNING)': how a warehouse is shown (install list, preflight). Never chooses one."""
+    return (f"{getattr(wh, 'name', None) or '?'} ({warehouse_kind(wh)}, {getattr(wh, 'cluster_size', None) or '?'}, "
+            f"{_v(getattr(wh, 'state', None)) or '?'})")
 
 
 KA_NAME_RE = re.compile(r"^ka-[0-9a-f]{8}-endpoint$")     # Agent Bricks Knowledge Assistant endpoint names
@@ -982,18 +1056,33 @@ def manual_results(rows: list) -> list:
             if r.get("status") == "MANUAL"]
 
 
-def dashboard_trash_check(rec: dict, rid: str, live) -> str | None:
-    """None if `live` is exactly the dashboard the runner recorded (ID, display name, folder), else why not."""
-    if not rec or str(rec.get("id") or "") != str(rid):
-        return "no creation record for this ID"
-    if getattr(live, "display_name", None) != rec.get("title"):
-        return f"its name is now {getattr(live, 'display_name', None)!r}, the record says {rec.get('title')!r}"
+def bundle_dashboard_check(rid: str, sealed: dict | None, root: str, live) -> str | None:
+    """None if `live` may be trashed as this deployment's bundle dashboard: its ID is in the SEALED bundle inventory
+    (the bundle state recorded it when the inventory was sealed) and it still lives inside the deployment folder.
+    Anything else is a dashboard the bundle didn't provably deploy: never trashed."""
+    if str(rid) not in {str(v) for v in ((sealed or {}).get("dashboards") or {}).values()}:
+        return "its ID is not in the sealed bundle inventory"
     parent = ws_path(str(getattr(live, "parent_path", "") or "")).rstrip("/")
-    want = ws_path(str(rec.get("parent") or "")).rstrip("/")
+    root = ws_path(str(root or "")).rstrip("/")
     if not parent:
-        return "its folder isn't readable, so it can't be matched to the record"
-    if not want or parent != want:
-        return f"it is in {parent}, the record says {want or '(no folder)'}"
+        return "its folder isn't readable, so it can't be matched to the deployment folder"
+    if not root or not (parent == root or parent.startswith(root + "/")):
+        return f"it is in {parent}, outside the deployment folder {root or '(unknown)'}"
+    return None
+
+
+def lab_warehouse_delete_check(rid: str, sealed: dict | None, prefix: str, target: str, live) -> str | None:
+    """None if `live` may be deleted as the lab's own warehouse: its ID is the sealed inventory's lab_warehouse, and it
+    still has the name and tag warehouse/lab_created.yml gives it. Anything else is never deleted."""
+    if str(rid) != str(((sealed or {}).get("sql_warehouses") or {}).get("lab_warehouse") or ""):
+        return "its ID is not the lab warehouse of the sealed bundle inventory"
+    want = lab_warehouse_name(prefix, target)
+    if getattr(live, "name", None) != want:
+        return f"its name is {getattr(live, 'name', None)!r}, not {want!r}"
+    tags = {str(getattr(t, "key", "")): str(getattr(t, "value", "")) for t in
+            (getattr(getattr(live, "tags", None), "custom_tags", None) or [])}
+    if tags.get(LAB_WAREHOUSE_TAG) != f"{prefix}_{target}":
+        return f"it doesn't carry the tag {LAB_WAREHOUSE_TAG}={prefix}_{target}"
     return None
 
 
@@ -1023,9 +1112,11 @@ def deployed_objects(doc) -> dict:
     return out
 
 
-def inventory_from(doc) -> dict | None:
-    """The validated inventory of a bundle deployment record: deployment ID, seq, {path: type}, the expected folders and
-    a sha256 over all of it. None if doc isn't a readable deployment record."""
+def inventory_from(doc, resources: dict | None = None) -> dict | None:
+    """The validated inventory of a bundle deployment: deployment ID, seq, {path: type} from the deployment record, the
+    bundle state's dashboards and SQL warehouses ({kind: {resource key: ID}}, INVENTORY_KINDS; dashboards are deployed
+    into resources/), the expected folders and a sha256 over all of it. None if doc isn't a readable deployment
+    record."""
     objects = deployed_objects(doc)
     if not objects:
         return None
@@ -1033,21 +1124,32 @@ def inventory_from(doc) -> dict | None:
     for rel in list(objects) + [f"runner/{n}" for n in RUNNER_FILES]:
         parts = rel.split("/")[:-1]
         dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    res = {kind: {str(k): str(v) for k, v in sorted(((resources or {}).get(kind) or {}).items()) if v}
+           for kind in INVENTORY_KINDS}
+    if res["dashboards"]:
+        dirs.add("resources")                       # the bundle's resource_path: where it deploys its dashboards
     inv = {"deployment_id": str(doc.get("id")), "seq": doc.get("seq"), "objects": objects, "dirs": sorted(dirs)}
+    inv.update({kind: v for kind, v in res.items() if v})
     inv["sha256"] = inventory_sha(inv)
     return inv
 
 
 def inventory_sha(inv: dict) -> str:
+    """sha256 over the inventory; each INVENTORY_KINDS entry is covered whenever it is non-empty (an inventory without
+    them keeps the checksum it was sealed with)."""
     body = {k: inv.get(k) for k in ("deployment_id", "seq", "objects", "dirs")}
+    body.update({k: inv[k] for k in INVENTORY_KINDS if inv.get(k)})
     return sha256(json.dumps(body, sort_keys=True, default=str))
 
 
 def inventory_delta(sealed: dict | None, live: dict | None) -> list:
     """EVERY difference between two inventories, never truncated: [(change, path, sealed type, live type)] with change
     'added' | 'removed' | 'changed', sorted by path."""
-    old = (sealed or {}).get("objects") or {}
-    new = (live or {}).get("objects") or {}
+    old = dict((sealed or {}).get("objects") or {})
+    new = dict((live or {}).get("objects") or {})
+    for kind in INVENTORY_KINDS:
+        old.update({f"{kind}:{k}": f"{kind.upper()} {v}" for k, v in ((sealed or {}).get(kind) or {}).items()})
+        new.update({f"{kind}:{k}": f"{kind.upper()} {v}" for k, v in ((live or {}).get(kind) or {}).items()})
     out = [("added", k, "", new[k]) for k in set(new) - set(old)]
     out += [("removed", k, old[k], "") for k in set(old) - set(new)]
     out += [("changed", k, old[k], new[k]) for k in set(old) & set(new) if old[k] != new[k]]
@@ -1074,7 +1176,8 @@ def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
         return "unsealed", f"no inventory sealed yet ({len(live['objects'])} recorded objects)"
     if live["sha256"] == sealed["sha256"]:
         return "ok", f"matches the sealed inventory ({len(sealed['objects'])} objects)"
-    same_content = live["objects"] == sealed["objects"] and live["dirs"] == sealed["dirs"]
+    same_content = live["objects"] == sealed["objects"] and live["dirs"] == sealed["dirs"] and \
+        all((live.get(k) or {}) == (sealed.get(k) or {}) for k in INVENTORY_KINDS)
     if same_content and live["deployment_id"] == sealed["deployment_id"]:
         return "seq_only", f"deployed again with identical content (seq {sealed.get('seq')} -> {live.get('seq')})"
     delta = delta_counts(inventory_delta(sealed, live))
@@ -1120,14 +1223,21 @@ def source_kind(source_dir: str, rel: str) -> str | None:
     return "NOTEBOOK" if first in NOTEBOOK_HEADERS else "FILE"
 
 
-def source_mismatches(objects: dict, source_dir: str | None, kind_of=None) -> list:
+def source_mismatches(objects: dict, source_dir: str | None, kind_of=None, resources: dict | None = None) -> list:
     """Every synced entry (files/...) of an inventory without a counterpart in the bundle source: same relative path,
     same notebook / file type. A notebook is synced without its extension, so its source is <path>.<ext> (or <path>
-    itself where the Workspace shows notebooks without one). The bundle's own state files have no source."""
+    itself where the Workspace shows notebooks without one). The bundle's own state files have no source. Every
+    dashboard and SQL warehouse of the bundle state ({kind: {key: ID}}) must be one the lab's bundle source declares
+    (BUNDLE_DECLARED, its declaring file present)."""
     kind_of = kind_of or (lambda rel: source_kind(source_dir, rel))
     if not source_dir or kind_of("databricks.yml") != "FILE":
         return [f"the bundle source isn't available here ({source_dir}): no entry can be checked"]
     bad = []
+    for kind in INVENTORY_KINDS:
+        for key, rid in sorted(((resources or {}).get(kind) or {}).items()):
+            decl = BUNDLE_DECLARED[kind].get(key)
+            if not decl or kind_of(decl) != "FILE":
+                bad.append(f"{kind} {key} ({rid}): not one the lab's bundle source declares")
     for rel, t in sorted(objects.items()):
         if not rel.startswith("files/"):
             continue
@@ -1186,6 +1296,8 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict, di
     owned = dict(recorded)
     owned.update({f"runner/{n}": "FILE" for n in RUNNER_FILES})
     want_dirs = set(EXPECTED_DIRS) if dirs is None else set(dirs)
+    if dirs is None and dashboards:
+        want_dirs.add("resources")                  # where the bundle deploys its dashboards
     for rel in list(owned) + [r for r in dashboards.values() if r]:
         parts = rel.split("/")[:-1]
         if dirs is None or rel.startswith("runner/"):
@@ -1223,24 +1335,8 @@ def folder_decisions(objs: list, root: str, recorded: dict, dashboards: dict, di
 
 
 def dashboard_title(prefix: str, target: str) -> str:
+    """The display name resources/results.dashboard.yml gives the bundle's results dashboard."""
     return f"GenAI governance lab – results ({prefix}, {target})"
-
-
-def dashboard_decision(found: list, record: dict | None, title: str) -> tuple:
-    """What to do with the results dashboard BEFORE creating anything.
-    found   dashboards named exactly `title` in the deployment folder: [{'id', 'path'}]
-    record  this generation's dashboard record, or None
-    -> ('create', None) | ('reuse', id) | ('manual', why)"""
-    if record and record.get("id"):
-        ids = {d["id"] for d in found}
-        if record["id"] in ids and len(found) == 1:
-            return "reuse", record["id"]
-        if not found:
-            return "manual", "the recorded dashboard is gone; uninstall and install again to recreate it"
-        return "manual", "the dashboard in the deployment folder isn't the one this generation recorded"
-    if found:
-        return "manual", f"{len(found)} dashboard(s) named {title!r} exist without a record: never adopted"
-    return "create", None
 
 
 # --------------------------------------------------------------------------------------------
@@ -1594,6 +1690,7 @@ class Runner:
         self._dep = None
         self._ws = None
         self._wh = None
+        self._resumed = False                            # teardown resumed from a home-folder checkpoint
         self._endpoints = None
         self._gen = {}                                   # deployment root -> generation ID (verified)
         self.names = lab_names(cfg.resource_prefix)
@@ -1677,16 +1774,32 @@ class Runner:
         return make_binding(self.account_id(), self.workspace_id(), d.target, d.root, self.cfg, d.mode)
 
     def warehouse(self) -> str:
-        """The SQL warehouse of this run: the configured one (checked), else the first available serverless one."""
+        """The SQL warehouse of this deployment: the bundle variable warehouse_id it was deployed with (the deployed
+        lab_audit job's parameter). Never picked here: unset, invalid, not the one this install chose, or not
+        accessible -> Stop. A teardown resumed from a checkpoint of an earlier version (no recorded warehouse) uses
+        the warehouse ./lab install saved."""
         if self._wh is None:
-            try:
-                whs = list(self.w.warehouses.list())
-            except Exception as e:  # noqa: BLE001
-                raise Stop(f"couldn't list SQL warehouses ({first_line(e, 150)}): set warehouse_id")
-            wid, note = pick_warehouse(whs, self.cfg.warehouse_id)
+            dep = self.deployment()
+            wid = str(dep.warehouse_id or "").strip() or (self.cfg.warehouse_id if self._resumed else "")
             if not wid:
-                raise Stop(note)
-            self._wh = (wid, note)
+                raise Stop("the deployment has no SQL warehouse (the bundle variable warehouse_id is empty). Shell: "
+                           f"./lab install {self.cfg.target} and pick one. Git folder: set warehouse_id in "
+                           "databricks.yml, then Deploy again")
+            try:
+                name(wid, "warehouse_id")
+            except ValueError as e:
+                raise Stop(f"the deployment's warehouse_id {wid!r} is invalid ({e}): deploy again with a valid one")
+            if self.cfg.warehouse_id and self.cfg.warehouse_id != wid:
+                raise Stop(f"this install chose warehouse {self.cfg.warehouse_id}, but the deployment uses {wid}: "
+                           f"./lab install {self.cfg.target} again to change it")
+            try:
+                wh = self.w.warehouses.get(wid)
+            except Exception as e:  # noqa: BLE001
+                raise Stop(f"the deployment's warehouse {wid} is not accessible to you ({first_line(e, 150)}): pick "
+                           "a warehouse you can use and deploy again")
+            own = wid in {str(v) for v in (dep.sql_warehouses or {}).values()}
+            self._wh = (wid, warehouse_label(wh) + (", the lab's own warehouse (created by the bundle)" if own else
+                                                     ", an existing warehouse"))
         return self._wh[0]
 
     def endpoints(self) -> dict:
@@ -1999,11 +2112,6 @@ class Runner:
                     add(ST_STOP, "catalog write access", why)
         except Exception as e:  # noqa: BLE001
             add(ST_STOP, "catalog", f"{cfg.catalog} is not readable: {first_line(e, 150)}")
-        try:
-            self.warehouse()
-            add(ST_RUN, "SQL warehouse", f"{self._wh[0]}: {self._wh[1]}")
-        except Stop as e:
-            add(ST_STOP, "SQL warehouse", e)
         dep = gen = None
         try:
             dep = self.deployment()
@@ -2016,6 +2124,18 @@ class Runner:
         except Stop as e:
             add(ST_STOP, "installed target", e)
             dep = None
+            if warehouse_choice(self.source_dir) == "created":
+                why = lab_warehouse_check(self.w, admin, self.me)
+                add(ST_STOP if why else ST_RUN, "SQL warehouse",
+                    f"the lab's own warehouse (warehouse/lab_created.yml) can't be created: {why}" if why else
+                    f"Deploy creates the lab's own warehouse {lab_warehouse_name(cfg.prefix, cfg.target)} "
+                    "(serverless, 2X-Small, auto-stop 10 min)")
+        if dep is not None:                    # the deployment's own warehouse (bundle variable); never picked here
+            try:
+                self.warehouse()
+                add(ST_RUN, "SQL warehouse", f"{self._wh[1]} [{self._wh[0]}]: the deployment's warehouse_id")
+            except Stop as e:
+                add(ST_STOP, "SQL warehouse", e)
         acc = ""
         if cfg.target == "lab":
             try:
@@ -2032,7 +2152,7 @@ class Runner:
             if self._wh is not None:
                 why = self.warehouse_acl_check()
                 add(ST_STOP if why else ST_RUN, "warehouse access",
-                    f"{why}: pick a warehouse you manage (warehouse_id), or ask its owner" if why else
+                    f"{why}: deploy with a warehouse you manage (warehouse_id), or ask its owner" if why else
                     f"CAN_USE on {self._wh[0]} for the persona groups (added only where absent; removed by uninstall)")
         if dep is not None:                    # also on a fresh install: the first seal needs a confirmed preview
             try:
@@ -2063,13 +2183,8 @@ class Runner:
             elif ist == "missing":
                 add(ST_MANUAL, "bundle inventory", f"{idetail}: uninstall will leave the deployment folder for review")
         if dep is not None:
-            try:
-                act, x = self.dashboard_state(dep, gen)
-                add(ST_RUN if act != "manual" else ST_MANUAL, "results dashboard",
-                    {"create": f"create {dashboard_title(cfg.prefix, cfg.target)!r} in {dep.root}",
-                     "reuse": f"reuse {x}, bound to the run's warehouse"}.get(act, f"not created: {x}"))
-            except Stop as e:
-                add(ST_MANUAL, "results dashboard", f"not created: {e}")
+            st_, detail = self.dashboard_check(dep)
+            add(st_, "results dashboard", detail)
         for key, (n, why) in self.endpoints().items():
             add(ST_RUN if n else ST_SKIP, ENDPOINT_TESTS[key], f"{n} ({why})" if n else why)
         try:
@@ -2670,7 +2785,6 @@ class Runner:
         self.ensure_steps_table()
         self.mark_generation(dep, "run", suite)
         notes = []
-        self.ensure_dashboard(dep, notes)
         self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
         if mode == "demo":
             self.schedule_evidence(dep, suite, ident, sealed, notes)
@@ -2717,14 +2831,26 @@ class Runner:
         self.log(f"== done: suite {suite}.")
         return suite
 
-    # ---- results dashboard (created by the runner, recorded in the generation record) ---------
-    def _dashboards_named(self, folder: str, title: str) -> list:
-        out = []
-        for o in self._ls(folder):
-            base = posixpath.basename(str(getattr(o, "path", "") or ""))
-            if str(_v(getattr(o, "object_type", ""))) == "DASHBOARD" and base in (title, title + ".lvdash.json"):
-                out.append({"id": str(getattr(o, "resource_id", "") or ""), "path": o.path})
-        return out
+    # ---- results dashboard (a bundle resource: resources/results.dashboard.yml) ------------------
+    def dashboard_check(self, dep: Deployment) -> tuple:
+        """(preflight status, detail) of the bundle's results dashboard: deployed, and bound to the deployment's
+        warehouse. Never blocks the run (./lab results and the RUN notebook show the same rows)."""
+        did = (dep.dashboards or {}).get("lab_results")
+        if not did:
+            return ST_MANUAL, "the deployment has no lab_results dashboard (deployed by an earlier version?): deploy again"
+        try:
+            d = self.w.lakeview.get(did)
+        except Exception as e:  # noqa: BLE001
+            return ST_MANUAL, f"bundle dashboard {did} not readable ({first_line(e, 120)})"
+        wh = str(getattr(d, "warehouse_id", "") or "")
+        want = self._wh[0] if self._wh else str(dep.warehouse_id or "")
+        if wh != want:
+            return ST_MANUAL, f"bundle dashboard {did} is bound to warehouse {wh or '(none)'}, not {want}: deploy again"
+        return ST_RUN, f"{getattr(d, 'display_name', '') or did} (bundle resource {did}, warehouse {wh})"
+
+    def dashboard_url(self, dep: Deployment) -> str | None:
+        did = (dep.dashboards or {}).get("lab_results")
+        return f"{self.host}/dashboardsv3/{did}/published" if did else None
 
     def _walk(self, root: str) -> list:
         """[(path, object type, resource_id)] of everything under root (depth first), via the Workspace API."""
@@ -2746,8 +2872,28 @@ class Runner:
         except ValueError:
             return None
 
+    def state_resources(self, root: str) -> dict | None:
+        """{kind: {resource key: ID}} (INVENTORY_KINDS) the bundle state in <root>/state recorded; None if no state is
+        readable."""
+        for f, kw in (("resources.json", "resources"), ("terraform.tfstate", "tfstate")):
+            text = self._read_optional(f"{root}/state/{f}", "bundle state")
+            if text is None:
+                continue
+            try:
+                st = parse_bundle_state(**{kw: json.loads(text)})
+            except ValueError:
+                return None
+            return {k: st[k] for k in INVENTORY_KINDS}
+        return None
+
     def live_inventory(self, root: str) -> dict | None:
-        return inventory_from(self.deployment_record(root))
+        """The deployment record's inventory plus the bundle state's dashboards and SQL warehouses; None if either isn't
+        readable (then nothing can be proven)."""
+        doc = self.deployment_record(root)
+        if inventory_from(doc) is None:
+            return None
+        res = self.state_resources(root)
+        return None if res is None else inventory_from(doc, res)
 
     def inventory_status(self, dep: Deployment, gen_rec: dict | None = None) -> tuple:
         """(state, detail, live inventory): the sealed inventory of this generation vs the live deployment record."""
@@ -2774,7 +2920,8 @@ class Runner:
         """What a re-seal would seal now: {state, detail, live, delta (complete), refused (no source counterpart)}."""
         state, detail, live = self.inventory_status(dep)
         delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
-        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep))) if live and state in (
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)),
+                                    live) if live and state in (
             "redeploy", "unsealed", "seq_only") else []
         return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
                 "sha256": (live or {}).get("sha256")}
@@ -2805,7 +2952,8 @@ class Runner:
                            f"{live['sha256'][:12]}): nothing sealed. Run preflight again, review the complete list, "
                            "and confirm again")
         # every seal decision, seq-only included, re-checks the source counterparts
-        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)))
+        refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)),
+                                    live)
         if refused:
             raise Stop("bundle inventory not sealed: entries without a counterpart in the bundle source "
                        "(manual review):\n  " + "\n  ".join(refused))
@@ -2837,13 +2985,6 @@ class Runner:
         live = self.reseal_inventory(dep, "./lab install", confirmed_sha=deployed["sha256"], by_install=True)
         return f"inventory {deployed['sha256'][:12]} sealed ({len((live or {}).get('objects') or {})} objects)"
 
-    def recorded_dashboards(self, cp_dashboard: dict | None, gen_rec: dict | None, bundle_dashboards) -> dict:
-        dash = {str(x): None for x in (bundle_dashboards or [])}
-        d = cp_dashboard or (gen_rec or {}).get("dashboard") or {}
-        if d.get("id"):
-            dash[str(d["id"])] = f"{d.get('title')}.lvdash.json" if d.get("title") else None
-        return dash
-
     def _ls(self, folder: str) -> list:
         try:
             return list(self.w.workspace.list(ws_path(folder)))
@@ -2851,51 +2992,6 @@ class Runner:
             if is_not_found(e):
                 return []
             raise Stop(f"can't list {folder}: {first_line(e, 150)}")
-
-    def dashboard_state(self, dep: Deployment, gen: str | None = None) -> tuple:
-        rec = (self.generation_record(dep) or {}).get("dashboard") if (gen or self._gen.get(dep.root)) else None
-        title = dashboard_title(self.cfg.prefix, self.cfg.target)
-        return dashboard_decision(self._dashboards_named(dep.root, title), rec, title)
-
-    def ensure_dashboard(self, dep: Deployment, notes: list) -> str | None:
-        """Create (once per generation) or rebind the results dashboard to the run's warehouse. Never blocks the run:
-        a dashboard that can't be created or proven is a manual note (./lab results shows the same rows)."""
-        from databricks.sdk.service.dashboards import Dashboard
-        title = dashboard_title(self.cfg.prefix, self.cfg.target)
-        wh = self.warehouse()
-        try:
-            act, x = self.dashboard_state(dep)
-            if act == "manual":
-                notes.append(f"results dashboard: {x}")
-                return None
-            if act == "create":
-                self.update_generation(dep, lambda r: r.__setitem__("dashboard", {
-                    "title": title, "parent": dep.root, "absent_before": True, "id": None, "at": str(now())}))
-                d = self.w.lakeview.create(Dashboard(display_name=title, parent_path=ws_path(dep.root),
-                                                     serialized_dashboard=json.dumps(self.dashboard_json()),
-                                                     warehouse_id=wh),
-                                           dataset_catalog=self.cfg.catalog, dataset_schema=self.cfg.schema)
-                did = str(d.dashboard_id)
-                self.update_generation(dep, lambda r: r["dashboard"].update({"id": did}))
-                self.log(f"results dashboard created (recorded): {did}")
-            else:
-                did = x
-                if str(getattr(self.w.lakeview.get(did), "warehouse_id", "") or "") != wh:
-                    self.w.lakeview.update(did, Dashboard(warehouse_id=wh), dataset_catalog=self.cfg.catalog,
-                                           dataset_schema=self.cfg.schema)
-            self.w.lakeview.publish(did, warehouse_id=wh, embed_credentials=False)
-            return did
-        except Stop:
-            raise
-        except Exception as e:  # noqa: BLE001 - never blocks the run
-            notes.append(f"results dashboard not created/updated ({first_line(e, 150)}); ./lab results or the RUN "
-                         "notebook's results action show the same rows")
-            return None
-
-    def dashboard_url(self, dep: Deployment) -> str | None:
-        rec = (self.generation_record(dep) or {}).get("dashboard") or {}
-        did = rec.get("id")
-        return f"{self.host}/dashboardsv3/{did}/published" if did else None
 
     # ---- one-off evidence run ------------------------------------------------------------------
     def schedule_evidence(self, dep: Deployment, suite: str, ident: dict, sealed: str, notes: list):
@@ -3201,7 +3297,7 @@ class Runner:
             newer = self._newer_generation(cp)
             if newer:
                 raise Stop(f"teardown checkpoint {path} (generation {cp['generation']}) is not resumed: {newer}")
-            self._dep = dep
+            self._dep, self._resumed = dep, True
             self._gen[dep.root] = cp["generation"]
             self.log(f"deployment no longer discoverable; resuming teardown of generation {cp['generation']} from "
                      f"{path} ({dep.root})")
@@ -3222,15 +3318,12 @@ class Runner:
 
     # ---- teardown ----------------------------------------------------------------------------
     def bundle_resources(self, dep: Deployment, gen_rec: dict | None = None) -> list:
-        """[(kind, id)] this deployment (bundle state) and the runner (generation record) recorded, in deletion order.
-        The audit job (used to find the deployment) is the last job, the deployment folder (holding the checkpoint)
-        the very last item."""
+        """[(kind, id)] this deployment (bundle state) and the runner recorded, in deletion order. The audit job (used
+        to find the deployment) is the last job, the deployment folder (holding the checkpoint) the very last item.
+        The bundle's dashboard is trashed only if the sealed inventory also has its ID (see _destroy)."""
         cfg = self.cfg
         out = [("model_service", v) for v in dep.model_services.values() if v.startswith(cfg.full_schema + ".")]
         out += [("dashboard", v) for v in dep.dashboards.values()]
-        dash = (gen_rec or {}).get("dashboard") or {}
-        if dash.get("id"):
-            out.append(("runner_dashboard", str(dash["id"])))
         out += [("runner_tables", cfg.full_schema)]
         for key in ("lab_tools", "lab"):
             v = dep.schemas.get(key)
@@ -3239,6 +3332,8 @@ class Runner:
         out += [("job", v) for k, v in sorted(dep.jobs.items()) if k != "lab_audit"]
         if dep.jobs.get("lab_audit"):
             out.append(("job", dep.jobs["lab_audit"]))
+        # the lab's own warehouse (choice B) after everything that runs SQL on it; an existing one is never listed
+        out += [("sql_warehouse", v) for k, v in sorted((dep.sql_warehouses or {}).items()) if k == "lab_warehouse"]
         out.append(("bundle_folder", dep.root))
         return out
 
@@ -3298,9 +3393,11 @@ class Runner:
                         sealed, ist = prop["live"], "ok"
                     else:
                         idetail = "; ".join(prop["refused"]) or idetail
-                dash = self.recorded_dashboards(None, gen_rec, (dep.dashboards or {}).values())
+                dash = {str(v): None for v in (sealed.get("dashboards") or {}).values()}
                 _, keep = folder_decisions(self._walk(dep.root), dep.root, sealed.get("objects") or {}, dash,
                                            sealed.get("dirs"))
+                keep += [f"dashboard {v}: in the bundle state but not in the sealed inventory (never trashed)"
+                         for v in (dep.dashboards or {}).values() if str(v) not in dash]
                 if ist != "ok":
                     keep = [f"bundle inventory: {idetail}"] + keep
                 report["deployment_folder"] = ("everything in it is the lab's: removed last" if not keep else
@@ -3314,7 +3411,7 @@ class Runner:
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": self.bundle_resources(dep, gen_rec),
-                    "dashboard": gen_rec.get("dashboard"), "bundle_inventory": gen_rec.get("bundle_inventory")}
+                    "bundle_inventory": gen_rec.get("bundle_inventory")}
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -3703,19 +3800,8 @@ class Runner:
                          lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
             self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
         elif kind == "dashboard":
-            try:
-                self.w.lakeview.trash(rid)
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e) or self._absent(lambda: self.w.lakeview.get(rid)):
-                    return
-                if getattr(getattr(self.w.lakeview.get(rid), "lifecycle_state", None), "value", None) != "TRASHED":
-                    raise Stop(f"couldn't trash dashboard {rid}: {first_line(e, 150)}")
-            state = getattr(self.w.lakeview.get(rid).lifecycle_state, "value", None)
-            if state != "TRASHED":
-                raise Stop(f"dashboard {rid} is {state} after trash")
-        elif kind == "runner_dashboard":
-            # Created by the runner: trashed only if it is still exactly the recorded dashboard (ID, name, folder).
-            rec = cp.get("dashboard") or {}
+            # The bundle's dashboard: trashed only if the bundle state (bundle_resources) AND the sealed inventory
+            # record its ID and it still lives in the deployment folder; anything else is never trashed.
             try:
                 live = self.w.lakeview.get(rid)
             except Exception as e:  # noqa: BLE001
@@ -3724,12 +3810,46 @@ class Runner:
                 raise Stop(f"couldn't read dashboard {rid}: {first_line(e, 150)}")
             if str(_v(getattr(live, "lifecycle_state", "")) or "") == "TRASHED":
                 return
-            why = dashboard_trash_check(rec, rid, live)
+            sealed = cp.get("folder_inventory") or cp.get("bundle_inventory")
+            why = bundle_dashboard_check(rid, sealed, (cp.get("deployment") or {}).get("root"), live)
             if why:
                 raise Stop(f"dashboard {rid} is not trashed ({why}): manual review, then uninstall again")
-            self.w.lakeview.trash(rid)
+            try:
+                self.w.lakeview.trash(rid)
+            except Exception as e:  # noqa: BLE001
+                if is_not_found(e) or self._absent(lambda: self.w.lakeview.get(rid)):
+                    return
+                if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
+                    raise Stop(f"couldn't trash dashboard {rid}: {first_line(e, 150)}")
             if str(_v(getattr(self.w.lakeview.get(rid), "lifecycle_state", "")) or "") != "TRASHED":
                 raise Stop(f"dashboard {rid} isn't TRASHED after trash")
+        elif kind == "sql_warehouse":
+            # The lab's own warehouse (choice B): deleted only if the bundle state (bundle_resources) AND the sealed
+            # inventory record its ID and it still has the lab's name and tag. An existing warehouse is never in the
+            # bundle state, so it is never listed here.
+            try:
+                live = self.w.warehouses.get(rid)
+            except Exception as e:  # noqa: BLE001
+                if is_not_found(e):
+                    return
+                raise Stop(f"couldn't read SQL warehouse {rid}: {first_line(e, 150)}")
+            if str(_v(getattr(live, "state", "")) or "") in ("DELETED", "DELETING"):
+                return
+            sealed = cp.get("folder_inventory") or cp.get("bundle_inventory") or {}
+            why = lab_warehouse_delete_check(rid, sealed, cfg.prefix, (cp.get("deployment") or {}).get("target")
+                                             or cfg.target, live)
+            if why:
+                raise Stop(f"SQL warehouse {rid} is not deleted ({why}): manual review, then uninstall again")
+            self._delete(lambda: self.w.warehouses.delete(rid), lambda: self.w.warehouses.get(rid),
+                         f"SQL warehouse {rid}")
+            gone = retry(lambda: self._warehouse_gone(rid), tries=12, ok=bool, sleep=self.sleep)
+            if not gone:
+                raise Stop(f"SQL warehouse {rid} still exists after delete: uninstall again to resume")
+        elif kind == "runner_dashboard":
+            # Only in a checkpoint written by an earlier version (the runner no longer creates dashboards): never
+            # trashed by this version. Listed for manual review; the folder step keeps the folder while it is there.
+            self.log(f"[manual] dashboard {rid} was created by an earlier version of the runner: not trashed; trash "
+                     "it by hand if it is yours")
         elif kind == "runner_tables":
             # The runner's own tables, each only if it is provably the runner's: step log (marker), identity store
             # (creation record), the model service's inference table (read from the service before it was deleted).
@@ -3776,8 +3896,7 @@ class Runner:
             # Never a recursive delete, and only the SEALED inventory proves ownership: every object must be in it;
             # each is deleted on its own (the bundle's and runner's record files last), then the folders bottom-up.
             fi = self.folder_inventory(rid, cp)
-            dashboards = self.recorded_dashboards(cp.get("dashboard"), None,
-                                                  ((cp.get("deployment") or {}).get("dashboards") or {}).values())
+            dashboards = {str(v): None for v in (fi.get("dashboards") or {}).values()}
             objs = self._walk(root)
             delete, manual = folder_decisions(objs, root, fi["objects"], dashboards, fi["dirs"])
             if manual:
@@ -3791,6 +3910,15 @@ class Runner:
                     if not (is_not_found(e) or self._absent(lambda p=path: self.w.workspace.get_status(p))):
                         raise Stop(f"couldn't delete {path} ({first_line(e, 150)}): uninstall again to resume")
             self._gone(lambda: self.w.workspace.get_status(root), f"folder {rid}")
+
+    def _warehouse_gone(self, rid: str) -> bool:
+        """True after a structured not-found, or once the warehouse reads back as DELETED."""
+        try:
+            return str(_v(getattr(self.w.warehouses.get(rid), "state", "")) or "") == "DELETED"
+        except Exception as e:  # noqa: BLE001
+            if is_not_found(e):
+                return True
+            raise
 
     def folder_inventory(self, rid: str, cp: dict) -> dict:
         """The inventory the folder cleanup may use. First time: the generation's SEALED inventory (copied into the

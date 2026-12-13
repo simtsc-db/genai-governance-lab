@@ -431,7 +431,7 @@ def test_runner_config_validates_every_widget():
     a = _cfg(target="audit", account_id="")
     assert a.schema == "labtest_genai_audit" and a.mode == "audit"
     assert _cfg(account_id="").account_id == ""                  # resolved at run time (setting or CLI profile)
-    assert _cfg(warehouse_id="").warehouse_id == ""              # blank = first available serverless warehouse
+    assert _cfg(warehouse_id="").warehouse_id == ""              # blank = whatever the deployment uses (never picked)
     assert _cfg(confirm="yes").confirm is True and _cfg(confirm="no").confirm is False
     for bad in ({"action": "destroy"}, {"action": "teardown-apply"}, {"action": "personas"}, {"target": "demo"},
                 {"target": "workspace"}, {"catalog": ""}, {"catalog": "a`b"}, {"prefix": "LAB"}, {"prefix": "a"},
@@ -449,7 +449,8 @@ def test_runner_config_validates_every_widget():
 def test_runner_widget_defaults_point_nowhere():
     from runner import ACTIONS, WIDGETS
     d = {k: v for k, v, _ in WIDGETS}
-    assert d["catalog"] == d["warehouse_id"] == d["account_id"] == d["manual_app_ids"] == ""
+    assert d["catalog"] == d["account_id"] == d["manual_app_ids"] == ""
+    assert "warehouse_id" not in d                     # no warehouse widget: the deployment's warehouse is used
     assert d["prefix"] == "lab" and d["action"] == "preflight" and d["confirm"] == "no" and d["target"] == "lab"
     assert ACTIONS == ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
     assert not any(k in d for k in ("mode", "schema", "vs_endpoint", "agent_endpoint", "ka_endpoint", "run_id"))
@@ -463,11 +464,16 @@ def test_runner_parse_bundle_state_direct_and_terraform():
                      "resources.dashboards.lab_results": {"__id__": "d1"}}}
     st = parse_bundle_state(res)
     assert st == {"jobs": {"lab_audit": "11"}, "dashboards": {"lab_results": "d1"},
-                  "model_services": {"lab_chat": "cat.lab_s.labtest_chat"}, "schemas": {"lab": "cat.lab_s"}}
+                  "model_services": {"lab_chat": "cat.lab_s.labtest_chat"}, "schemas": {"lab": "cat.lab_s"},
+                  "sql_warehouses": {}}
+    res["state"]["resources.sql_warehouses.lab_warehouse"] = {"__id__": "wh7"}
+    assert parse_bundle_state(res)["sql_warehouses"] == {"lab_warehouse": "wh7"}
     tf = {"resources": [{"mode": "managed", "type": "databricks_job", "name": "lab_audit", "instances": [{"attributes": {"id": "11"}}]},
                         {"mode": "data", "type": "databricks_job", "name": "x", "instances": [{"attributes": {"id": "9"}}]},
-                        {"mode": "managed", "type": "databricks_schema", "name": "lab", "instances": [{"attributes": {"id": "cat.lab_s"}}]}]}
+                        {"mode": "managed", "type": "databricks_schema", "name": "lab", "instances": [{"attributes": {"id": "cat.lab_s"}}]},
+                        {"mode": "managed", "type": "databricks_sql_endpoint", "name": "lab_warehouse", "instances": [{"attributes": {"id": "wh7"}}]}]}
     assert parse_bundle_state(None, tf)["jobs"] == {"lab_audit": "11"}
+    assert parse_bundle_state(None, tf)["sql_warehouses"] == {"lab_warehouse": "wh7"}
 
 
 def test_runner_match_deployment_needs_its_own_job_and_schema():

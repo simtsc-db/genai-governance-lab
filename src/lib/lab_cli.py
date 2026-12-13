@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Shell front end of the GenAI governance lab (called by ./lab). Same runner as the RUN notebook (runner.py).
 
-  ./lab install audit|lab [--catalog C] [--prefix P] [--warehouse ID] [--account-id UUID] [-p PROFILE]
-      Asks for missing settings, picks the first available serverless warehouse if none is given, saves the settings
-      (.databricks/lab/<target>.json, untracked), then `databricks bundle validate --strict` and `bundle deploy`.
+  ./lab install audit|lab [--catalog C] [--prefix P] [--warehouse ID|NAME | --create-warehouse] [--account-id UUID]
+                          [-p PROFILE]
+      Asks for missing settings and for the SQL warehouse: a numbered list of your SQL warehouses plus, first, "Create a
+      dedicated lab warehouse" (never chosen automatically; without a terminal pass exactly one of --warehouse /
+      --create-warehouse). Shows the install preview, saves the settings (.databricks/lab/<target>.json, untracked),
+      writes the warehouse choice (.databricks/lab/warehouse/choice.yml), then `databricks bundle validate --strict`
+      and `bundle deploy`.
   ./lab preflight            what run would do (changes nothing)
   ./lab run                  preflight, confirm, then run (idempotent; resumes an unfinished suite)
   ./lab results              latest suite, MISSING / PENDING / MANUAL; writes evidence/results-<target>-<suite>.csv
@@ -28,8 +32,9 @@ sys.path.insert(0, HERE)
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 from checks import lab_names  # noqa: E402
-from runner import (TARGETS, ConfigError, NotConfirmed, Runner, Stop, dashboard_title, parse_config,  # noqa: E402
-                    pick_warehouse, render_table, rows_csv)
+from runner import (OVERLAY_FILE, TARGETS, WAREHOUSE_CHOICES, ConfigError, NotConfirmed, Runner,  # noqa: E402
+                    Stop, dashboard_title, lab_warehouse_check, lab_warehouse_name, parse_config, render_table,
+                    rows_csv, warehouse_label)
 
 STATE_DIR = os.path.join(".databricks", "lab")          # gitignored (.databricks/)
 _PROFILE_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
@@ -44,7 +49,11 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("-p", "--profile", default=None, help="Databricks CLI profile (default: the one used at install)")
     p.add_argument("--catalog")
     p.add_argument("--prefix")
-    p.add_argument("--warehouse", dest="warehouse_id", help="serverless SQL warehouse ID (blank: first available)")
+    wh = p.add_mutually_exclusive_group()
+    wh.add_argument("--warehouse", dest="warehouse_id", help="install: an existing SQL warehouse, by ID or exact name")
+    wh.add_argument("--create-warehouse", dest="create_warehouse", action="store_true",
+                    help="install: let the bundle create a dedicated lab warehouse (serverless, 2X-Small, auto-stop "
+                         "10 min; uninstall deletes it)")
     p.add_argument("--account-id", dest="account_id")
     p.add_argument("--manual-app-ids", dest="manual_app_ids", help="optional: existing persona application IDs")
     p.add_argument("--manual-groups", dest="manual_groups", help="optional: existing persona account groups")
@@ -55,6 +64,8 @@ def parse_args(argv: list) -> argparse.Namespace:
         p.error("the audit target has no evidence run")
     if a.command == "install" and not (a.target or a.target_opt):
         p.error("install needs a target: ./lab install audit | ./lab install lab")
+    if a.command != "install" and a.create_warehouse:
+        p.error("--create-warehouse is an install option")
     if a.target and a.target_opt and a.target != a.target_opt:
         p.error("two different targets given")
     a.target = a.target or a.target_opt
@@ -99,8 +110,8 @@ def current_target(root: str) -> str | None:
 
 def merged_settings(args, saved: dict) -> dict:
     """Command-line values win over saved ones; unknown keys are dropped."""
-    out = {k: saved.get(k, "") for k in ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids",
-                                         "manual_groups", "profile")}
+    out = {k: saved.get(k, "") for k in ("catalog", "prefix", "warehouse_id", "warehouse_mode", "account_id",
+                                         "manual_app_ids", "manual_groups", "profile")}
     for k in ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups", "profile"):
         v = getattr(args, k, None)
         if v is not None:
@@ -117,10 +128,69 @@ def config_for(command: str, target: str, s: dict, confirm: bool = False):
 
 
 def bundle_commands(target: str, profile: str | None, s: dict) -> list:
-    """The two bundle commands of install (argv lists; no shell)."""
+    """The two bundle commands of install (argv lists; no shell). An existing warehouse is passed as warehouse_id;
+    the lab's own warehouse comes from the overlay (warehouse/lab_created.yml)."""
     base = ["-t", target] + (["-p", profile] if profile else []) + \
         ["--var", f"catalog={s['catalog']}", "--var", f"prefix={s['prefix']}"]
+    if s.get("warehouse_mode") != "created":
+        base += ["--var", f"warehouse_id={s['warehouse_id']}"]
     return [["databricks", "bundle", "validate", "--strict", *base], ["databricks", "bundle", "deploy", *base]]
+
+
+# ---- the SQL warehouse choice (never automatic) ----------------------------------------------
+CREATE_ENTRY = "Create a dedicated lab warehouse (serverless, 2X-Small, auto-stop 10 min)"
+
+
+def warehouse_menu(warehouses: list) -> list:
+    """[('created', None), ('existing', warehouse), ...]: the create entry first, then every warehouse by name."""
+    whs = sorted(warehouses, key=lambda x: (str(getattr(x, "name", "") or "").lower(), str(getattr(x, "id", ""))))
+    return [("created", None)] + [("existing", x) for x in whs]
+
+
+def render_menu(menu: list) -> str:
+    return "\n".join(f"  {i}) " + (CREATE_ENTRY if mode == "created" else warehouse_label(x))
+                     for i, (mode, x) in enumerate(menu, 1))
+
+
+def find_warehouse(warehouses: list, wanted: str):
+    """The warehouse whose ID is `wanted`, else the one whose name is exactly `wanted` (must be unique); else Stop."""
+    hit = [x for x in warehouses if str(getattr(x, "id", "")) == wanted] or \
+        [x for x in warehouses if str(getattr(x, "name", "")) == wanted]
+    if len(hit) == 1:
+        return hit[0]
+    why = "several SQL warehouses are named" if hit else "no SQL warehouse you can see has the ID or name"
+    raise Stop(f"--warehouse: {why} {wanted!r}. Your SQL warehouses:\n"
+               + render_menu(warehouse_menu(warehouses)[1:]))
+
+
+def choose_warehouse(args, warehouses: list, interactive: bool, read=input) -> tuple:
+    """('created', None) | ('existing', warehouse). --warehouse / --create-warehouse decide; otherwise the numbered
+    list is shown and read (a terminal, or one line piped on stdin). Non-interactive without either: Stop with the
+    list. Nothing is ever picked automatically."""
+    if args.create_warehouse:
+        return "created", None
+    if args.warehouse_id:
+        return "existing", find_warehouse(warehouses, args.warehouse_id)
+    menu = warehouse_menu(warehouses)
+    if not interactive:
+        raise Stop("no SQL warehouse chosen: pass --warehouse <ID or exact name> or --create-warehouse (exactly one). "
+                   "Your choices:\n" + render_menu(menu))
+    print("SQL warehouse for the lab (never chosen for you):\n" + render_menu(menu))
+    try:
+        ans = read(f"pick 1-{len(menu)}: ").strip()
+    except EOFError:
+        raise Stop("no SQL warehouse chosen (no answer): pass --warehouse <ID or exact name> or --create-warehouse")
+    if not ans.isdigit() or not 1 <= int(ans) <= len(menu):
+        raise Stop(f"invalid choice {ans!r}: a number from 1 to {len(menu)}; nothing was deployed or saved")
+    return menu[int(ans) - 1]
+
+
+def write_overlay(root: str, mode: str):
+    """The warehouse choice for the next bundle command: a copy of warehouse/existing.yml or lab_created.yml."""
+    path = os.path.join(root, OVERLAY_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    shutil.copyfile(os.path.join(ROOT, WAREHOUSE_CHOICES[mode]), path)      # from this checkout's own source
+    return path
 
 
 def ask(prompt: str, default: str, interactive: bool) -> str:
@@ -168,7 +238,7 @@ def export_local(root: str, target: str, rows: list) -> str | None:
     return out
 
 
-def install_preview(target: str, cfg, host: str, user: str, warehouse_note: str) -> str:
+def install_preview(target: str, cfg, host: str, user: str, warehouse_note: str, mode: str = "existing") -> str:
     """What `bundle deploy` will create or update, as a table (shown before anything is deployed)."""
     n = lab_names(cfg.prefix)
     jobs = [n["jobs"]["lab_audit"]] + ([n["jobs"][k] for k in ("lab_setup", "lab_persona_clinician",
@@ -183,17 +253,21 @@ def install_preview(target: str, cfg, host: str, user: str, warehouse_note: str)
             ("deploy", "files", f"this folder's files, to the bundle folder .bundle/genai-governance-lab/{target}")]
     if target == "lab":
         rows.append(("deploy", "model service", f"{cfg.full_schema}.{n['chat']} (no grants, no rate limit)"))
-    rows += [("later", "warehouse", f"{cfg.warehouse_id}: {warehouse_note} (used by ./lab run)"),
-             ("later", "run", f"./lab run shows its own preflight (personas, grants, dashboard "
-                             f"{dashboard_title(cfg.prefix, target)!r}) and asks again"),
+    if mode == "created":
+        rows.append(("deploy", "SQL warehouse", f"CREATE {lab_warehouse_name(cfg.prefix, target)}: {warehouse_note}; "
+                     "the jobs and the dashboard use it; uninstall deletes it"))
+    else:
+        rows.append(("use", "SQL warehouse", f"EXISTING {warehouse_note} [{cfg.warehouse_id}]: never changed by the "
+                     "deploy" + ("; ./lab run grants the persona groups CAN_USE on it, uninstall removes exactly "
+                                 "those entries" if target == "lab" else "")))
+    rows += [("deploy", "dashboard", f"{dashboard_title(cfg.prefix, target)!r} on that warehouse (bundle resource)"),
+             ("later", "run", "./lab run shows its own preflight (personas, grants) and asks again"),
              ("never", "identities", "nothing identity-related is deployed: no personas, grants or ACLs")]
     return render_table(rows)
 
 
-def install(args, root: str, run=subprocess.run) -> int:
+def install(args, root: str, run=subprocess.run, read=input) -> int:
     target = args.target
-    if not args.yes and not sys.stdin.isatty():
-        raise Stop("./lab install is interactive; without a terminal, pass the settings and --yes")
     saved = load_settings(root, target)
     was_uninstalled = bool(saved.get("uninstalled"))
     s = merged_settings(args, saved)
@@ -203,20 +277,31 @@ def install(args, root: str, run=subprocess.run) -> int:
     if target == "lab":
         s["account_id"] = ask("account ID (Account console > profile menu; blank = from the CLI profile)",
                               s["account_id"], tty)
-    s["warehouse_id"] = ask("SQL warehouse ID (blank = first available serverless)", s["warehouse_id"], tty)
-    cfg = config_for("install", target, s)          # validates every value before anything runs
+    s["warehouse_id"] = ""
+    config_for("install", target, {**s, "warehouse_id": ""})   # validates every value before anything runs
     if shutil.which("databricks") is None:
         raise Stop("the Databricks CLI is needed: https://docs.databricks.com/dev-tools/cli/install")
     w = workspace_client(s["profile"] or None)
-    wid, note = pick_warehouse(list(w.warehouses.list()), cfg.warehouse_id)
-    if not wid:
-        raise Stop(note)
-    s["warehouse_id"] = wid
+    try:
+        whs = list(w.warehouses.list())
+    except Exception as e:  # noqa: BLE001
+        raise Stop(f"couldn't list your SQL warehouses ({str(e).splitlines()[0][:150]})")
+    mode, wh = choose_warehouse(args, whs, interactive=not args.yes, read=read)
+    me = w.current_user.me()
+    if mode == "created":
+        admin = any(getattr(g, "display", None) == "admins" for g in (getattr(me, "groups", None) or []))
+        why = lab_warehouse_check(w, admin, me)
+        if why:
+            raise Stop(f"the lab's own warehouse can't be created: {why} (--warehouse <ID or name>)")
+        note = "serverless, 2X-Small, 1 cluster, auto-stop 10 min, tag genai_governance_lab"
+    else:
+        s["warehouse_id"], note = str(wh.id), warehouse_label(wh)
+    s["warehouse_mode"] = mode
     if target == "lab" and not s["account_id"]:
         s["account_id"] = str(getattr(w.config, "account_id", "") or "")
     cfg = config_for("install", target, s)
-    me = w.current_user.me()
-    print(f"INSTALL PREVIEW (nothing deployed yet)\n{install_preview(target, cfg, w.config.host, me.user_name, note)}"
+    print(f"INSTALL PREVIEW (nothing deployed yet)\n"
+          f"{install_preview(target, cfg, w.config.host, me.user_name, note, mode)}"
           + (f"\naccount ID: {cfg.account_id or '(not set: ./lab run will stop until it is given)'}"
              if target == "lab" else ""))
     if not confirmer(args)(f"deploy the {target} target as shown above?"):
@@ -230,7 +315,10 @@ def install(args, root: str, run=subprocess.run) -> int:
         before = lab.installed_inventory()            # the deployment record before this deploy (None: first one)
     except Exception:  # noqa: BLE001 - then the seal below can't be bound to this deploy and is skipped
         before = False
-    for cmd in bundle_commands(target, s["profile"] or None, {"catalog": cfg.catalog, "prefix": cfg.prefix}):
+    write_overlay(root, mode)
+    for cmd in bundle_commands(target, s["profile"] or None, {"catalog": cfg.catalog, "prefix": cfg.prefix,
+                                                              "warehouse_id": cfg.warehouse_id,
+                                                              "warehouse_mode": mode}):
         print("$ " + " ".join(cmd))
         if run(cmd, cwd=root).returncode != 0:
             raise Stop(f"`{' '.join(cmd[:3])}` failed (output above); nothing else was done")
@@ -243,6 +331,14 @@ def install(args, root: str, run=subprocess.run) -> int:
         print("bundle inventory: " + lab.reseal_after_install(lab.installed_inventory(), before))
     except Exception as e:  # noqa: BLE001 - the deploy itself succeeded
         print(f"bundle inventory: not sealed; ./lab run shows the inventory and asks before sealing:\n  {e}")
+    if mode == "created":
+        try:                                          # remember the warehouse the bundle created for this install
+            s["warehouse_id"] = str(Runner(w, None, config_for("preflight", target, {**s, "warehouse_id": ""}))
+                                    .deployment().warehouse_id or "")
+            save_settings(root, target, s)
+            print(f"SQL warehouse: created {lab_warehouse_name(cfg.prefix, target)} [{s['warehouse_id']}]")
+        except Exception as e:  # noqa: BLE001 - ./lab run reads the deployed warehouse anyway
+            print(f"SQL warehouse: created; its ID wasn't read back ({e})")
     print("installed. Next: ./lab run   (it shows what it will do and asks before changing anything)")
     return 0
 

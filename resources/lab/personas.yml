@@ -9,7 +9,7 @@
 x-probe-params: &probe_params {persona: clinician, catalog: "${var.catalog}", schema: "${resources.schemas.lab.name}", fm_endpoint: "${var.fm_endpoint}", chat_model: "${var.chat_model}", resource_prefix: "${var.prefix}"}
 x-probe-job-params: &probe_job_params
   - {name: suite_run_id, default: ""}
-  - {name: warehouse_id, default: ""}
+  - {name: warehouse_id, default: "${var.warehouse_id}"}
   - {name: expected_policy, default: "${var.expected_policy}"}
   - {name: gateway_endpoint, default: ""}
   - {name: expected_principal, default: ""}   # the persona's application ID; set by the runner, checked by the probe

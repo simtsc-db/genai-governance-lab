@@ -8,7 +8,7 @@ targets:
           description: "Creates synthetic patient data, UC masks, a row filter, ABAC tag policies, an ai_mask-ed notes table, the Genie Agent and the GenAI objects, and grants the persona groups at run time. Records everything it creates in lab_manifest."
           parameters:
             - {name: suite_run_id, default: ""}
-            - {name: warehouse_id, default: ""}
+            - {name: warehouse_id, default: "${var.warehouse_id}"}
             - {name: clinicians_group, default: ""}
             - {name: pii_readers_group, default: ""}
             - {name: all_facilities_group, default: ""}

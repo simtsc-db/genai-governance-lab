@@ -1,0 +1,12 @@
+# Results dashboard (both targets): the latest suite per test and persona, MISSING / PENDING spelled out. A bundle
+# resource like the jobs: deployed into the bundle folder (resources/), bound to the bundle's warehouse_id and the
+# lab schema, published by the deploy, and removed by uninstall only as this deployment's own resource (its ID in the
+# bundle state AND in the sealed bundle inventory, and it still lives in the deployment folder).
+resources:
+  dashboards:
+    lab_results:
+      display_name: "GenAI governance lab – results (${var.prefix}, ${bundle.target})"
+      file_path: ../src/dashboards/results.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.catalog}
+      dataset_schema: ${resources.schemas.lab.name}

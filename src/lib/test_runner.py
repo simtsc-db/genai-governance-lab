@@ -121,12 +121,16 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
            jobs=NS(get=lambda jid: NS(settings=NS(tasks=[NS(task_key="t", notebook_task=NS(
                notebook_path=f"{ROOT}/files/src/notebooks/nb_{jid}", base_parameters={}))]))))
     fs = fs or FakeFS()
-    r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=fs.read, write_text=fs.write,
+
+    def read(path):                     # the bundle state: an empty one unless a test wrote its own
+        if path == ROOT + "/state/resources.json" and path not in fs.files:
+            return json.dumps({"state": {}})
+        return fs.read(path)
+    r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=read, write_text=fs.write,
                  sleep=lambda s: None, tables=tables, list_dir=fs.list)
     # run-time discovery and the parts of `run` that talk to other services (tested separately)
     r._wh, r._endpoints = ("w1", "test warehouse"), {}
     r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": []}
-    r.ensure_dashboard = lambda dep, notes: None
     r.schedule_evidence = lambda *a, **k: None
     if cfg.action != "results":                 # the results tests use the real one
         r.results = lambda dep=None: {}
@@ -137,7 +141,7 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
                               ("lab_persona_outsider", 7))},
                           schemas={"lab": "cat.lab_s", "lab_tools": "cat.lab_s_tools"},
                           model_services={"lab_chat": "cat.lab_s.labtest_chat"}, source_root=ROOT + "/files",
-                          audit_mode="demo")
+                          audit_mode="demo", warehouse_id="w1")
     return r, w, tables, fs, calls
 
 

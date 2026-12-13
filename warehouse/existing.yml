@@ -1,0 +1,16 @@
+# SQL warehouse, choice A: an EXISTING warehouse (the lab never picks one for you).
+# Git folder: uncomment `- warehouse/existing.yml` in databricks.yml's include list and set the warehouse's ID on the
+# `default:` line below (SQL > SQL warehouses > your warehouse > Overview). ./lab install writes the same choice into
+# .databricks/lab/warehouse/choice.yml and passes the ID with --var instead.
+#
+# `scripts.lab_warehouse` is the choice marker: it deploys nothing (`databricks bundle run lab_warehouse` only prints
+# the choice) and shares its key with the warehouse resource of warehouse/lab_created.yml on purpose, so strict
+# validation fails ("multiple resources or scripts have been defined with the same key: lab_warehouse") if both
+# choices are enabled. With neither, it fails with "no value assigned to required variable warehouse_id".
+scripts:
+  lab_warehouse:
+    content: echo "SQL warehouse of this lab deployment - an existing one (variable warehouse_id)"
+variables:
+  warehouse_id:
+    description: An existing SQL warehouse (choice A).
+    # default: <the ID of your SQL warehouse>

@@ -1,9 +1,12 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # RUN · GenAI governance lab
-# MAGIC 1. In this Git folder: **Deploy** the bundle (target `audit` or `lab`; see `docs/workspace-setup.md`).
+# MAGIC 1. In this Git folder, before **Deploy**: in `databricks.yml` set `catalog` / `prefix` and choose the **SQL
+# MAGIC    warehouse** (uncomment exactly one include line: `warehouse/existing.yml` plus its ID in that file, or
+# MAGIC    `warehouse/lab_created.yml` for a dedicated lab warehouse). Then Deploy (target `audit` or `lab`; see
+# MAGIC    `docs/workspace-setup.md`). The lab never picks a warehouse; preflight shows the one the deployment uses.
 # MAGIC 2. Here: pick the same **target**, fill `catalog` / `prefix` (prefilled from `databricks.yml`) and, for `lab`,
-# MAGIC    `account_id`. Leave `warehouse_id` blank to use the first available serverless warehouse.
+# MAGIC    `account_id`.
 # MAGIC 3. **action** `preflight` → read the table → **action** `run` with **confirm** `yes`.
 # MAGIC
 # MAGIC | action | what it does |
