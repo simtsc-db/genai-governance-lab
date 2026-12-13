@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 25 · Platform probe (AUDIT mode, non-destructive)
+# MAGIC # 25 · Platform probe (both targets, non-destructive)
 # MAGIC Calls AI functions on a **synthetic** sentence and reads grants, tags and endpoint configuration:
 # MAGIC
 # MAGIC * **D-06** `ai_mask` 1.0 (Public Preview, HIPAA compliant) should work and remove the PII.
@@ -266,7 +266,7 @@ rec.record("B-09", st, obs, ev)
 # MAGIC %md ## D-05 / D-08 · Data Classification and Singapore identifiers
 # MAGIC D-08 lists every column tagged with a Singapore identifier class (from `system.information_schema.column_tags`,
 # MAGIC so only columns visible to the audit identity) and checks that a column-mask ABAC policy on the table, schema
-# MAGIC or catalog matches that tag. Tags the lab set by hand (demo mode, table `sg_identifiers_simulated`) are
+# MAGIC or catalog matches that tag. Tags the lab set by hand (lab target, table `sg_identifiers_simulated`) are
 # MAGIC labelled SIMULATED.
 
 # COMMAND ----------

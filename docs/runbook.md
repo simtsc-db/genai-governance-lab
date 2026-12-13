@@ -34,17 +34,19 @@ Layer 4 comes before Layer 3 to reuse the data from Layer 2.
 ---
 
 ## 0 · Before the session (day before)
-> **No CLI?** Run the whole lab from a Git folder with one notebook: [workspace-setup.md](workspace-setup.md)
-> (deploy target `workspace`, then `00_run_lab` actions `preflight`, `personas`, `run`). The steps below are the CLI path.
+> Shell or Git folder: the commands are the same ([workspace-setup.md](workspace-setup.md)). Shell: `./lab ...`;
+> Git folder: Deploy, then the `RUN` notebook with the same action names.
 
-1. Create the CLI profiles and confirm access: `databricks -p <profile> current-user me`.
-2. Pick a catalog for the sandbox and a **serverless SQL warehouse**; note its ID.
-3. Create the personas: `WORKSPACE_PROFILE=<profile> scripts/bootstrap_personas.sh <account-profile> <account-workspace-id> <prefix> <your-email>`.
-   The identity team can also create the 3 service principals and 4 groups
-   (names in `.lab.env.example`), with the resulting identities entered in `.lab.env` by hand.
-4. Run `scripts/run_demo.sh customer <warehouse-id> <catalog>` once end to end, so the session
-   starts from a working state. It uses one suite run ID for setup, personas, collector and audit; the
-   dashboard **GenAI governance lab – results** shows that suite only, with MISSING for anything that didn't record a result.
+1. Confirm access: `databricks -p <profile> current-user me` (Git folder: you are signed in already).
+2. Pick a catalog for the sandbox and a `prefix`; agree the identity checklist in
+   [workspace-setup.md](workspace-setup.md#before-you-start-confirm-with-your-identity-and-platform-teams).
+3. Install the sandbox: `./lab install lab -p <profile>` (Git folder: Deploy target `lab`). If policy says the
+   identity team creates the 3 service principals and 4 groups, pass them with `--manual-app-ids` / `--manual-groups`
+   (notebook: the two optional widgets).
+4. `./lab run` once end to end, so the session starts from a working state. Preflight shows what it will do; it then
+   creates the personas and runs setup, the persona jobs, the collector and the audit under one suite run ID, and
+   schedules the evidence run for the next day. The dashboard **GenAI governance lab – results** shows that suite
+   only, with MISSING for anything that didn't record a result.
 5. Grant the deployer `SELECT` on `system.access.audit` and `system.ai_gateway.usage` (needed for Layer 7).
 
 > **Residency example.** In a test workspace with "Enforce data processing within workspace Geography"
@@ -62,7 +64,9 @@ Layer 4 comes before Layer 3 to reuse the data from Layer 2.
 * Account console > Security: network policies and context-based ingress (M-02).
 * Workspace settings > Security: IP access lists and token settings.
 
-**Run:** `scripts/run_audit.sh customer_audit <warehouse-id> <catalog> <account-profile> <workspace-id>`. It refuses any target that isn't audit-only; in demo mode the audit already ran as part of `scripts/run_demo.sh` (same suite).
+**Run:** in the sandbox the audit already ran as part of `./lab run` (same suite). For a read-only check of another
+workspace: `./lab install audit -p <profile>` then `./lab run -t audit` (Git folder: Deploy target `audit`, then
+`RUN` with target `audit`). For the account-level inventory: `python3 scripts/account_checks.py <account-profile> <workspace-id>`.
 
 **Audit observations**
 
@@ -83,14 +87,14 @@ request, so the in-country Genie preview enrolment is confirmed per workspace wi
 ---
 
 ## 2 · Data governance (deck: Layer 2, Unity Catalog)
-**Show** in Catalog Explorer, on `genie_governance_lab.patient_visits`:
+**Show** in Catalog Explorer, on `<prefix>_genai_lab.patient_visits`:
 * the column masks on `nric` and `patient_name`, the row filter on `facility`;
 * the system classification tag `class.phone_number` on `phone` (the tag Data Classification would apply), and the schema-level ABAC policy `lab_mask_tagged_pii`;
 * the ABAC policy `lab_mask_sg_identifiers` (masks every column tagged `class.sg_nric`, `class.sg_fin` or `class.sg_work_permit_number`) and the table `sg_identifiers_simulated`, whose `nric` column carries a **manually set** `class.sg_nric` tag (SIMULATED; this also works where automatic classification is unavailable);
 * that `clinical_notes_raw` has no grants for the personas, while `clinical_notes_masked` does.
 
-**Run:** the persona jobs (already run by `run_demo.sh`; rerun one live):
-`databricks bundle run -t <target> lab_persona_clinician`
+**Run:** the persona jobs (already run by `./lab run`). To show one live, open the job `<prefix>_persona_clinician`
+in the Jobs UI and click **Run now** (its `run_as` is the clinician persona, bound by the runner).
 
 **Demo results in the sandbox configuration** (dashboard, filter by test). Values are compared
 with the seeded fixture rows (visits 4, 8, 12).
@@ -265,8 +269,8 @@ dummy MCP connections: `lab_mcp_conn` has no persona `USE CONNECTION` grants (B-
 | O-03 | the outsider's `genieStartConversationMessage` on the lab agent with HTTP 403/404 |
 | G-04 | `lab_chat` inference rows of the G-01 request for clinician and PII reader, none from the outsider |
 
-Run the evidence job the next day: `databricks bundle run -t <target> lab_evidence` (or pass
-`--params evidence_run_id=<suite>`). Each check is correlated with the suite run's time window, this
+The evidence job runs by itself about 24 hours after the suite (`./lab run` schedules it once, for that suite;
+`./lab results` shows when). Each check is correlated with the suite run's time window, this
 workspace, the lab's Genie Agent / model service and the persona IDs; it reports **PENDING** until the logs
 are in, for up to `log_latency_hours` (24 h) after the run. Missing sandbox evidence after that
 window is reported as FAIL for the evidence check, not as a workspace configuration verdict.
@@ -274,7 +278,7 @@ window is reported as FAIL for the evidence check, not as a workspace configurat
 ---
 
 ## Wrap-up
-1. `scripts/export_results.sh <target> <warehouse-id> <catalog>` writes `evidence/results-<date>.csv` (latest suite run, including MISSING / PENDING rows).
+1. `./lab results` writes `evidence/results-<target>-<suite>.csv` (latest suite run, including MISSING / PENDING / MANUAL rows) and lists every MANUAL test with its instruction.
 2. Fill in the [evidence template](evidence-template.md) and attach the CSV and `evidence/account_checks.json`.
 3. Compare audit observations with your targets and note owners and dates for any mismatches or open manual checks.
-4. Remove the lab when done: first `scripts/teardown.sh --dry-run <target> <warehouse-id> <catalog>` to see exactly what will be deleted (only proven `lab_manifest` items and identities bootstrap recorded for this target and workspace) and what is listed for manual review, then without `--dry-run`. It stops before `bundle destroy` if any deletion fails. Identity cleanup is a separate, retryable step: `scripts/teardown_identities.sh <target> <workspace-id>`.
+4. Remove the lab when done: `./lab uninstall` (Git folder: `uninstall-plan`, then `uninstall` with `confirm=yes`). It first shows exactly what will be deleted (only proven `lab_manifest` items, identities with a creation receipt, the dashboard and the evidence schedule) and what is listed for manual review, asks, exports the results, and stops before removing anything else if any deletion fails. It is resumable: run it again after fixing the cause.

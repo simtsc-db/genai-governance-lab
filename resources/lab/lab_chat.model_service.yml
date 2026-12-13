@@ -1,0 +1,23 @@
+# Lab target only. Unity Gateway model service owned by the lab (deck Layer 3), named <prefix>_chat.
+# Deployed without identities (the personas don't exist at deploy time). At run time 17_genai_setup grants EXECUTE
+# to clinicians and PII readers only (outsiders are denied, G-01) and sets a 2 requests/minute rate limit for the
+# clinicians group (G-03), and verifies both. Every request and response is logged to the inference table (G-04).
+# Attach the NRIC service policy by hand (docs/manual-steps.md M-04) to turn G-02 into PASS.
+targets:
+  lab:
+    resources:
+      model_services:
+        lab_chat:
+          parent: schemas/${var.catalog}.${resources.schemas.lab.name}
+          model_service_id: ${var.prefix}_chat
+          comment: "GenAI governance lab: governed chat model for the persona tests"
+          config:
+            routing:
+              destinations:
+                - name: primary
+                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                  pay_per_token_config:
+                    model: ${var.chat_model}
+            inference_table:
+              parent: schemas/${var.catalog}.${resources.schemas.lab.name}
+              table_name_prefix: ${var.prefix}_chat

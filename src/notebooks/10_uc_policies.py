@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 10 · Unity Catalog policies (DEMO mode)
+# MAGIC # 10 · Unity Catalog policies (lab target)
 # MAGIC Applies the controls the deck describes in **Layer 2**, all on the sandbox schema:
 # MAGIC
 # MAGIC 1. **Column masks** on `nric` and `patient_name`: cleartext only for the PII readers group (D-01).
@@ -183,8 +183,8 @@ def direct_privs(securable: str, obj: str) -> set:
 # Earlier lab versions recorded USE CATALOG grants without checking they were new: drop those unproven claims.
 spark.sql(f"""DELETE FROM {T}.lab_manifest WHERE kind = 'catalog_grant'
               AND get_json_object(detail, '$.adopted_from') IS NOT NULL""")
-# USE SCHEMA on the lab and tools schemas. Demo/customer targets also grant it in the bundle (no-op here); the
-# workspace target deploys without any identity, so this run-time grant is what gives the personas schema access.
+# USE SCHEMA on the lab and tools schemas. The lab target deploys without any identity, so this run-time grant is
+# what gives the personas schema access.
 for sch in (S, f"{S}_tools"):
     try:
         held = direct_privs("SCHEMA", f"{q(C)}.{q(sch)}")

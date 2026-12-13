@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 40 · Collect persona results (DEMO mode, trusted)
+# MAGIC # 40 · Collect persona results (lab target, trusted)
 # MAGIC Runs as the deployer. Each persona writes only to its own staging table `test_results_<persona>`
 # MAGIC (only that persona's group has MODIFY on it), so no persona can change another persona's results.
 # MAGIC This step copies staging rows into `test_results`, keeping only rows whose `persona` matches the

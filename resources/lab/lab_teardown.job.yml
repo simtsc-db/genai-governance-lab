@@ -1,0 +1,20 @@
+# Lab target only. Started by uninstall (the runner), never on its own.
+targets:
+  lab:
+    resources:
+      jobs:
+        lab_teardown:
+          name: ${var.prefix}_teardown
+          description: "Deletes only what lab_manifest records (Genie Agent, index, experiment, connection, policies, functions, tables, added grants and ACL entries, probe objects). dry_run=true lists the plan. Fails if any deletion fails. Started by ./lab uninstall or the RUN notebook (uninstall), after the results are exported."
+          parameters:
+            - {name: dry_run, default: "true"}
+            - {name: lab_groups, default: ""}
+            - {name: sealed_table_ids, default: "{}"}
+          tasks:
+            - task_key: teardown
+              notebook_task:
+                notebook_path: ../../src/notebooks/99_teardown.py
+                base_parameters:
+                  catalog: ${var.catalog}
+                  schema: ${resources.schemas.lab.name}
+                  resource_prefix: ${var.prefix}

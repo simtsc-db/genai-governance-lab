@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 00 · Synthetic data (DEMO mode)
+# MAGIC # 00 · Synthetic data (lab target)
 # MAGIC Creates the sandbox tables and registers the suite run. **All data is synthetic**: patients are
 # MAGIC obviously fictional labels (`Test Patient 017`), and NRIC-like identifiers and phone numbers are generated.
 # MAGIC * NRIC-like values match the probes' pattern `[STFGM]` + 7 digits + letter, but use check letters

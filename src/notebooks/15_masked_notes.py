@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 15 · Masked copy of the clinical notes (DEMO mode)
+# MAGIC # 15 · Masked copy of the clinical notes (lab target)
 # MAGIC Pattern from the deck: **mask free text before an AI surface can see it.** `ai_mask` 1.0
 # MAGIC (Public Preview, HIPAA compliant) writes `clinical_notes_masked`. That copy is the only notes
 # MAGIC table the personas and the Genie Agent can read; `clinical_notes_raw` stays private.

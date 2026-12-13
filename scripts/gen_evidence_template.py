@@ -39,7 +39,7 @@ out = ["# GenAI governance lab: evidence and sign-off", "",
        "| | |", "|---|---|", "| Organisation | |", "| Workspace (name, region) | |", "| CSP enabled | yes / no |",
        "| Lab version (git commit) | |", "| Suite run ID (dashboard / export) | |", "| Date of run | |",
        "| Facilitator | |", "| Security reviewer | |", "",
-       "Attach: `evidence/results-<date>.csv` (from `scripts/export_results.sh`, latest suite run only), "
+       "Attach: `evidence/results-<date>.csv` (from `./lab results` or the RUN notebook export, latest suite run only), "
        "`evidence/account_checks.json`, screenshots for manual steps.", "",
        "Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO / note** column for INFO results "
        "(recorded, no verdict), SKIP reasons and findings such as B-05.", "",
