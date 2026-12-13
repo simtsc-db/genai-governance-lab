@@ -40,17 +40,28 @@ out = ["# GenAI governance lab: evidence and sign-off", "",
        "| Lab version (git commit) | |", "| Suite run ID (dashboard / export) | |", "| Date of run | |",
        "| Facilitator | |", "| Security reviewer | |", "",
        "Attach: `evidence/results-<date>.csv` (from `./lab results` or the RUN notebook export, latest suite run only), "
-       "`evidence/account_checks.json`, screenshots for manual steps.", "",
+       "`evidence/account_checks.json`, screenshots for manual steps. The CSV also holds the inventory detail rows "
+       "(row_kind inventory_detail).", "",
        "Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO / note** column for INFO results "
        "(recorded, no verdict), SKIP reasons and findings such as B-05.", "",
        "## Automated tests", "",
        "| Layer | Test | Control | Expected (per persona) | Result | INFO / note | Evidence (file, screenshot) | Owner | Due |",
        "|---|---|---|---|---|---|---|---|---|"]
-for tid in sorted(cat, key=key):
+for tid in sorted((t for t in cat if cat[t].get("kind") != "inventory"), key=key):
     meta = cat[tid]
     src = " (lab_evidence, next day)" if meta.get("source") == "evidence" else ""
     out.append(f"| {LAYERS.get(meta.get('layer'), meta.get('layer'))} | {tid} | {meta.get('title', '')}{src} | "
                f"{expected(meta).replace('|', '/')} | | | | | |")
+out += ["", "## Configuration inventory", "",
+        "INFO only: what is configured, with no expected value and no verdict. Records: `test_results_detail` and the "
+        "Inventory dashboard page. Account items need `./lab run --account-profile <profile>` (an account admin's own "
+        "login); otherwise they are recorded as not_collected.", "",
+        "| Layer | Check | Area | Collected by | Records / collection states | Reviewed (note) | Owner |",
+        "|---|---|---|---|---|---|---|"]
+for tid in sorted((t for t in cat if cat[t].get("kind") == "inventory"), key=key):
+    meta = cat[tid]
+    by = "shell, --account-profile" if meta.get("account") else "audit job"
+    out.append(f"| {LAYERS.get(meta.get('layer'), meta.get('layer'))} | {tid} | {meta.get('title', '')} | {by} | | | |")
 out += ["", "## Manual steps ([manual-steps.md](manual-steps.md))", "",
         "| Step | Control | Who | Result | INFO / note | Evidence (file, screenshot) | Owner | Due |",
         "|---|---|---|---|---|---|---|---|"]

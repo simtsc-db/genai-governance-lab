@@ -267,7 +267,8 @@ cascading from MODE. Both are dataset parameters whose empty default means *the 
 pages show which run that is. Pages: **Overview** (the latest finished AUDIT and LAB run side by side, not filtered),
 **Run history** (every run of the mode: time, user, duration, counts, PASS / FAIL trend), **Results** (test by test
 for the selected run; status, layer and persona are table columns, not filters) and **Compare** (the tests whose
-status changed since the previous run of the same mode). Counts on the dashboard are live (they include results the
+status changed since the previous run of the same mode) and **Inventory** (the configuration inventory of the
+selected run, below). Counts on the dashboard are live (they include results the
 scheduled evidence run added). Preflight shows the dashboard and the warehouse it uses; uninstall trashes it only as
 this deployment's own resource (below), and drops the tables with the run history; the CSV export of every run
 remains.
@@ -279,6 +280,43 @@ validation fail ("no value assigned to required variable warehouse_id"), both to
 have been defined with the same key: lab_warehouse"; `warehouse/existing.yml` carries a script of that name as its
 marker). Before a choice-B deployment exists, `./lab install --create-warehouse` (and `./lab preflight`) check that you
 may create a serverless warehouse; the Git-folder notebooks need a deployment first, so there Deploy reports it.
+
+**Configuration inventory.** The audit job's `inventory` task (`src/notebooks/22_inventory.py`, both targets, both run
+modes) records how the workspace is configured, without judging it: one **INFO** row per check in `test_results`
+(no expected value, never PASS / FAIL), titled *&lt;area&gt; (inventory)* in the existing categories (P-09 … P-16,
+A-06, A-07, G-05, T-03 … T-06, B-10 … B-12, S-02, S-03, V-03, R-02, C-03, C-04, O-04; `expectations/controls.yml`,
+`kind: inventory`), and its records in `test_results_detail`, a protected results table like `test_results` (its
+absence is recorded before the first writer, its ID sealed after creation, every write checked against that ID; a
+generation sealed before this table existed gets it created and sealed on its next run, and uninstall drops it only
+on an exact ID match). Each record has `scope` (account, workspace, metastore, catalog, schema, object),
+`object_type`, `object_id`, `api` and `key`, `explicit_value` (set at this scope) and `effective_value` (in force),
+`inheritance` (set_here, inherited, default; empty when unknown), `collection_state` (observed, empty, denied,
+not_exposed, not_collected, not_tested) and `attributes`. Unknown values stay empty. Users appear only as their type
+(`user`), groups by name, service principals by application ID; no e-mail addresses, creator names or full redirect
+URLs. At most 2000 detail rows per check; the summary row says when a check was truncated.
+
+* **Workspace items** (shell and Git folder): read with the credentials of the identity running the job, through GET
+  requests and SELECT statements only. Run it as a workspace and metastore admin for a complete picture; what the
+  caller can't see is `denied` or missing from a list.
+* **Account items** (P-10 account settings, P-11 OAuth app connections, P-14 account IP access lists, P-15 network
+  policies and the workspace attachment, C-04 budgets): only from the shell with an account CLI profile of your own
+  account-admin login, `./lab run --account-profile <profile>` (on a lab install `./lab run --audit --account-profile
+  <profile>`; also `./lab preflight --account-profile <profile>`). Never a service principal: a profile with client
+  credentials is refused. Preflight checks that the profile's account contains this workspace (its ID as the
+  workspace reports it, and its deployment name). The runner reads them after the audit job, GET requests only, and
+  writes their rows after the sealed table ID check. On large accounts only counts plus what concerns this workspace
+  are recorded: the attached network policy and its ingress / egress modes, the account resource policy (enforced or
+  dry run), account IP access list counts, the budgets and budget policies that target this workspace. OAuth app
+  connections: every published and custom integration with its name, published or custom, whether it is one of the
+  AI-assistant integrations the account setting `ai_assistant_oauth_apps` covers (Claude, Claude Code, ChatGPT,
+  Codex, Cursor) and that setting's value, scopes (`all-apis` or narrower; `user_authorized_scopes`), confidential or
+  public client, redirect host classes (loopback or remote; hosts only), token lifetimes and refresh-token settings,
+  creation time, creator type, and the words in its name or redirect hosts that suggest an AI assistant or MCP
+  client. Without `--account-profile`, and always from the Git-folder notebooks, these items are recorded as
+  `not_collected` ("run from the shell with an account profile").
+* **Dashboard**: the **Inventory** page shows the summary rows and the records of the run the MODE and RUN filters
+  select, with a Category filter on the page. The CSV exports (`./lab results`, the uninstall export) include the
+  detail rows (`row_kind` `inventory_detail`).
 
 ## Results
 `results` shows the latest finished run of the install's mode (`./lab results --audit`: the latest AUDIT run)

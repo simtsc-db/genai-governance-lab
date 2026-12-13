@@ -602,6 +602,190 @@
      }
     }
    ]
+  },
+  {
+   "name": "inventory_summary",
+   "displayName": "Configuration inventory of the selected run: one row per check",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    ")\n",
+    "SELECT r.test_id, CASE WHEN r.test_id IN ('D-06','D-07') THEN 'AI Functions' ELSE CASE left(r.test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS category, r.title, r.status, r.observed,\n",
+    "       CAST(get_json_object(r.evidence, '$.records') AS INT) AS records,\n",
+    "       get_json_object(r.evidence, '$.states') AS collection_states,\n",
+    "       get_json_object(r.evidence, '$.truncated') AS truncated,\n",
+    "       get_json_object(r.evidence, '$.collected_by') AS collected_by, r.ts\n",
+    "FROM test_results r JOIN sel s ON r.run_id = s.run_id\n",
+    "WHERE (r.title LIKE '% (inventory)')\n",
+    "QUALIFY row_number() OVER (PARTITION BY r.test_id ORDER BY r.ts DESC) = 1\n",
+    "ORDER BY r.test_id\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "inventory_detail",
+   "displayName": "Configuration inventory of the selected run: every record",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    ")\n",
+    "SELECT d.test_id, CASE WHEN d.test_id IN ('D-06','D-07') THEN 'AI Functions' ELSE CASE left(d.test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS category, d.seq, d.scope, d.object_type,\n",
+    "       d.object_id, d.api, d.key, d.explicit_value, d.effective_value, d.inheritance, d.collection_state,\n",
+    "       d.attributes, d.collected_by, d.ts\n",
+    "FROM test_results_detail d JOIN sel s ON d.run_id = s.run_id\n",
+    "ORDER BY d.test_id, d.seq\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
   }
  ],
  "pages": [
@@ -1452,6 +1636,401 @@
    ]
   },
   {
+   "name": "inventory",
+   "displayName": "Inventory",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "inv_sel",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "selection",
+         "fields": [
+          {
+           "name": "mode",
+           "expression": "`mode`"
+          },
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "run_by",
+           "expression": "`run_by`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "previous_run",
+           "expression": "`previous_run`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "mode",
+          "displayName": "Mode"
+         },
+         {
+          "fieldName": "run",
+          "displayName": "Run (UTC)"
+         },
+         {
+          "fieldName": "run_by",
+          "displayName": "Run by"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "previous_run",
+          "displayName": "Previous run of this mode"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Selected run"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "inv_note",
+      "multilineTextboxSpec": {
+       "lines": [
+        "What is configured, recorded without a verdict (INFO). Account items need `./lab run --account-profile <profile>`; otherwise they are not_collected. Users appear only as their type."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 8,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "inv_category",
+      "queries": [
+       {
+        "name": "inv_category_inventory_summary",
+        "query": {
+         "datasetName": "inventory_summary",
+         "fields": [
+          {
+           "name": "category",
+           "expression": "`category`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "inv_category_inventory_detail",
+        "query": {
+         "datasetName": "inventory_detail",
+         "fields": [
+          {
+           "name": "category",
+           "expression": "`category`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "category",
+          "displayName": "Category",
+          "queryName": "inv_category_inventory_summary"
+         },
+         {
+          "fieldName": "category",
+          "displayName": "Category",
+          "queryName": "inv_category_inventory_detail"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Category"
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 2,
+      "width": 4,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "inv_summary",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "inventory_summary",
+         "fields": [
+          {
+           "name": "test_id",
+           "expression": "`test_id`"
+          },
+          {
+           "name": "category",
+           "expression": "`category`"
+          },
+          {
+           "name": "title",
+           "expression": "`title`"
+          },
+          {
+           "name": "records",
+           "expression": "`records`"
+          },
+          {
+           "name": "collection_states",
+           "expression": "`collection_states`"
+          },
+          {
+           "name": "truncated",
+           "expression": "`truncated`"
+          },
+          {
+           "name": "collected_by",
+           "expression": "`collected_by`"
+          },
+          {
+           "name": "observed",
+           "expression": "`observed`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "test_id",
+          "displayName": "Check"
+         },
+         {
+          "fieldName": "category",
+          "displayName": "Category"
+         },
+         {
+          "fieldName": "title",
+          "displayName": "Area"
+         },
+         {
+          "fieldName": "records",
+          "displayName": "Records"
+         },
+         {
+          "fieldName": "collection_states",
+          "displayName": "Collection states"
+         },
+         {
+          "fieldName": "truncated",
+          "displayName": "Truncated"
+         },
+         {
+          "fieldName": "collected_by",
+          "displayName": "Collected by"
+         },
+         {
+          "fieldName": "observed",
+          "displayName": "Summary"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Inventory checks of the selected run"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 4,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "inv_detail",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "inventory_detail",
+         "fields": [
+          {
+           "name": "test_id",
+           "expression": "`test_id`"
+          },
+          {
+           "name": "category",
+           "expression": "`category`"
+          },
+          {
+           "name": "scope",
+           "expression": "`scope`"
+          },
+          {
+           "name": "object_type",
+           "expression": "`object_type`"
+          },
+          {
+           "name": "object_id",
+           "expression": "`object_id`"
+          },
+          {
+           "name": "api",
+           "expression": "`api`"
+          },
+          {
+           "name": "key",
+           "expression": "`key`"
+          },
+          {
+           "name": "explicit_value",
+           "expression": "`explicit_value`"
+          },
+          {
+           "name": "effective_value",
+           "expression": "`effective_value`"
+          },
+          {
+           "name": "inheritance",
+           "expression": "`inheritance`"
+          },
+          {
+           "name": "collection_state",
+           "expression": "`collection_state`"
+          },
+          {
+           "name": "attributes",
+           "expression": "`attributes`"
+          },
+          {
+           "name": "collected_by",
+           "expression": "`collected_by`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "test_id",
+          "displayName": "Check"
+         },
+         {
+          "fieldName": "category",
+          "displayName": "Category"
+         },
+         {
+          "fieldName": "scope",
+          "displayName": "Scope"
+         },
+         {
+          "fieldName": "object_type",
+          "displayName": "Object type"
+         },
+         {
+          "fieldName": "object_id",
+          "displayName": "Object"
+         },
+         {
+          "fieldName": "api",
+          "displayName": "API"
+         },
+         {
+          "fieldName": "key",
+          "displayName": "Key"
+         },
+         {
+          "fieldName": "explicit_value",
+          "displayName": "Explicit value"
+         },
+         {
+          "fieldName": "effective_value",
+          "displayName": "Effective value"
+         },
+         {
+          "fieldName": "inheritance",
+          "displayName": "Inheritance"
+         },
+         {
+          "fieldName": "collection_state",
+          "displayName": "Collection state"
+         },
+         {
+          "fieldName": "attributes",
+          "displayName": "Attributes"
+         },
+         {
+          "fieldName": "collected_by",
+          "displayName": "Collected by"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Inventory records of the selected run"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 10,
+      "width": 12,
+      "height": 12
+     }
+    }
+   ]
+  },
+  {
    "name": "filters",
    "displayName": "Filters",
    "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
@@ -1538,6 +2117,32 @@
          ],
          "disaggregated": false
         }
+       },
+       {
+        "name": "p_mode_inventory_summary",
+        "query": {
+         "datasetName": "inventory_summary",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_inventory_detail",
+        "query": {
+         "datasetName": "inventory_detail",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
        }
       ],
       "spec": {
@@ -1569,6 +2174,14 @@
          {
           "parameterName": "mode",
           "queryName": "p_mode_compare"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_inventory_summary"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_inventory_detail"
          }
         ]
        },
@@ -1666,6 +2279,32 @@
          ],
          "disaggregated": false
         }
+       },
+       {
+        "name": "p_run_inventory_summary",
+        "query": {
+         "datasetName": "inventory_summary",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_inventory_detail",
+        "query": {
+         "datasetName": "inventory_detail",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
        }
       ],
       "spec": {
@@ -1697,6 +2336,14 @@
          {
           "parameterName": "run",
           "queryName": "p_run_compare"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_inventory_summary"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_inventory_detail"
          }
         ]
        },

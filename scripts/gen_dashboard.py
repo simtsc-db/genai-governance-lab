@@ -9,6 +9,9 @@ Exactly two global filters, both dataset parameters (their defaults can't be sta
 The first dataset (`results`) is also what the runner reads (`./lab results`, the RUN notebook): with the extra
 parameter `run_id` it selects one run by its ID.
 
+The Inventory page shows the configuration inventory of the selected run (src/lib/inventory.py): one summary row per
+check (test_results) and its records (test_results_detail), filterable by category on the page itself.
+
 Usage: python3 scripts/gen_dashboard.py           (rewrite after changing this script)
        python3 scripts/gen_dashboard.py --check   (read-only: exit 1 if the file is out of date)
 """
@@ -156,6 +159,26 @@ ORDER BY test_id, persona""",
 }
 
 
+# Configuration inventory of the selected run: the summary rows (title '<area> (inventory)') and their records
+INVENTORY = "(title LIKE '% (inventory)')"
+SQL["inventory_summary"] = RUNS + PICK + f"""
+SELECT r.test_id, {FEATURE.replace('test_id', 'r.test_id')} AS category, r.title, r.status, r.observed,
+       CAST(get_json_object(r.evidence, '$.records') AS INT) AS records,
+       get_json_object(r.evidence, '$.states') AS collection_states,
+       get_json_object(r.evidence, '$.truncated') AS truncated,
+       get_json_object(r.evidence, '$.collected_by') AS collected_by, r.ts
+FROM test_results r JOIN sel s ON r.run_id = s.run_id
+WHERE {INVENTORY.replace('title', 'r.title')}
+QUALIFY row_number() OVER (PARTITION BY r.test_id ORDER BY r.ts DESC) = 1
+ORDER BY r.test_id"""
+SQL["inventory_detail"] = RUNS + PICK + f"""
+SELECT d.test_id, {FEATURE.replace('test_id', 'd.test_id')} AS category, d.seq, d.scope, d.object_type,
+       d.object_id, d.api, d.key, d.explicit_value, d.effective_value, d.inheritance, d.collection_state,
+       d.attributes, d.collected_by, d.ts
+FROM test_results_detail d JOIN sel s ON d.run_id = s.run_id
+ORDER BY d.test_id, d.seq"""
+
+
 def overview_sql() -> str:
     """The latest finished run of each mode, one row per mode and status, with the live count."""
     per = "\n  UNION ALL\n".join(f"  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, '{st}' AS status FROM latest l"
@@ -184,14 +207,17 @@ def dataset(name: str, display: str, params: bool) -> dict:
     return d
 
 
-PARAM_DATASETS = ("results", "selection", "run_options", "run_history", "compare")
+PARAM_DATASETS = ("results", "selection", "run_options", "run_history", "compare", "inventory_summary",
+                  "inventory_detail")
 DATASETS = [dataset("results", "Results of the selected run (MISSING / PENDING spelled out)", True),
             dataset("selection", "The selected run", True),
             dataset("mode_options", "Modes (MODE filter options)", False),
             dataset("run_options", "Finished runs of the selected mode (RUN filter options)", True),
             dataset("overview", "Latest AUDIT and LAB run", False),
             dataset("run_history", "Runs of the selected mode", True),
-            dataset("compare", "Selected run vs the previous run of the same mode", True)]
+            dataset("compare", "Selected run vs the previous run of the same mode", True),
+            dataset("inventory_summary", "Configuration inventory of the selected run: one row per check", True),
+            dataset("inventory_detail", "Configuration inventory of the selected run: every record", True)]
 
 
 def fields(*names, ds) -> dict:
@@ -228,6 +254,17 @@ def param_filter(name, title, keyword, opts_ds, opts_field):
     return {"widget": {"name": f"filter_{name}", "queries": queries,
                        "spec": {"version": 2, "widgetType": "filter-single-select", "encodings": {"fields": enc},
                                 "frame": {"showTitle": True, "title": title}}}}
+
+
+def page_filter(name, title, field, datasets, pos):
+    """A filter on this page only (a field of each dataset in `datasets`), not a global filter."""
+    queries = [{"name": f"{name}_{ds}", "query": {"datasetName": ds, "fields": [{"name": field,
+                                                                               "expression": f"`{field}`"}],
+                                                   "disaggregated": False}} for ds in datasets]
+    enc = [{"fieldName": field, "displayName": title, "queryName": f"{name}_{ds}"} for ds in datasets]
+    return {"widget": {"name": name, "queries": queries,
+                       "spec": {"version": 2, "widgetType": "filter-multi-select", "encodings": {"fields": enc},
+                                "frame": {"showTitle": True, "title": title}}}, "position": pos}
 
 
 SELECTED = [("mode", "Mode"), ("run", "Run (UTC)"), ("run_by", "Run by"), ("status", "Status"),
@@ -301,6 +338,26 @@ PAGES = [
                 ("current_status", "Selected"), ("title", "Title"), ("observed", "Observed now")],
                "Tests whose status changed (empty: none changed, or no previous run of this mode)",
                {"x": 0, "y": 2, "width": 12, "height": 9})]},
+    {"name": "inventory", "displayName": "Inventory", "pageType": "PAGE_TYPE_CANVAS", "layoutVersion": "GRID_V1",
+     "layout": [
+         table("inv_sel", "selection", SELECTED, "Selected run", {"x": 0, "y": 0, "width": 12, "height": 2}),
+         text("inv_note", ["What is configured, recorded without a verdict (INFO). Account items need "
+                           "`./lab run --account-profile <profile>`; otherwise they are not_collected. Users appear "
+                           "only as their type."], {"x": 0, "y": 2, "width": 8, "height": 2}),
+         page_filter("inv_category", "Category", "category", ("inventory_summary", "inventory_detail"),
+                     {"x": 8, "y": 2, "width": 4, "height": 2}),
+         table("inv_summary", "inventory_summary",
+               [("test_id", "Check"), ("category", "Category"), ("title", "Area"), ("records", "Records"),
+                ("collection_states", "Collection states"), ("truncated", "Truncated"),
+                ("collected_by", "Collected by"), ("observed", "Summary")],
+               "Inventory checks of the selected run", {"x": 0, "y": 4, "width": 12, "height": 6}),
+         table("inv_detail", "inventory_detail",
+               [("test_id", "Check"), ("category", "Category"), ("scope", "Scope"), ("object_type", "Object type"),
+                ("object_id", "Object"), ("api", "API"), ("key", "Key"), ("explicit_value", "Explicit value"),
+                ("effective_value", "Effective value"), ("inheritance", "Inheritance"),
+                ("collection_state", "Collection state"), ("attributes", "Attributes"),
+                ("collected_by", "Collected by")],
+               "Inventory records of the selected run", {"x": 0, "y": 10, "width": 12, "height": 12})]},
     {"name": "filters", "displayName": "Filters", "pageType": "PAGE_TYPE_GLOBAL_FILTERS", "layoutVersion": "GRID_V1",
      "layout": [
          {**param_filter("mode", "MODE", "mode", "mode_options", "run_mode"),
