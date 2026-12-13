@@ -609,8 +609,9 @@ def git_folder_mismatches(f: Found, yml: dict) -> list:
         out.append("SQL warehouse: databricks.yml enables both warehouse choices (keep exactly one)")
     elif ch == "existing":
         if f.own_warehouse:
-            out.append(f"SQL warehouse: databricks.yml chooses an existing warehouse ({yml.get('existing_id') or 'no '
-                       'ID set'}), the deployment uses the lab's own warehouse {f.own_warehouse}")
+            wid = yml.get("existing_id") or "no ID set"
+            out.append(f"SQL warehouse: databricks.yml chooses an existing warehouse ({wid}), the deployment uses "
+                       f"the lab's own warehouse {f.own_warehouse}")
         elif yml.get("existing_id") != f.warehouse_id:
             out.append(f"SQL warehouse: warehouse/existing.yml says {yml.get('existing_id') or '(no ID)'!r}, the "
                        f"deployment uses {f.warehouse_id!r}")
