@@ -509,23 +509,15 @@ def test_inv_teardown_lists_know_the_detail_table():
 import checks as C  # noqa: E402
 
 
-def test_inv_sanitizer_redacts_emails_paths_tokens_and_known_names():
-    C.set_person_names(C.name_tokens(["jane.roe@example.org"], ["Jane Roe"]))
-    try:
-        assert C.redact("ping jane.roe@example.org") == "ping <email>"
-        assert C.redact("/Users/someone@example.org/x/nb") == "/Users/<user>/x/nb"
-        assert C.redact("key dapi" + "0" * 32) == "key <redacted>"
-        assert C.redact("password=hunter2 rest") == "password=<redacted> rest"
-        assert C.redact("jane-roe-test-app") == "<name>-<name>-test-app" and C.redact("test demo") == "test demo"
-        assert C.redact({"client_secret": "s3", "note": ["roe"]}) == {"client_secret": "<redacted>", "note": ["<name>"]}
-        assert C.name_tokens(["metastore.admin.bot1@x.org", "lakebase-ops@x.org", "min.lee@x.org"]) == \
-            {"min", "lee", "minlee"}
-        assert C.redact("https://janeroe.site/cb") == "https://<name>.site/cb"
-        rec = I.record("account", "oauth_integration", "i1", "custom-app-integrations", "Jane's app",
-                       attrs={"path": "/Users/jane.roe@example.org/a"})
-        assert "Jane" not in json.dumps(rec) and "jane" not in json.dumps(rec) and "<name>" in rec["key"]
-    finally:
-        C.set_person_names(set(), "not loaded")
+def test_inv_backstop_masks_emails_and_user_paths_only():
+    assert C.redact("ping jane.roe@example.org") == "ping <email>"
+    assert C.redact("/Users/someone@example.org/x/nb") == "/Users/<user>/x/nb"
+    assert C.redact({"level": "CAN_QUERY", "privs": ["USE_CATALOG", "CAN_MANAGE"]}) == \
+        {"level": "CAN_QUERY", "privs": ["USE_CATALOG", "CAN_MANAGE"]}
+    rec = I.record("workspace", "privilege", "Jane Roe app", "grants", "can_view_cluster_permission",
+                   effective="CAN_QUERY", attrs={"path": "/Users/jane.roe@example.org/a"})
+    assert rec["key"] == "can_view_cluster_permission" and rec["effective_value"] == '"CAN_QUERY"'
+    assert rec["object_id"] == "Jane Roe app" and "example.org" not in json.dumps(rec)
 
 
 def test_inv_email_recipient_setting_value_is_withheld():

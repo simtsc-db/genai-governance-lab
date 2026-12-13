@@ -31,7 +31,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
-from checks import error_info, person_names_status, redact
+from checks import error_info, redact
 
 DETAIL_TABLE = "test_results_detail"
 DETAIL_COLS = ["run_id", "test_id", "seq", "scope", "object_type", "object_id", "api", "key", "explicit_value",
@@ -78,13 +78,12 @@ def jv(v):
 
 def record(scope, object_type, object_id="", api="", key="", explicit=None, effective=None, inheritance=None,
            state="observed", attrs=None) -> dict:
-    """One record. Every stored string goes through the sanitizer (checks.redact); platform-defined fields (scope,
-    object type, API, setting keys) only through its e-mail / path / token part."""
+    """One record. Free-text values (object ID, values, attributes) pass the e-mail / path backstop (checks.redact);
+    platform-defined fields (scope, object type, API, key) are stored as they are."""
     if state not in STATES:
         raise ValueError(f"unknown collection_state {state!r}")
-    platform_key = object_type in ("setting", "workspace_conf", "privilege", "warehouse_config", "system_table")
     return {"scope": scope, "object_type": object_type, "object_id": redact(str(object_id or "")),
-            "api": redact(api, names=False), "key": redact(key, names=not platform_key) if key else key,
+            "api": api, "key": key,
             "explicit_value": jv(redact(explicit)), "effective_value": jv(redact(effective)),
             "inheritance": inheritance, "collection_state": state, "attributes": jv(redact(attrs or None))}
 
@@ -308,7 +307,7 @@ def summary(test_id: str, records: list, cap: int = DETAIL_CAP, headline: str = 
                if any(r["object_type"] == "listing" for r in records) else "") + f"; detail rows in {DETAIL_TABLE}")
     return redact(text), {"inventory": True, "collection_state": state, "records": len(records), "states": counts,
                           "truncated": truncated, "detail_rows": min(len(records), cap), "cap": cap,
-                          "collected_by": collected_by, "name_redaction": person_names_status()}
+                          "collected_by": collected_by}
 
 
 def detail_rows(run_id: str, test_id: str, records: list, collected_by: str, cap: int = DETAIL_CAP, ts=None) -> list:

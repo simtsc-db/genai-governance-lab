@@ -295,11 +295,10 @@ denied, not_exposed, not_collected, not_tested) and `attributes`. Unknown values
 check's own state: `empty` only when every read succeeded and returned nothing, the failure state when every read
 failed, `partial` when some reads failed or a listing stopped at the time limit (page tokens are followed to the end
 within one overall limit; counts from such a listing are lower bounds and the check is marked truncated). Users appear
-only as their type (`user`), groups by name, service principals by application ID. Every stored string (also in
-`test_results`) passes one sanitizer: e-mail addresses become `<email>`, `/Users/<x>` path segments `/Users/<user>`,
-token- or secret-looking values `<redacted>`, and the name parts of the account's users (read from the account SCIM
-proxy, kept in memory only) `<name>`; settings that hold recipients, users, principals or free text keep only whether
-a value is set and how many entries it has. At most 2000 detail rows per check; the summary row says when a check was
+only as their type (`user`), groups by name, service principals by application ID; object names are stored as they
+are. Free-text values (also in `test_results`) pass a small backstop: e-mail addresses become `<email>` and
+`/Users/<x>` path segments `/Users/<user>`; keys, enums, privilege names and ACL levels are never changed. Settings
+that hold recipients, users, principals or free text keep only whether a value is set and how many entries it has. At most 2000 detail rows per check; the summary row says when a check was
 truncated.
 
 * **Workspace items** (shell and Git folder): read with the credentials of the identity running the job, through GET

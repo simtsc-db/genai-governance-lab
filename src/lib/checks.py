@@ -635,100 +635,21 @@ def first_line(e, n: int = 300) -> str:
 
 
 # --------------------------------------------------------------------------------------------
-# Personal-data sanitizer: every string the lab stores in test_results / test_results_detail passes through redact()
+# Backstop for free text: e-mail addresses and /Users/<x>/ path segments are masked in stored string values
 # --------------------------------------------------------------------------------------------
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 USER_PATH_RE = re.compile(r"/Users/[^/\s\"']+")
-# token- and secret-looking values (personal access tokens, JWTs, bearer headers, cloud keys, key=value secrets)
-TOKEN_RES = (re.compile(r"\bdapi[0-9a-f]{20,}\b"), re.compile(r"\bdose[0-9a-f]{20,}\b"),
-             re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-             re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-             re.compile(r"(?i)\b(?:secret|password|passwd|api[_-]?key|client[_-]?secret|private[_-]?key)"
-                        r"([\"']?\s*[:=]\s*)[\"']?[^\s\"',;}]+[\"']?"))
-SECRET_KEY_RE = re.compile(r"(?i)(^|_)(secret|password|passwd|api_?key|client_secret|private_key|access_token|"
-                           r"refresh_token|bearer|credential)$")
-# Words that are common in object names and also occur as parts of user names: never treated as a personal name.
-NAME_STOPWORDS = frozenset("""
-admin admins all analytics api app apps audit auth azure bot bricks budget build catalog chatgpt claude cloud code
-codex copilot cursor customer dashboard data databricks default demo deploy dev developer devops engineer engineering
-eval field finance gemini genie github google group guest help info internal job jobs lab lake main mcp ml model
-monitor mosaic omni ops openai partner pipeline platform policy power prod product read report sales sandbox
-security service shared solution sql staging super support system team test tester training user users windsurf
-workspace write
-""".split())
-_NAMES = {"tokens": frozenset(), "rx": None, "status": "not loaded"}
 
 
-PERSON_USER_RE = re.compile(r"^[a-z]+(?:\.[a-z]+){1,2}$")       # first.last / first.middle.last
-
-
-def name_tokens(user_names, display_names=()) -> set:
-    """Lower-case name parts (3+ letters, not a stop word) of person-shaped user names (the part before '@' is
-    first.last or first.middle.last; service-style user names are skipped) and of display names. Kept in memory
-    only, to redact them; never stored."""
-    out = set()
-    for u in user_names or ():
-        local = str(u or "").split("@", 1)[0].lower()
-        if PERSON_USER_RE.fullmatch(local):
-            parts = local.split(".")
-            out.update(parts)
-            out.add(parts[0] + parts[-1])             # first and last name written together (e.g. in a host name)
-    for d in display_names or ():
-        out.update(re.split(r"[^a-z]+", str(d or "").lower()))
-    return {t for t in out if len(t) >= 3 and t not in NAME_STOPWORDS}
-
-
-def set_person_names(tokens, status: str = "loaded"):
-    toks = frozenset(t for t in tokens if t)
-    rx = re.compile(r"(?i)(?<![a-z])(?:" + "|".join(re.escape(t) for t in sorted(toks, key=len, reverse=True))
-                    + r")(?![a-z])") if toks else None
-    _NAMES.update(tokens=toks, rx=rx, status=status)
-
-
-def person_names_status() -> str:
-    return _NAMES["status"]
-
-
-def load_person_names(get) -> str:
-    """Load the name parts of the account's users (the workspace's account SCIM proxy, userName and displayName),
-    best effort; e-mails, paths and tokens are redacted without them. get(path, query) -> dict (a GET)."""
-    users, displays, start = [], [], 1
-    try:
-        while True:
-            r = get("/api/2.0/account/scim/v2/Users",
-                    {"startIndex": start, "count": 1000, "attributes": "userName,displayName"}) or {}
-            res = r.get("Resources") or []
-            users += [x.get("userName") for x in res]
-            displays += [x.get("displayName") for x in res]
-            start += len(res)
-            if not res or start > int(r.get("totalResults") or 0):
-                break
-        status = f"name parts of {len(users)} user(s)"
-    except Exception as e:  # noqa: BLE001
-        status = f"user names unavailable ({type(e).__name__}): e-mails, paths and tokens are still redacted"
-    set_person_names(name_tokens(users, displays), status)
-    return status
-
-
-def redact(v, names: bool = True):
-    """The value with e-mail addresses -> '<email>', /Users/<x> -> '/Users/<user>', token- or secret-looking values
-    -> '<redacted>' and (names=True) personal-name parts of known users -> '<name>'. Dicts and lists recursively;
-    a dict entry whose key names a secret has its value replaced."""
+def redact(v):
+    """The value with e-mail addresses -> '<email>' and /Users/<x> -> '/Users/<user>'. Dicts (values only, never
+    keys) and lists recursively; everything else unchanged."""
     if isinstance(v, str):
-        s = EMAIL_RE.sub("<email>", v)
-        s = USER_PATH_RE.sub("/Users/<user>", s)
-        for rx in TOKEN_RES:
-            s = rx.sub(lambda m: (m.group(0)[:m.start(1) - m.start(0)] + m.group(1) + "<redacted>")
-                       if rx.groups else "<redacted>", s)
-        if names and _NAMES["rx"] is not None:
-            s = _NAMES["rx"].sub("<name>", s)
-        return s
+        return USER_PATH_RE.sub("/Users/<user>", EMAIL_RE.sub("<email>", v))
     if isinstance(v, dict):
-        return {redact(k, names=False) if isinstance(k, str) else k:
-                ("<redacted>" if isinstance(k, str) and SECRET_KEY_RE.search(k) and isinstance(x, str) and x
-                 else redact(x, names)) for k, x in v.items()}
+        return {k: redact(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
-        return [redact(x, names) for x in v]
+        return [redact(x) for x in v]
     return v
 
 
