@@ -374,14 +374,14 @@ def _left_case():
     full = r.inference_table_full()
     tables.t[full] = {"rows": [], "props": {}, "id": "inf-1", "owner": "x"}
     state = {"schema": True}
-    w.schemas = NS(get=lambda rid: NS(full_name=rid) if state["schema"] else (_ for _ in ()).throw(NotFound(rid)))
-    sqls = []
+    sqls = []                                                     # the schema deletes (Unity Catalog API)
 
-    def run_sql(q_, **k):
-        sqls.append(q_)
-        if q_.startswith("DROP SCHEMA"):
-            state["schema"] = False
-    r.sql = NS(run=run_sql)
+    def delete(rid, **kw):
+        sqls.append((rid, kw))
+        state["schema"] = False
+    w.schemas = NS(get=lambda rid: NS(full_name=rid) if state["schema"] else (_ for _ in ()).throw(NotFound(rid)),
+                   delete=delete)
+    r.sql = NS(run=lambda q_, **k: (_ for _ in ()).throw(AssertionError("no SQL: the warehouse may be gone")))
     cp = {"deployment": r._dep.as_dict(),
           "left_for_manual_review": [["tables", "inference_table", full], ["schemas", "lab", "cat.lab_s"]],
           "left_reasons": {full: "no table ID recorded", "cat.lab_s": "holds table labrm_chat_payload"}}
@@ -397,7 +397,7 @@ def test_rm_manual_review_resolved_by_hand_is_cleared_on_resume():
     assert r.recheck_manual_review(cp) is True
     assert cp["left_for_manual_review"] == [["schemas", "lab", "cat.lab_s"]]   # the schema still exists: kept
     r.schema_inventory = lambda rid: {}
-    assert r._destroy("schema", "cat.lab_s", cp, None) is None and sqls == ["DROP SCHEMA `cat`.`lab_s`"]
+    assert r._destroy("schema", "cat.lab_s", cp, None) is None and sqls == [("cat.lab_s", {})]   # no SQL, no force
     assert cp["left_for_manual_review"] == [] and cp["left_reasons"] == {}
     how = {x["id"]: x["how"] for x in cp["manual_review_resolved"]}
     assert how == {full: "live re-check on resume: structured not-found",

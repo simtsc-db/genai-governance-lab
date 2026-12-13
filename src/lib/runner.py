@@ -5041,8 +5041,10 @@ class Runner:
         if left:
             raise Stop(f"schema {rid} is not empty after the scoped cleanup; not dropped. Review and remove by "
                        "hand, then uninstall again:\n  " + "\n  ".join(left[:50]))
-        c, s = rid.split(".")
-        self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
+        [name(x) for x in rid.split(".")]
+        # Unity Catalog API, never force (like DROP SCHEMA without CASCADE: refused if not empty; it is empty, verified
+        # above). No SQL warehouse needed: a resumed uninstall may run after the lab's own warehouse is gone.
+        self.w.schemas.delete(rid)
         self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
         # left for manual review earlier (it held a kept table, since resolved): this verified drop resolves it
         self.resolve_manual_review(cp, "schemas", rid, "dropped by this uninstall once empty (verified gone)")

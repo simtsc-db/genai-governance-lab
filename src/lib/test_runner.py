@@ -209,15 +209,17 @@ def receipt(kind, role, name, scim_id, app="", proof=None):
 # ---------------------------------------------------------------------------------------------- 1. no CASCADE
 def test_r1_schema_dropped_only_when_empty_and_never_cascade():
     r, w, *_ = make()
-    sqls = []
+    sqls, deletes = [], []
     r.sql = NS(run=lambda s, **k: sqls.append(s))
-    w.schemas = NS(get=lambda full: (_ for _ in ()).throw(NotFound("gone")))
+    # Unity Catalog API, never force (force would drop a non-empty schema): the call carries no keyword at all
+    w.schemas = NS(get=lambda full: (_ for _ in ()).throw(NotFound("gone")),
+                   delete=lambda full, **kw: deletes.append((full, kw)))
     r.schema_inventory = lambda full: {"table": ["someone_elses_table"], "function": ["f"]}
     msg = raises(lambda: r._destroy("schema", "cat.lab_s", {}, None))
-    assert "not empty" in msg and "table someone_elses_table" in msg and not sqls
+    assert "not empty" in msg and "table someone_elses_table" in msg and not deletes
     r.schema_inventory = lambda full: {}
     r._destroy("schema", "cat.lab_s", {}, None)
-    assert sqls == ["DROP SCHEMA `cat`.`lab_s`"] and not any("CASCADE" in s for s in sqls)
+    assert deletes == [("cat.lab_s", {})] and not sqls             # no warehouse needed, no force
     assert "not this lab" in raises(lambda: r._destroy("schema", "cat.other", {}, None))
 
 

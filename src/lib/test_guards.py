@@ -108,7 +108,7 @@ CALL_SITES = {
                                      "the checkpoint), live ID equal (_inference_table_decision, taken before any "
                                      "drop of the step)", ("self._inference_table_decision(cp)",
                                                            'if decision != "drop":')),
-    "Runner._destroy_schema": ("lab schema (drop, never CASCADE)", "sealed inventory + empty",
+    "Runner._destroy_schema": ("lab schema (Unity Catalog API delete, never force)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
                                       ("same_root(rid, self.bound_root())", "self.folder_inventory(rid, cp)")),
