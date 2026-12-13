@@ -357,8 +357,7 @@ uninstall still removes those. You still need the Service Principal User role on
      IDs of every bundle resource from its bundle state (jobs, schemas, model service, dashboard and, choice B, SQL
      warehouse), its deployment ID and seq, the expected folders and a checksum, kept in the sealed generation
      record. Every job update, run and delete, the grants and the uninstall are checked against it. An inventory
-     sealed by the previous version covers only the dashboard and warehouse: preflight (`run`) or the uninstall plan
-     then shows the jobs, schemas and model service as additions and seals them only once you confirm. It is never
+     sealed by the previous version: see [Upgrading from a previous-version seal](#upgrading-from-a-previous-version-seal). It is never
      sealed silently, the first time included: on a fresh installation preflight lists the complete initial inventory
      and its checksum, and the confirmed `run` (or the confirmed uninstall of an installation that never ran) seals it
      only if the live record still has exactly that checksum, before it changes anything else; `./lab install` seals
@@ -405,6 +404,32 @@ uninstall: the teardown job) and stops with this hint before any job starts. `./
 tables are kept for a rerun.
 
 Nothing else is removed. Account admins should still check their IdP (checklist item 2).
+
+### Upgrading from a previous-version seal
+The previous version sealed only the dashboard and the lab warehouse. Its jobs, schemas and model service are then
+**unproven**: the bundle state could have been changed since, and a confirmation can't prove it wasn't (checking that
+the declaring YAML file exists proves nothing about the IDs). So they are never sealed by a confirmation:
+* `run` (shell and RUN notebook) stops with a STOP row: *redeploy to upgrade*.
+* **Upgrade** with `./lab install <target>` from a shell checkout: its own deploy is verified (same deployment ID, seq
+  advanced, the record read right after the deploy with exactly that checksum) and re-seals every resource kind. A
+  Git-folder Deploy can't prove that the resource IDs were created by that deploy, so it doesn't upgrade the seal.
+* **Uninstall** without upgrading: it exports the results and removes the identities (receipts), the audit results
+  tables (sealed IDs) and what the old seal proves (the dashboard, the lab warehouse), never touches the unproven
+  jobs, schemas and model service (not even the evidence schedule or the teardown job), lists them for manual review
+  and keeps the deployment folder (its bundle state lists them) and the checkpoint. Remove them by hand, or upgrade
+  and run uninstall again.
+
+### What else is checked by ID
+* The model service's **inference table** (`<prefix>_chat_payload`): `run` records that it was absent before the
+  first request and its Unity Catalog table ID when it first appears (sealed generation record). Uninstall drops it
+  only while it still has exactly that ID; a table that existed before, has no recorded ID or was replaced is kept
+  (manual review), and uninstall resumes once it is resolved.
+* The sandbox's **tables, functions and ABAC policies** (`lab_manifest`): the setup records each object's immutable
+  Unity Catalog ID (table ID, function ID, policy ID) right after creating it; the teardown job drops an object only
+  while its live ID matches. A replaced object, or a row from an older setup without an ID, is kept and listed for
+  manual review, and the manifest is kept so the teardown can resume. Vector search indexes, experiments and the
+  governed tag are removed only with a creation-proof row (absent before, created by the lab) whose live object still
+  matches it (index: endpoint and source table; experiment: its path).
 
 ## What stays manual
 M-01 … M-14 in [manual-steps.md](manual-steps.md) (the guardrail policy M-04 in particular), the account-level

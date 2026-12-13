@@ -113,7 +113,7 @@ if step("tool_fn", lambda: spark.sql(f"""CREATE OR REPLACE FUNCTION {TOOLS}.{q(T
   RETURNS INT COMMENT 'GenAI governance lab tool: bed capacity for a facility (synthetic)'
   RETURN CASE facility WHEN 'Polyclinic North' THEN 40 WHEN 'Polyclinic East' THEN 35
                        WHEN 'General Hospital West' THEN 600 ELSE 150 END""")):
-    man.add("function", f"{C}.{S}_tools.{TOOL_FN}")
+    man.record_uc("function", f"{C}.{S}_tools.{TOOL_FN}", w, replaced_now=True)
 step("tool_grant", lambda: spark.sql(f"GRANT EXECUTE ON FUNCTION {TOOLS}.{q(TOOL_FN)} TO {qp(G_CLIN)}"))
 
 # COMMAND ----------
@@ -227,7 +227,7 @@ else:
     out = {"decision": {"result": "ALLOW"}}
 return type(event).parseJson(json.dumps(out))
 $$""" % (T, q(NRIC_GUARD)))):
-    man.add("function", f"{C}.{S}.{NRIC_GUARD}")
+    man.record_uc("function", f"{C}.{S}.{NRIC_GUARD}", w, replaced_now=True)
 
 # COMMAND ----------
 # MAGIC %md ## Vector Search index over the masked notes (V-01, V-02)
@@ -263,7 +263,9 @@ elif VS:
                 source_table=f"{C}.{S}.clinical_notes_masked", pipeline_type=PipelineType.TRIGGERED,
                 embedding_source_columns=[EmbeddingSourceColumn(name="note", embedding_model_endpoint_name=EMB)],
                 columns_to_sync=["visit_id", "facility", "note"]))
-        man.add("vs_index", IDX, {"endpoint": VS})
+        # absent before (structured not-found above) and created by this run: the creation proof teardown requires,
+        # with the endpoint and source table it is checked against (an index has no immutable ID)
+        man.record_created("vs_index", IDX, {"endpoint": VS, "source_table": f"{C}.{S}.clinical_notes_masked"})
         return "created"
     step("vs_index", make_index)
     def wait_ready():
@@ -328,7 +330,7 @@ def make_experiment():
     existed = mlflow.get_experiment_by_name(path)
     exp = mlflow.set_experiment(path)
     if existed is None:
-        man.add("experiment", exp.experiment_id, {"path": path})
+        man.record_created("experiment", exp.experiment_id, {"path": path})   # absent before: created by this run
     elif legacy.get("experiment_id") == exp.experiment_id and not man.has("experiment", exp.experiment_id):
         # ownership evidence: the lab's fixed name in the deployer's own folder, recorded by an earlier lab run
         man.add("experiment", exp.experiment_id, {"path": path, "adopted_from": "lab_setup_status",

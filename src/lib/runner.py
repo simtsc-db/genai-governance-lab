@@ -145,6 +145,14 @@ BUNDLE_DECLARED = {"dashboards": {"lab_results": "resources/results.dashboard.ym
                    "model_services": {"lab_chat": "resources/lab/lab_chat.model_service.yml"}}
 INVENTORY_KINDS = tuple(BUNDLE_DECLARED)
 LEGACY_KINDS = ("dashboards", "sql_warehouses")    # what an inventory sealed by the previous version covers
+UPGRADE_NOTE = ("the bundle inventory was sealed by the previous version, which didn't cover jobs, schemas or the "
+                "model service: those are UNPROVEN (a confirmation can't prove them; the bundle state may have been "
+                "changed since). Redeploy to upgrade: `./lab install <target>` re-seals everything from its own "
+                "verified deploy (docs/workspace-setup.md, 'Upgrading from a previous-version seal'). Until then run "
+                "stops, and uninstall removes only what the old seal proves and leaves the rest for manual review")
+# the bundle resource kind each uninstall resource stands for (runner_tables live in the lab schema)
+RESOURCE_KIND = {"model_service": "model_services", "dashboard": "dashboards", "sql_warehouse": "sql_warehouses",
+                 "runner_tables": "schemas", "schema": "schemas", "job": "jobs"}
 WAREHOUSE_CHOICES = {"existing": "warehouse/existing.yml", "created": "warehouse/lab_created.yml"}
 JOB_WRITES = ("update", "reset", "run_now", "delete", "submit")   # Runner.job_write: the only callers of these
 
@@ -1489,8 +1497,8 @@ def sealed_key(kind: str, rid, live: dict, sealed: dict | None) -> str:
     if inventory_sha(sealed) != sealed.get("sha256"):
         raise Unproven(f"{kind} {rid}: the sealed bundle inventory doesn't match its checksum: manual review")
     if kind not in covered_kinds(sealed):
-        raise Unproven(f"{kind} {rid}: the sealed inventory was sealed by an earlier version and doesn't cover {kind} "
-                       "(run, or the uninstall plan, re-seals it after you confirm): not changed")
+        raise Unproven(f"{kind} {rid}: the sealed inventory was sealed by the previous version and doesn't cover "
+                       f"{kind}: unproven, not changed (redeploy to upgrade: ./lab install <target>)")
     keys = [k for k, v in (live or {}).items() if str(v) == rid]
     if len(keys) != 1:
         raise Unproven(f"{kind} {rid}: not exactly once in the bundle state ({keys or 'absent'}): not changed")
@@ -1498,6 +1506,36 @@ def sealed_key(kind: str, rid, live: dict, sealed: dict | None) -> str:
         raise Unproven(f"{kind} {keys[0]} = {rid} in the bundle state is not in the sealed bundle inventory (it has "
                        f"{(sealed.get(kind) or {}).get(keys[0]) or 'nothing'} for {keys[0]}): not changed (manual review)")
     return keys[0]
+
+
+def dep_mode_demo(cp: dict) -> bool:
+    """The uninstall checkpoint's deployment is the lab target (it has the sandbox jobs and the model service)."""
+    d = (cp or {}).get("deployment") or {}
+    return "lab_setup" in (d.get("jobs") or {}) or bool(d.get("model_services"))
+
+
+def without_unproven(resources: list, left: list, dep) -> list:
+    """Pure: the uninstall's [(kind, ID)] without the resources a previous-version seal leaves unproven (`left`), and
+    then without the deployment folder too: its bundle state is the record of what is left."""
+    if not left:
+        return list(resources)
+    gone = {(k, str(v)) for k, _, v in left}
+    keep = [(kind, rid) for kind, rid in resources if (RESOURCE_KIND.get(kind), str(rid)) not in gone]
+    return [(kind, rid) for kind, rid in keep if kind != "bundle_folder"]
+
+
+def is_legacy_seal(sealed: dict | None) -> bool:
+    """A seal of the previous version: it exists but doesn't cover every resource kind."""
+    return bool(sealed) and set(covered_kinds(sealed)) != set(INVENTORY_KINDS)
+
+
+def upgrade_unproven(dep_state: dict, sealed: dict | None) -> list:
+    """Pure: [(kind, key, ID)] of bundle-state resources in kinds a previous-version seal doesn't cover. They are never
+    sealed by a confirmation, only by ./lab install's own verified deploy; until then uninstall leaves them."""
+    if not is_legacy_seal(sealed):
+        return []
+    return [(k, key, str(v)) for k in INVENTORY_KINDS if k not in covered_kinds(sealed)
+            for key, v in sorted((dep_state.get(k) or {}).items())]
 
 
 def unsealed_entries(dep_state: dict, sealed: dict | None) -> list:
@@ -1560,8 +1598,8 @@ def inventory_change(sealed: dict | None, live: dict | None) -> tuple:
         st, detail = inventory_change(sealed, project_inventory(live, covered_kinds(sealed)))
         if st in ("ok", "seq_only"):
             missing = [k for k in covered_kinds(live) if k not in covered_kinds(sealed)]
-            return "partial_seal", (f"sealed by an earlier version without {', '.join(missing)}: those are sealed "
-                                    "after confirmation")
+            return "partial_seal", (f"sealed by the previous version without {', '.join(missing)}: those are "
+                                    "unproven until ./lab install redeploys (never sealed by a confirmation)")
         return st, detail
     if live["sha256"] == sealed["sha256"]:
         return "ok", f"matches the sealed inventory ({len(sealed['objects'])} objects)"
@@ -2216,10 +2254,14 @@ class Runner:
         sealed = ((cp or {}).get("folder_inventory") or (cp or {}).get("bundle_inventory")) or self.sealed_inventory(dep)
         return sealed_key(kind, rid, getattr(dep, kind, None) or {}, sealed)
 
-    def require_all_sealed(self, dep: Deployment):
+    def require_all_sealed(self, dep: Deployment, covered_only: bool = False):
         """Every resource the bundle state lists is proven by the sealed inventory, before an action changes anything:
-        a tampered or stale state entry stops the whole action (nothing changed), never only that one resource."""
-        bad = unsealed_entries({k: getattr(dep, k, None) or {} for k in INVENTORY_KINDS}, self.sealed_inventory(dep))
+        a tampered or stale state entry stops the whole action (nothing changed), never only that one resource.
+        covered_only (uninstall under a previous-version seal): only the kinds that seal covers; the others are
+        upgrade_unproven and left for manual review, never changed."""
+        sealed = self.sealed_inventory(dep)
+        kinds = covered_kinds(sealed) if covered_only and is_legacy_seal(sealed) else INVENTORY_KINDS
+        bad = unsealed_entries({k: getattr(dep, k, None) or {} for k in kinds}, sealed)
         if bad:
             raise Unproven("the bundle state doesn't match the sealed bundle inventory; nothing was changed (manual "
                            "review):\n  " + "\n  ".join(bad))
@@ -2419,6 +2461,37 @@ class Runner:
         if not tid:
             raise Stop("Unity Catalog returned no table ID: state can't be proven")
         return str(tid)
+
+    def inference_table_full(self) -> str:
+        """The lab model service's inference table: <catalog>.<lab schema>.<prefix>_chat_payload (the table name prefix
+        resources/lab/lab_chat.model_service.yml gives it)."""
+        return f"{self.cfg.full_schema}.{name(self.names['chat_inference_prefix'])}_payload"
+
+    def record_inference_absence(self, dep: Deployment):
+        """Before the first request can reach the model service in this generation: record once whether its inference
+        table was absent (structured not-found). Like the results tables: only a table that was absent before and
+        whose ID was recorded when it first appeared is ever dropped."""
+        rec = self.generation_record(dep) or {}
+        if rec.get("inference_table"):
+            return
+        full = self.inference_table_full()
+        absent = self.audit_result_table_id(full) is None
+        self.update_generation(dep, lambda r: r.__setitem__("inference_table", {
+            "table": full, "absent_before": absent, "table_id": None, "checked_at": str(now())}))
+        if not absent:
+            self.log(f"NOTE: {full} existed before this generation's first run: uninstall won't drop it")
+
+    def seal_inference_table(self, dep: Deployment):
+        """When the inference table first appears (after a step), record its UC table ID once in the sealed
+        generation record. Never for a table that existed before, never overwritten."""
+        rec = (self.generation_record(dep) or {}).get("inference_table") or {}
+        if not rec.get("absent_before") or rec.get("table_id") or rec.get("table") != self.inference_table_full():
+            return
+        tid = self.audit_result_table_id(rec["table"])
+        if tid:
+            self.update_generation(dep, lambda r: r["inference_table"].update(
+                {"table_id": tid, "recorded_at": str(now())}))
+            self.log(f"inference table {rec['table']} appeared: its table ID is recorded (uninstall drops exactly it)")
 
     def record_results_absence(self, dep: Deployment):
         """Before the first results writer in this generation: for each table it can create, record whether it was
@@ -2684,18 +2757,20 @@ class Runner:
             ist, idetail = prop["state"], prop["detail"]
             rep["inventory"] = ist
             rep["proposed_inventory_sha"] = prop["sha256"]
-            if ist == "tampered":
+            if is_legacy_seal((self.generation_record(dep) or {}).get("bundle_inventory") if gen else None):
+                add(ST_STOP, "bundle inventory", UPGRADE_NOTE.replace("<target>", cfg.target))
+            elif ist == "tampered":
                 add(ST_STOP, "bundle inventory", f"{idetail}: an unexplained change; inspect the deployment folder")
             elif ist == "seq_only" and not prop["refused"]:
                 add(ST_RUN, "bundle inventory", f"{idetail}: re-sealed without asking")
             elif ist == "seq_only":
                 add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never sealed, "
                     "manual review): " + "; ".join(prop["refused"]))
-            elif ist in ("redeploy", "unsealed", "partial_seal"):
+            elif ist in ("redeploy", "unsealed"):
                 if prop["refused"]:
                     add(ST_STOP, "bundle inventory", "entries without a counterpart in the bundle source (never "
                         "re-sealed, manual review): " + "; ".join(prop["refused"]))
-                elif ist in ("unsealed", "partial_seal"):
+                elif ist == "unsealed":
                     add(ST_RUN, "bundle inventory", f"seal the initial inventory {prop['sha256'][:12]} after "
                         f"confirmation: {idetail} (every entry listed below)")
                 else:
@@ -3347,8 +3422,7 @@ class Runner:
                        + "\n  ".join(f"{i}: {d}" for _, i, d in pf["blockers"]))
         if shown is None:
             self.require_confirmation("run" + (f" (and re-seal bundle inventory {pf['proposed_inventory_sha']})"
-                                               if pf.get("inventory") in ("redeploy", "unsealed", "partial_seal")
-                                               else ""))
+                                               if pf.get("inventory") in ("redeploy", "unsealed") else ""))
         self.require_admin()
         dep = self.deployment()
         mode = dep.mode
@@ -3356,11 +3430,10 @@ class Runner:
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
         # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
         # that changed after the preview stops the run here, with nothing sealed and nothing else done.
-        if pf.get("inventory") in ("redeploy", "unsealed", "partial_seal", "seq_only"):
+        if pf.get("inventory") in ("redeploy", "unsealed", "seq_only"):
             self.generation(dep)
             self.generation(dep, create=True)
-            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] in ("unsealed",
-                                                                                               "partial_seal") else
+            self.reseal_inventory(dep, "first seal confirmed with run" if pf["inventory"] == "unsealed" else
                                   "redeploy confirmed with run" if pf["inventory"] == "redeploy" else
                                   "deployed again with identical content",
                                   confirmed_sha=pf.get("proposed_inventory_sha"))
@@ -3381,6 +3454,8 @@ class Runner:
         suite = resume_id or new_suite_id()
         retry = bool(resume_id or any(a.get("action") == "run" for a in before.get("actions", [])))
         self.record_results_absence(dep)
+        if mode == "demo":
+            self.record_inference_absence(dep)   # before any request can reach the model service
         sealed = self.create_and_seal_results_tables(dep, retry=retry)
         self.ensure_steps_table()
         self.mark_generation(dep, "run", suite)
@@ -3419,6 +3494,8 @@ class Runner:
                 p["expected_principal"] = app
             r = self.run_job(key, p)
             self.record_step(suite, step, key, r["run_id"], r["state"], r.get("error") or r.get("message", ""))
+            if mode == "demo":
+                self.seal_inference_table(dep)   # the first time it appears: its UC table ID, before anything else
             if r["state"] == "SUCCESS":
                 continue
             if persona and GUARD_MARK in (r.get("error") or ""):
@@ -3522,7 +3599,7 @@ class Runner:
         delta = inventory_delta((self.generation_record(dep) or {}).get("bundle_inventory"), live) if live else []
         refused = source_mismatches(live["objects"], self.check_source(dep), self.source_kind_of(self.check_source(dep)),
                                     live) if live and state in (
-            "redeploy", "unsealed", "partial_seal", "seq_only") else []
+            "redeploy", "unsealed", "seq_only") else []
         return {"state": state, "detail": detail, "live": live, "delta": delta, "refused": refused,
                 "sha256": (live or {}).get("sha256")}
 
@@ -3537,6 +3614,8 @@ class Runner:
         * same ID and seq with other content: never."""
         prop = self.proposed_inventory(dep)
         state, detail, live = prop["state"], prop["detail"], prop["live"]
+        if not by_install and is_legacy_seal((self.generation_record(dep) or {}).get("bundle_inventory")):
+            raise Unproven(f"not re-sealed: {UPGRADE_NOTE}")
         if state == "tampered":
             raise Stop(f"bundle inventory: {detail}. Not re-sealed: inspect the deployment folder")
         if state in ("ok", "missing"):
@@ -3981,8 +4060,13 @@ class Runner:
             # gone), else the generation record's (sealed by the confirmed plan, or by install / the first run)
             self._td_sealed = ((cp or {}).get("folder_inventory") or (cp or {}).get("bundle_inventory")
                                or (self.generation_record(dep) or {}).get("bundle_inventory") if gen else None)
-            self.require_all_sealed(dep)
-            self.require_own_jobs(dep, missing_ok=True)
+            # under a previous-version seal only what it covers is checked (and removed); the rest is left
+            self.require_all_sealed(dep, covered_only=True)
+            if "jobs" in covered_kinds(self._td_sealed) or not is_legacy_seal(self._td_sealed):
+                self.require_own_jobs(dep, missing_ok=True)
+        dep_state = {k: getattr(dep, k, None) or {} for k in INVENTORY_KINDS}
+        left = upgrade_unproven(dep_state, self._td_sealed if apply else self.sealed_inventory(dep))
+        jobs_unproven = any(k == "jobs" for k, _, _ in left)
         plan_unsealed = False
         if not apply:
             # every entry of a kind the seal covers must match it, exactly like the removal checks (else STOP);
@@ -3997,6 +4081,9 @@ class Runner:
                                "(manual review):\n  " + "\n  ".join(bad))
             plan_unsealed = bool(unsealed_entries(state, sealed))
         binding = self.binding(dep)
+        if left:
+            self.log(f"NOTE: {UPGRADE_NOTE.replace('<target>', self.cfg.target)}. Left for manual review: "
+                     + ", ".join(f"{k} {key} ({v})" for k, key, v in left))
         groups = None
         st = self.store(dep) if dep.mode == "demo" else None
         store_ok = False
@@ -4024,7 +4111,14 @@ class Runner:
         lab_groups = ",".join(groups[r] for r in ("clinicians", "pii_readers", "outsiders")) if groups else ""
         if not apply:
             report = {"apply": False, "generation": gen, "checkpoint": cp and cp.get("phases")}
-            if dep.mode == "demo" and dep.jobs.get("lab_teardown") and plan_unsealed:
+            if left:
+                report["left_for_manual_review"] = {"why": UPGRADE_NOTE.replace("<target>", self.cfg.target),
+                                                    "resources": [f"{k} {key} ({v})" for k, key, v in left],
+                                                    "deployment_folder": "kept (its bundle state lists them)"}
+            if dep.mode == "demo" and dep.jobs.get("lab_teardown") and jobs_unproven:
+                report["lab_teardown"] = "not run: the teardown job is unproven (previous-version seal); the sandbox " \
+                                         "objects it would remove are left for manual review"
+            elif dep.mode == "demo" and dep.jobs.get("lab_teardown") and plan_unsealed:
                 # a job runs only on a sealed inventory: the confirmed uninstall seals the inventory shown below,
                 # then runs the teardown job (it removes only what its own lab_manifest proves)
                 report["lab_teardown"] = "dry run after the confirmed uninstall seals the inventory shown below"
@@ -4043,13 +4137,13 @@ class Runner:
                                                              or {})
                 report["audit_results"] = self.audit_results_decisions(proofs)
             gen_rec = (self.generation_record(dep) or {}) if gen else {}
-            report["bundle_resources"] = self.bundle_resources(dep, gen_rec)
+            report["bundle_resources"] = without_unproven(self.bundle_resources(dep, gen_rec), left, dep)
             if gen_rec.get("evidence_schedule"):
                 report["evidence_schedule"] = f"removed first: {gen_rec['evidence_schedule'].get('at')} UTC"
             try:
                 sealed = gen_rec.get("bundle_inventory") or {}
                 ist, idetail, _ = self.inventory_status(dep, gen_rec)
-                if ist in ("unsealed", "partial_seal"):
+                if ist == "unsealed":
                     prop = self.proposed_inventory(dep)
                     if not prop["refused"] and prop["live"]:
                         # never ran: the confirmed uninstall seals exactly this inventory first (every entry shown)
@@ -4079,8 +4173,12 @@ class Runner:
             return report
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
-                    "receipts": [], "bundle_resources": self.bundle_resources(dep, gen_rec),
-                    "bundle_inventory": gen_rec.get("bundle_inventory")}
+                    "receipts": [], "bundle_resources": without_unproven(self.bundle_resources(dep, gen_rec), left, dep),
+                    "bundle_inventory": gen_rec.get("bundle_inventory"),
+                    "inference_table": gen_rec.get("inference_table"),
+                    "left_for_manual_review": [list(x) for x in left]}
+        if "inference_table" not in cp:            # a checkpoint of an earlier version: no recorded ID, manual review
+            cp["inference_table"] = None
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -4103,12 +4201,22 @@ class Runner:
             cp["receipts"] = st.receipts()
         self.save_checkpoint(cp, dep)
         # 1b. the evidence job's one-off schedule, so it can't fire while the lab is being removed
-        if dep.mode == "demo" and phases.get("schedule") != "done":
-            self.log(f"evidence schedule: {self.unschedule_evidence(dep)}")
-            phases["schedule"] = "done"
+        jobs_left = any(k == "jobs" for k, _, _ in (cp.get("left_for_manual_review") or []))
+        if dep.mode == "demo" and phases.get("schedule") not in ("done", "left"):
+            if jobs_left:                          # an unproven job is never touched, not even its schedule
+                self.log("evidence schedule: not touched (the evidence job is unproven; manual review)")
+                phases["schedule"] = "left"
+            else:
+                self.log(f"evidence schedule: {self.unschedule_evidence(dep)}")
+                phases["schedule"] = "done"
             self.save_checkpoint(cp, dep)
         # 2. the deployment's own teardown job (manifest items)
-        if dep.mode == "demo" and phases.get("lab_teardown") != "done":
+        if dep.mode == "demo" and phases.get("lab_teardown") not in ("done", "left") and jobs_left:
+            self.log("lab_teardown: not run (the teardown job is unproven); the sandbox objects are left for manual "
+                     "review")
+            phases["lab_teardown"] = "left"
+            self.save_checkpoint(cp, dep)
+        if dep.mode == "demo" and phases.get("lab_teardown") not in ("done", "left"):
             self.require_deployed_files(dep, ["lab_teardown"])
             r = self.run_job("lab_teardown", {"dry_run": "false", "lab_groups": lab_groups,
                                               "sealed_table_ids": self.sealed_results_ids(
@@ -4163,6 +4271,14 @@ class Runner:
             else:
                 self.save_checkpoint(cp, dep)
             self.log(f"deleted (verified): {kind} {rid}")
+        if cp.get("left_for_manual_review"):
+            # everything the old seal proves is gone; the rest was never touched. Not complete: the deployment folder
+            # (its bundle state lists what is left) and this checkpoint are kept, so uninstall can resume
+            self.save_checkpoint(cp, dep)
+            raise Unproven("uninstall removed everything the seal proves and left these for manual review (never "
+                           "changed):\n  " + "\n  ".join(f"{k} {key} ({v})" for k, key, v in
+                                                       cp["left_for_manual_review"])
+                           + f"\n{UPGRADE_NOTE.replace('<target>', self.cfg.target)}. The deployment folder is kept.")
         if not cp.get("complete") and all(f"{k}:{r}" in done for k, r in cp["bundle_resources"]) and \
                 phases.get("identities", "done") == "done":
             cp["complete"] = True                              # a resume that only had identities left
@@ -4474,7 +4590,7 @@ class Runner:
         return getattr(self, f"_destroy_{kind}")(rid, cp, st)
 
     def _destroy_model_service(self, rid, cp: dict, st: IdentityStore | None):
-        """The lab's model service (sealed inventory) and, read from it, its inference table to drop later."""
+        """The lab's model service (sealed inventory)."""
         cfg = self.cfg
         # proof first: the service must be the SEALED inventory's lab_chat (a tampered bundle state can name
         # any service in the lab schema); only then is its inference table queued for the runner_tables step
@@ -4486,12 +4602,8 @@ class Runner:
             if not is_not_found(e):
                 raise
             return
-        it = (svc.get("config") or {}).get("inference_table") or {}
-        if it.get("parent") == f"schemas/{cfg.full_schema}" and it.get("table_name_prefix"):
-            cp.setdefault("inference_tables", [])
-            t = f"{cfg.full_schema}.{name(it['table_name_prefix'])}_payload"
-            if t not in cp["inference_tables"]:
-                cp["inference_tables"].append(t)
+        # its inference table is NOT taken from the live configuration: _destroy_runner_tables drops only the table
+        # whose ID the generation record holds (recorded absent before the first run, ID when it appeared)
         self._delete(lambda: self.api("DELETE", f"{UC}/model-services/{rid}"),
                      lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
         self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
@@ -4559,20 +4671,35 @@ class Runner:
                  "it by hand if it is yours")
 
     def _destroy_runner_tables(self, rid, cp: dict, st: IdentityStore | None):
-        """The runner's own tables in the sealed lab schema: marker / creation record / the proven service's inference table."""
+        """The runner's own tables in the sealed lab schema: step log (marker), identity store (creation record), the
+        model service's inference table (recorded absent before the first run and its ID when it appeared)."""
         cfg = self.cfg
         self.require_sealed("schemas", rid, cp)          # the runner's tables live only in the sealed lab schema
-        # The runner's own tables, each only if it is provably the runner's: step log (marker), identity store
-        # (creation record), the model service's inference table (read from the service before it was deleted).
         if self.tables.exists(self.steps_table()):
             if self.tables.props(self.steps_table()).get(KIND_PROP) != "steps":
                 raise Stop(f"{self.steps_table()} has no runner marker: not dropped (manual review)")
             self.tables.drop(self.steps_table())
         if st:
             st.drop()
-        for t in cp.get("inference_tables", []):
-            if self.tables.exists(t):
-                self.tables.drop(t)
+        if dep_mode_demo(cp):
+            self._drop_inference_table(cp)
+
+    def _drop_inference_table(self, cp: dict):
+        """The model service's inference table, only if the generation recorded it absent before the first run and
+        recorded its UC table ID when it appeared, and the live table still has exactly that ID. Anything else:
+        kept, manual review (Stop; uninstall resumes once it is resolved)."""
+        full = self.inference_table_full()
+        proof = cp.get("inference_table") or {}
+        ok = proof.get("absent_before") is True and bool(proof.get("table_id")) and proof.get("table") == full
+        action, why = sealed_table_drop_decision(full, proof.get("table_id") if ok else None, self.w)
+        if action == "gone":
+            return
+        if action != "drop" or not ok:
+            raise Stop(f"inference table {full} is kept for manual review ("
+                       + (why if ok else "no table ID recorded when it appeared, or it existed before the first run")
+                       + "): drop it by hand if it is the lab's, then uninstall again")
+        self.tables.drop(full)
+        self._gone(lambda: self.w.tables.get(full), f"table {full}")
 
     def _destroy_schema(self, rid, cp: dict, st: IdentityStore | None):
         """A sealed lab schema, only when empty (never CASCADE)."""

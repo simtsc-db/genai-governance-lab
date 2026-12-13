@@ -62,6 +62,8 @@ G_CLIN, G_PII, G_ALL, G_OUT = (principal(dbutils.widgets.get(g), g) for g in
 PERSONA_GROUP = {"clinician": G_CLIN, "pii_reader": G_PII, "outsider": G_OUT}
 RUN = suite_run_id(dbutils)
 man = Manifest(spark, C, S, "10_uc_policies", RUN)
+from databricks.sdk import WorkspaceClient
+w = WorkspaceClient()                              # immutable UC IDs for the manifest (functions, policies, tables)
 legacy = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
 status = {}
@@ -82,11 +84,11 @@ def run(key, sql, args=None):
 if run("mask_fn", f"""CREATE OR REPLACE FUNCTION {T}.{q(MASK_FN)}(v STRING) RETURNS STRING
   COMMENT 'Cleartext for the PII readers group, otherwise masked'
   RETURN CASE WHEN is_account_group_member({sql_str(G_PII)}) THEN v ELSE concat('*****', right(v, 1)) END"""):
-    man.add("function", f"{C}.{S}.{MASK_FN}")
+    man.record_uc("function", f"{C}.{S}.{MASK_FN}", w, replaced_now=True)
 if run("filter_fn", f"""CREATE OR REPLACE FUNCTION {T}.{q(FILTER_FN)}(f STRING) RETURNS BOOLEAN
   COMMENT 'All facilities for the all-facilities group, otherwise Polyclinic North only'
   RETURN is_account_group_member({sql_str(G_ALL)}) OR f = 'Polyclinic North'"""):
-    man.add("function", f"{C}.{S}.{FILTER_FN}")
+    man.record_uc("function", f"{C}.{S}.{FILTER_FN}", w, replaced_now=True)
 run("mask_nric", f"ALTER TABLE {T}.patient_visits ALTER COLUMN nric SET MASK {T}.{q(MASK_FN)}")
 run("mask_name", f"ALTER TABLE {T}.patient_visits ALTER COLUMN patient_name SET MASK {T}.{q(MASK_FN)}")
 run("row_filter", f"ALTER TABLE {T}.patient_visits SET ROW FILTER {T}.{q(FILTER_FN)} ON (facility)")
@@ -106,7 +108,7 @@ try:
     if TAG not in existing and not TAG.startswith("class."):
         w.tag_policies.create_tag_policy(TagPolicy(tag_key=TAG, description="GenAI governance lab: PII class",
                                                    values=[Value(name=TAGV)] if TAGV else None))
-        man.add("governed_tag", TAG)
+        man.record_created("governed_tag", TAG)          # absent before (listed above), created by this run
     elif legacy.get("governed_tag_created_by_lab") == TAG:
         man.add("governed_tag", TAG, {"adopted_from": "lab_setup_status"})
     status["governed_tag"] = "ok"
@@ -117,7 +119,7 @@ print("governed_tag ->", status["governed_tag"])
 MATCH = f"has_tag_value('{TAG}', '{TAGV}')" if TAGV else f"has_tag('{TAG}')"
 if run("abac_mask_fn", f"""CREATE OR REPLACE FUNCTION {T}.{q(ABAC_FN)}(v STRING) RETURNS STRING
   RETURN concat('*****', right(v, 1))"""):
-    man.add("function", f"{C}.{S}.{ABAC_FN}")
+    man.record_uc("function", f"{C}.{S}.{ABAC_FN}", w, replaced_now=True)
 run("tag_phone", f"ALTER TABLE {T}.patient_visits ALTER COLUMN phone SET TAGS ('{TAG}' = '{TAGV}')" if TAGV
     else f"ALTER TABLE {T}.patient_visits ALTER COLUMN phone SET TAGS ('{TAG}')")
 if run("abac_policy", f"""CREATE OR REPLACE POLICY {q(N["abac_policy"])} ON SCHEMA {T}
@@ -127,7 +129,7 @@ if run("abac_policy", f"""CREATE OR REPLACE POLICY {q(N["abac_policy"])} ON SCHE
   FOR TABLES
   MATCH COLUMNS {MATCH} AS c
   ON COLUMN c"""):
-    man.add("policy", f"{C}.{S}:{N['abac_policy']}")
+    man.record_uc("policy", f"{C}.{S}:{N['abac_policy']}", w, replaced_now=True)
 
 # COMMAND ----------
 # MAGIC %md ## 4 · ABAC for Singapore identifiers (Data Classification tags)
@@ -149,7 +151,7 @@ sg_ok = run("abac_sg_policy", f"""CREATE OR REPLACE POLICY {q(N["sg_policy"])} O
   MATCH COLUMNS {SG_MATCH} AS c
   ON COLUMN c""")
 if sg_ok:
-    man.add("policy", f"{C}.{S}:{N['sg_policy']}")
+    man.record_uc("policy", f"{C}.{S}:{N['sg_policy']}", w, replaced_now=True)
 else:  # older runtimes: one policy per tag key
     status["abac_sg_policy_combined"] = status["abac_sg_policy"]
     oks = []
@@ -159,14 +161,14 @@ else:  # older runtimes: one policy per tag key
               COMMENT 'GenAI governance lab: mask columns tagged {t}, except for PII readers'
               COLUMN MASK {T}.{q(ABAC_FN)} TO `account users` EXCEPT {qp(G_PII)}
               FOR TABLES MATCH COLUMNS has_tag('{t}') AS c ON COLUMN c"""):
-            man.add("policy", f"{C}.{S}:{pname}")
+            man.record_uc("policy", f"{C}.{S}:{pname}", w, replaced_now=True)
             oks.append(pname)
     status["abac_sg_policy"] = "ok" if len(oks) == len(SG_TAGS) else status["abac_sg_policy"]
 
 if run("sg_sim_table", f"""CREATE OR REPLACE TABLE {T}.sg_identifiers_simulated
     COMMENT 'SIMULATED classification: the lab set class.sg_nric on nric by hand because Data Classification is not available here. Synthetic data.'
     AS SELECT visit_id, nric FROM {T}.patient_visits WHERE visit_id <= 20"""):
-    man.add("table", f"{C}.{S}.sg_identifiers_simulated")
+    man.record_uc("table", f"{C}.{S}.sg_identifiers_simulated", w, replaced_now=True)
     if run("sg_tag_simulated", f"ALTER TABLE {T}.sg_identifiers_simulated ALTER COLUMN nric SET TAGS ('{SG_TAGS[0]}')"):
         man.add("tag_assignment", f"{C}.{S}.sg_identifiers_simulated.nric", {"tag": SG_TAGS[0], "simulated": True})
 
@@ -221,7 +223,7 @@ for k, v in legacy.items():
         status.setdefault(k, v)
 refresh_rows(spark, f"{T}.lab_setup_status", SETUP_STATUS_COLS,
              [(k, str(v)) for k, v in status.items()], SEALED)   # same table ID
-man.add("table", f"{C}.{S}.lab_setup_status")
+man.record_uc("table", f"{C}.{S}.lab_setup_status", w, replaced_now=False)   # refreshed in place, same ID
 for p, g in PERSONA_GROUP.items():
     run(f"select_setup_status_{p}", f"GRANT SELECT ON TABLE {T}.lab_setup_status TO {qp(g)}")
 display(spark.table(f"{T}.lab_setup_status"))

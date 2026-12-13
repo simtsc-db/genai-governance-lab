@@ -86,15 +86,20 @@ CALL_SITES = {
     "Runner._remove_acl_entry": ("ACL entry (remove)", "receipt; the live entry is still exactly the recorded one",
                                  ("self.acl_owner_check(rec)", "if mine != [want]:")),
     # bundle resources (uninstall)
-    "Runner._destroy_model_service": ("model service (+ its inference table queued)", "sealed inventory",
+    "Runner._destroy_model_service": ("model service", "sealed inventory (its inference table is not read from it)",
                                       ('self.require_sealed("model_services", rid, cp)',)),
     "Runner._destroy_dashboard": ("results dashboard (trash)", "sealed inventory + inside the deployment folder",
                                   ('self.require_sealed("dashboards", rid, cp)', "bundle_dashboard_check(")),
     "Runner._destroy_sql_warehouse": ("the lab's own SQL warehouse", "sealed inventory + the lab's name and tag",
                                       ('self.require_sealed("sql_warehouses", rid, cp)', "lab_warehouse_delete_check(")),
-    "Runner._destroy_runner_tables": ("runner tables, inference table", "sealed lab schema; step-log marker; store "
-                                      "creation record; inference table read from the proven service",
+    "Runner._destroy_runner_tables": ("runner tables (step log, identity store)", "sealed lab schema; step-log "
+                                      "marker; store creation record (IdentityStore.drop)",
                                       ('self.require_sealed("schemas", rid, cp)', 'get(KIND_PROP) != "steps"')),
+    "Runner._drop_inference_table": ("the model service's inference table", "recorded absent before the first run, "
+                                     "its UC table ID recorded when it appeared (sealed generation record, copied into "
+                                     "the checkpoint), live ID equal", ('proof.get("absent_before") is True',
+                                                                        "sealed_table_drop_decision(",
+                                                                        'if action != "drop" or not ok:')),
     "Runner._destroy_schema": ("lab schema (drop, never CASCADE)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
@@ -262,21 +267,84 @@ def test_g_tampered_state_naming_another_warehouse_deletes_nothing():
     assert "not in the sealed" in raises(lambda: r.own_job("99"), R.Unproven)
 
 
-def test_g_previous_version_seal_must_be_extended_with_confirmation():
+def test_g_previous_version_seal_is_never_extended_by_confirmation():
     doc = {"id": "dep-1", "seq": 3, "files": [{"local_path": "src/a.py", "is_notebook": False}]}
     res = {"jobs": {"lab_audit": "2"}, "schemas": {"lab": "cat.s"}, "dashboards": {"lab_results": "d1"}}
     live = R.inventory_from(doc, res)
     legacy = R.project_inventory(live, R.LEGACY_KINDS)                    # what the previous version sealed
-    assert "kinds" not in legacy and R.covered_kinds(legacy) == R.LEGACY_KINDS
+    assert "kinds" not in legacy and R.covered_kinds(legacy) == R.LEGACY_KINDS and R.is_legacy_seal(legacy)
     assert R.inventory_sha(legacy) == legacy["sha256"]                    # its checksum still verifies
     st, why = R.inventory_change(legacy, live)
-    assert st == "partial_seal" and "jobs" in why and "schemas" in why
+    assert st == "partial_seal" and "unproven until ./lab install redeploys" in why
     assert R.sealed_key("dashboards", "d1", res["dashboards"], legacy) == "lab_results"
     assert "doesn't cover jobs" in raises(lambda: R.sealed_key("jobs", "2", res["jobs"], legacy), R.Unproven)
-    # a real change on top of the old seal is still a redeploy / tamper, never silently extended
+    assert R.upgrade_unproven(res, legacy) == [("jobs", "lab_audit", "2"), ("schemas", "lab", "cat.s")]
+    assert R.upgrade_unproven(res, live) == [] and R.upgrade_unproven(res, None) == []
     other = R.inventory_from(doc, {**res, "dashboards": {"lab_results": "d9"}})
-    assert R.inventory_change(legacy, other)[0] == "tampered"
-    assert R.sealed_key("jobs", "2", res["jobs"], live) == "lab_audit"   # after the confirmed seal: proven
+    assert R.inventory_change(legacy, other)[0] == "tampered"            # a real change is never "an upgrade"
+    left = [("model_services", "lab_chat", "c.s.x"), ("jobs", "lab_audit", "2"), ("schemas", "lab", "c.s")]
+    assert R.without_unproven([("model_service", "c.s.x"), ("dashboard", "d1"), ("runner_tables", "c.s"),
+                               ("schema", "c.s"), ("job", "2"), ("bundle_folder", "/r")], left, None) == \
+        [("dashboard", "d1")]                                             # and the folder stays: its state is the record
+
+
+def _legacy_lab(substitute=True):
+    """A lab runner whose REAL seal is a previous-version one (dashboard only), and whose bundle state names, as
+    lab_chat, an unrelated service (substitute=True)."""
+    r, w, tables, fs, calls = make()
+    r.fs = fs
+    unseal_fixture(r)
+    r._dep.dashboards = {"lab_results": "d1"}
+    r.generation(r._dep, create=True)
+    legacy = R.project_inventory(fixture_inventory(r._dep), R.LEGACY_KINDS)
+    r.update_generation(r._dep, lambda rec: rec.__setitem__("bundle_inventory", legacy))
+    if substitute:
+        r._dep.model_services = {"lab_chat": "cat.lab_s.someone_elses_service"}
+    trashed, job_writes = [], []
+    w.lakeview = NS(get=lambda i: NS(lifecycle_state=NS(value="ACTIVE" if not trashed else "TRASHED"),
+                                     parent_path=ROOT[len("/Workspace"):] + "/resources"),
+                    trash=lambda i: trashed.append(i))
+    w.jobs.delete = w.jobs.update = w.jobs.run_now = lambda *a, **k: job_writes.append((a, k))
+    return r, w, calls, trashed, job_writes
+
+
+def test_g_legacy_seal_substituted_service_is_never_sealed_or_deleted():
+    r, w, calls, trashed, job_writes = _legacy_lab()
+    sha = "0" * 64
+    # 1. no confirmation can seal it: the reseal path of `run` refuses under a previous-version seal
+    assert "previous version" in raises(lambda: r.reseal_inventory(r._dep, "confirmed", confirmed_sha=sha), R.Unproven)
+    assert R.is_legacy_seal(r.generation_record(r._dep)["bundle_inventory"])       # nothing was sealed
+    # 2. run stops: every job is unproven
+    assert "previous version" in raises(lambda: r.own_job(r._dep.jobs["lab_audit"]), R.Unproven)
+    # 3. uninstall: removes only what the old seal proves (the dashboard), leaves the rest for manual review
+    msg = raises(lambda: r.teardown(apply=True), R.Unproven)
+    assert "left these for manual review" in msg and "someone_elses_service" in msg and "Redeploy to upgrade" in msg
+    assert trashed == ["d1"]                                                       # proven by the old seal
+    assert not [c for c in calls if c[0] in ("DELETE", "POST", "PUT", "PATCH")]   # service untouched, not read
+    assert not [c for c in calls if "someone_elses_service" in c[1]] and not job_writes
+    cps = [R.unseal(v, "cp") for k, v in r.fs.files.items() if "teardown-checkpoint" in k]
+    assert cps and all(not cp.get("complete") for cp in cps)                      # resumable, not complete
+    assert all(("bundle_folder", ROOT) not in [tuple(x) for x in cp["bundle_resources"]] for cp in cps)
+    assert all(any("someone_elses_service" in x for x in map(str, cp["left_for_manual_review"])) for cp in cps)
+    # 4. the plan lists them, proposes no seal and doesn't run the (unproven) teardown job
+    r2, *_ = _legacy_lab()
+    plan = r2.teardown(apply=False)
+    assert "someone_elses_service" in json.dumps(plan["left_for_manual_review"])
+    assert "proposed_inventory_sha" not in plan and "not run" in str(plan.get("lab_teardown"))
+    # 5. ./lab install's own verified deploy is the one way to extend the seal (by_install)
+    r3, *_ = _legacy_lab(substitute=False)
+    r3.proposed_inventory = lambda dep: {"state": "partial_seal", "detail": "", "live": fixture_inventory(dep),
+                                         "delta": [], "refused": [], "sha256": fixture_inventory(dep)["sha256"]}
+    import runner as _R
+    orig = _R.source_mismatches
+    _R.source_mismatches = lambda *a, **k: []
+    try:
+        r3.reseal_inventory(r3._dep, "./lab install", confirmed_sha=fixture_inventory(r3._dep)["sha256"],
+                            by_install=True)
+    finally:
+        _R.source_mismatches = orig
+    sealed = r3.generation_record(r3._dep)["bundle_inventory"]
+    assert not R.is_legacy_seal(sealed) and r3.require_sealed("model_services", "cat.lab_s.labtest_chat")
 
 
 def test_g_identities_and_files_need_this_runs_proof():
@@ -304,3 +372,335 @@ def test_g_call_site_table_is_complete():
     assert rows and all(res != "?" for _, _, res, _ in rows)
     assert len({r[0] for r in rows}) == len(rows)
     print("\n".join(f"{a} | {b} | {c} | {d}" for a, b, c, d in rows)) if os.environ.get("LAB_PRINT_SITES") else None
+
+
+# ---------------------------------------------------------------------------------------------- 3. inference table
+def _inference_lab():
+    r, w, tables, fs, calls = make()
+    r.generation(r._dep, create=True)
+    full = r.inference_table_full()
+    assert full == "cat.lab_s.labtest_chat_payload"
+    return r, tables, full
+
+
+def test_g_inference_table_dropped_only_with_its_recorded_id():
+    r, tables, full = _inference_lab()
+    r.record_inference_absence(r._dep)                                      # before any request: absent
+    rec = r.generation_record(r._dep)["inference_table"]
+    assert rec == {**rec, "table": full, "absent_before": True, "table_id": None}
+    r.seal_inference_table(r._dep)                                         # not there yet: nothing recorded
+    assert r.generation_record(r._dep)["inference_table"]["table_id"] is None
+    tables.t[full] = {"rows": [], "props": {}, "id": "inf-1", "owner": "someone"}
+    r.seal_inference_table(r._dep)                                         # appears: its ID is recorded, once
+    tables.t[full]["id"] = "inf-2"
+    r.seal_inference_table(r._dep)
+    assert r.generation_record(r._dep)["inference_table"]["table_id"] == "inf-1"   # never overwritten
+    cp = {"deployment": r._dep.as_dict(), "inference_table": r.generation_record(r._dep)["inference_table"]}
+    # replaced since (another ID now): kept, manual review, nothing dropped
+    assert "kept for manual review" in raises(lambda: r._drop_inference_table(cp)) and full in tables.t
+    tables.t[full]["id"] = "inf-1"
+    r._drop_inference_table(cp)                                            # exact ID: dropped
+    assert full not in tables.t
+    r._drop_inference_table(cp)                                            # already gone: fine
+
+
+def test_g_inference_table_that_existed_before_or_has_no_record_is_kept():
+    r, tables, full = _inference_lab()
+    tables.t[full] = {"rows": [], "props": {}, "id": "foreign", "owner": "someone"}
+    r.record_inference_absence(r._dep)                                      # it existed before the first run
+    r.seal_inference_table(r._dep)
+    rec = r.generation_record(r._dep)["inference_table"]
+    assert rec["absent_before"] is False and rec["table_id"] is None
+    for cp in ({"inference_table": rec}, {"inference_table": None}, {}):  # existed before / earlier version / none
+        cp["deployment"] = r._dep.as_dict()
+        assert "kept for manual review" in raises(lambda: r._drop_inference_table(cp)) and full in tables.t
+    # and the model service step no longer queues anything from the service's live configuration
+    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
+    body = src.split("    def _destroy_model_service(", 1)[1].split("\n    def ", 1)[0]
+    assert "inference_tables" not in body and "table_name_prefix" not in body
+
+
+# ---------------------------------------------------------------------------------------------- 2. manifest UC IDs
+class _ManifestSpark:
+    """Just enough Spark for checks.Manifest: one lab_manifest table in memory."""
+
+    def __init__(self):
+        self.rows = []
+
+    def sql(self, stmt, args=None):
+        a = args or {}
+        s = " ".join(stmt.split())
+        if s.startswith("CREATE TABLE IF NOT EXISTS"):
+            return None
+        if s.startswith("SELECT 1"):
+            n = sum(1 for r in self.rows if r["kind"] == a["k"] and r["object_id"] == a["o"])
+            return NS(count=lambda: n)
+        if s.startswith("INSERT"):
+            self.rows.append({"kind": a["k"], "object_id": a["o"], "detail": a["d"], "created_by": a["s"],
+                              "run_id": a["r"]})
+        elif s.startswith("UPDATE"):
+            for r in self.rows:
+                if r["kind"] == a["k"] and r["object_id"] == a["o"]:
+                    r["detail"] = a["d"]
+        elif s.startswith("DELETE"):
+            self.rows = [r for r in self.rows if not (r["kind"] == a["k"] and r["object_id"] == a["o"])]
+        return None
+
+    def table(self, name):
+        return NS(collect=lambda: [NS(asDict=lambda r=r: dict(r)) for r in self.rows])
+
+
+def _uc(ids: dict):
+    """w with tables / functions / policies .get returning the IDs in `ids` ({object: id}); absent: NotFound."""
+    from test_runner import NotFound
+
+    def get(key, field):
+        if key not in ids:
+            raise NotFound(f"{key} does not exist")
+        return NS(**{field: ids[key]})
+    return NS(tables=NS(get=lambda full: get(full, "table_id")),
+              functions=NS(get=lambda full: get(full, "function_id")),
+              policies=NS(get_policy=lambda t, sch, p: get(f"{sch}:{p}", "id")))
+
+
+def test_g_manifest_records_the_uc_id_at_creation():
+    import checks as C
+    spark, ids = _ManifestSpark(), {"c.s.t": "t1", "c.s.f": "f1", "c.s:pol": "p1"}
+    man = C.Manifest(spark, "c", "s", "setup", "run-1")
+    w = _uc(ids)
+    assert man.record_uc("table", "c.s.t", w, replaced_now=False) == "t1"
+    man.record_uc("function", "c.s.f", w, replaced_now=True)
+    man.record_uc("policy", "c.s:pol", w, replaced_now=True)
+    det = {r["object_id"]: C.manifest_detail(r["detail"])["uc_id"] for r in spark.rows}
+    assert det == {"c.s.t": "t1", "c.s.f": "f1", "c.s:pol": "p1"}
+    ids["c.s.t"] = "t2"                                        # replaced by someone else; this run used IF NOT EXISTS
+    man.record_uc("table", "c.s.t", w, replaced_now=False)
+    assert C.manifest_detail(spark.rows[0]["detail"])["uc_id"] == "t1"       # the record is never moved to it
+    man.record_uc("table", "c.s.t", w, replaced_now=True)                    # this run's CREATE OR REPLACE: moved
+    assert C.manifest_detail(spark.rows[0]["detail"])["uc_id"] == "t2"
+    spark.rows.append({"kind": "table", "object_id": "c.s.old", "detail": "{}", "created_by": "x", "run_id": "0"})
+    ids["c.s.old"] = "o1"
+    man.record_uc("table", "c.s.old", w, replaced_now=False)                 # an older row without ID stays without
+    assert "uc_id" not in C.manifest_detail(spark.rows[-1]["detail"])
+    del ids["c.s.f"]
+    assert "isn't visible" in raises(lambda: man.record_uc("function", "c.s.f", w, True), RuntimeError)
+
+
+def test_g_uc_drop_decision():
+    import checks as C
+    d = json.dumps({"uc_id": "t1"})
+    assert C.uc_drop_decision(d, "t1")[0] == "drop"
+    assert C.uc_drop_decision(d, None)[0] == "gone"
+    assert C.uc_drop_decision(d, "t2") == ("manual", "replaced since the lab recorded it (ID t1, now t2): not dropped, "
+                                                     "manual review")
+    assert "older setup" in C.uc_drop_decision("{}", "t1")[1] and C.uc_drop_decision("not json", "t1")[0] == "manual"
+    assert C.uc_object_id(_uc({}), "table", "c.s.gone") is None
+    assert C.uc_object_id(_uc({"c.s:p": "p9"}), "policy", "c.s:p") == "p9"
+
+
+def _notebook_function(nb: str, fn: str, env: dict):
+    """Run one top-level function of a job notebook (its exact source) in `env`."""
+    src = open(os.path.join(REPO, "src", "notebooks", nb)).read()
+    node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == fn)
+    exec(compile(ast.get_source_segment(src, node), nb, "exec"), env)
+    return env[fn]
+
+
+def test_g_teardown_notebook_drops_only_objects_with_their_recorded_id():
+    import checks as C
+    ids = {"c.s.t": "t1", "c.s.f": "f1", "c.s:pol": "p1"}
+    steps, kept = [], []
+    env = {"w": _uc(ids), "uc_object_id": C.uc_object_id, "uc_drop_decision": C.uc_drop_decision,
+           "first_line": C.first_line, "kept_uc": kept, "step": lambda what, fn: steps.append(what)}
+    drop_owned = _notebook_function("99_teardown.py", "drop_owned", env)
+    row = lambda oid, uc: {"object_id": oid, "detail": json.dumps({"uc_id": uc} if uc else {})}
+    drop_owned("table", row("c.s.t", "t1"), lambda: None)               # normal path: removed
+    drop_owned("function", row("c.s.f", "f1"), lambda: None)
+    drop_owned("policy", row("c.s:pol", "p1"), lambda: None)
+    assert len(steps) == 3 and not kept
+    steps.clear()
+    ids.update({"c.s.t": "t2", "c.s.f": "f2", "c.s:pol": "p2"})         # replaced since the manifest recorded them
+    for kind, oid, uc in (("table", "c.s.t", "t1"), ("function", "c.s.f", "f1"), ("policy", "c.s:pol", "p1")):
+        drop_owned(kind, row(oid, uc), lambda: None)
+    drop_owned("table", row("c.s.t", None), lambda: None)               # an older setup's row without an ID
+    assert not steps and len(kept) == 4 and all("not dropped" in k for k in kept)
+    kept.clear()
+    del ids["c.s.t"]
+    drop_owned("table", row("c.s.t", "t1"), lambda: None)               # already gone: nothing, nothing kept
+    assert not steps and not kept
+    # the notebook keeps the manifest and fails (resumable) when anything was kept; its drops all go through drop_owned
+    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
+    assert src.index("if not DRY and kept_uc:") < src.index('drop_owned("table", man_row')
+    for stmt in ("DROP POLICY", "DROP FUNCTION", "DROP TABLE {q(c)}.{q(s_)}.{q(tb)}", "DROP TABLE {MAN}"):
+        line = next(ln for ln in src.splitlines() if stmt in ln and not ln.lstrip().startswith("#"))
+        assert "drop_owned(" in line, line
+
+
+def test_g_teardown_notebook_index_and_experiment_need_creation_proof():
+    import checks as C
+    from test_runner import NotFound
+    live = {"idx": NS(endpoint_name="ep", delta_sync_index_spec=NS(source_table="c.s.notes"))}
+    w = NS(vector_search_indexes=NS(get_index=lambda n: live[n] if n in live else (_ for _ in ()).throw(NotFound(n))),
+           experiments=NS(get_experiment=lambda i: NS(experiment=NS(name="/Users/u/lab_exp"))))
+    env = {"w": w, "json": json, "has_proof": C.has_proof, "is_not_found": C.is_not_found, "first_line": C.first_line}
+    vs_owned = _notebook_function("99_teardown.py", "vs_index_owned", env)
+    exp_owned = _notebook_function("99_teardown.py", "experiment_owned", env)
+    proof = {"confirmed_absent_before": True}
+    ok_row = {"object_id": "idx", "detail": json.dumps({**proof, "endpoint": "ep", "source_table": "c.s.notes"})}
+    assert vs_owned(ok_row) is None
+    for d in ({"endpoint": "ep", "source_table": "c.s.notes"},                     # an older setup / adopted
+              {**proof, "endpoint": "other", "source_table": "c.s.notes"}):         # moved to another endpoint
+        assert vs_owned({"object_id": "idx", "detail": json.dumps(d)}) not in (None, "gone")
+    assert vs_owned({"object_id": "nope", "detail": ok_row["detail"]}) == "gone"
+    assert exp_owned({"object_id": "1", "detail": json.dumps({**proof, "path": "/Users/u/lab_exp"})}) is None
+    assert exp_owned({"object_id": "1", "detail": json.dumps({"path": "/Users/u/lab_exp", "adopted_from": "x"})})
+    assert exp_owned({"object_id": "1", "detail": json.dumps({**proof, "path": "/Users/u/other"})})
+
+
+# ---------------------------------------------------------------------------------------------- notebook call sites
+NB_SQL = re.compile(r"^\s*(DROP|REVOKE|DELETE|TRUNCATE|ALTER\b[\s\S]*?\b(SET|UNSET|DROP)\b)", re.I)
+NB_SDK = {"delete", "trash", "delete_index", "delete_tag_policy", "trash_space", "delete_experiment", "delete_endpoint"}
+# helpers that carry the proof themselves (their bodies are checked below): a call inside them is guarded
+NB_GUARDS = {"drop_owned": ("99_teardown.py", "uc_drop_decision(", "step("),
+             "attempt": ("30_persona_probe.py", "create()", "delete()"),
+             "guarded_sql_write": ("src/lib/checks.py", "verify_sealed_table_id(", "spark.sql(")}
+# every other destructive / modifying notebook call: (file, text on its line) -> (proof, tokens checked within the
+# 40 lines before it, up to the end of its statement)
+NOTEBOOK_SITES = {
+    ("10_uc_policies.py", "ALTER COLUMN nric SET MASK"): ("the lab's sandbox table, (re)created in this suite; its "
+                                                         "mask function created just above", ("MASK_FN",)),
+    ("10_uc_policies.py", "ALTER COLUMN patient_name SET MASK"): ("as above", ("MASK_FN",)),
+    ("10_uc_policies.py", "SET ROW FILTER"): ("the lab's sandbox table; its filter function created just above",
+                                              ("FILTER_FN",)),
+    ("10_uc_policies.py", "sg_identifiers_simulated ALTER COLUMN nric SET TAGS"): (
+        "the simulated table this run just created (CREATE OR REPLACE)", ('run("sg_sim_table"',)),
+    ("10_uc_policies.py", "DELETE FROM {T}.lab_manifest WHERE kind = 'catalog_grant'"): (
+        "its own manifest: only adopted (unproven) claims, never an object", ("adopted_from",)),
+    ("10_uc_policies.py", "REVOKE SELECT, MODIFY ON TABLE {T}.test_results"): (
+        "least privilege on the lab's own results table, for the lab's persona groups only", ("PERSONA_GROUP",)),
+    ("10_uc_policies.py", "REVOKE MODIFY ON TABLE {T}.test_results_{other}"): ("as above", ("PERSONA_GROUP",)),
+    ("10_uc_policies.py", "REVOKE MODIFY ON TABLE {T}.probe_log_{other}"): ("as above", ("PERSONA_GROUP",)),
+    ("15_masked_notes.py", "REVOKE SELECT ON TABLE {T}.clinical_notes_masked"): (
+        "the lab's own masked table: SELECT of the groups the lab grants, when validation failed",
+        ("elif spark.catalog.tableExists",)),
+    ("15_masked_notes.py", "DROP TABLE {CAND}"): ("this run's candidate, only while its UC ID is the one recorded "
+                                                  "at its creation", ("== CAND_ID",)),
+    ("16_genie_agent.py", 'w.permissions.update("genie", space_id'): (
+        "CAN RUN for the lab groups on the space this run created, or a recorded space with creation provenance "
+        "(genie_space_owned)", ("genie_space_owned(",)),
+    ("17_genai_setup.py", "DELETE FROM {T}.lab_manifest WHERE kind = 'acl_entry'"): (
+        "its own manifest: only adopted (unproven) claims", ("adopted_from",)),
+    ("17_genai_setup.py", "ALTER TABLE {T}.clinical_notes_masked SET TBLPROPERTIES"): (
+        "the lab's validated masked table (UC ID in the manifest)", ("clinical_notes_masked",)),
+    ("17_genai_setup.py", 'w.permissions.update("vector-search-endpoints"'): (
+        "only entries absent before, each recorded with before/after proof (add_acl_entries)", ("add_acl_entries(",)),
+    ("99_teardown.py", "w.genie.trash_space"): ("creation-proof row + lab title/description (genie_space_owned)",
+                                                ("genie_space_owned(",)),
+    ("99_teardown.py", "w.vector_search_indexes.delete_index"): (
+        "creation-proof row + the recorded endpoint and source table", ("vs_index_owned(it)",)),
+    ("99_teardown.py", "w.experiments.delete_experiment"): ("creation-proof row + the recorded path (immutable ID)",
+                                                            ("experiment_owned(it)",)),
+    ("99_teardown.py", 'api("DELETE", f"/api/2.0/serving-endpoints/{n}"'): (
+        "a persona probe object: probe name pattern, logged by the probe, verified 404 after", ("PROBE_RE.fullmatch(nm)",)),
+    ("99_teardown.py", 'api("PATCH", f"{UC}/permissions/connection/{c}"'): (
+        "a connection grant recorded with before/after proof", ("if not proven(it):",)),
+    ("99_teardown.py", 'api("DELETE", f"{UC}/connections/{i}")'): ("a connection with creation proof",
+                                                                    ("if not proven(it):",)),
+    ("99_teardown.py", "w.permissions.set(obj_type, obj_id, access_control_list=keep)"): (
+        "exactly the recorded (group, level) entries; every other direct entry is kept", ("Remove exactly the recorded",)),
+    ("99_teardown.py", "REVOKE USE CATALOG ON CATALOG"): ("a catalog grant recorded with before/after proof",
+                                                          ("if proven(x)",)),
+    ("99_teardown.py", "w.tag_policies.delete_tag_policy"): ("a governed tag with creation proof, only when enabled",
+                                                             ('if not has_proof(it.get("detail")):',)),
+    ("99_teardown.py", "DROP TABLE {'.'.join(q(x) for x in table.split('.'))}"): (
+        "protected results tables: exact sealed UC table ID (drop_sealed_tables)", ("protected_table_decisions(",)),
+}
+
+
+def _nb_lit(n):
+    if isinstance(n, ast.Constant) and isinstance(n.value, str):
+        return n.value
+    if isinstance(n, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in n.values)
+    return None
+
+
+def notebook_sites(path: str) -> list:
+    """[(line, call, guarded-by)] of every destructive / modifying call in a job notebook: SQL it executes (spark.sql,
+    run, guarded_sql_write), SDK deletes / trashes / ACL changes, REST DELETE / PATCH / PUT."""
+    tree = ast.parse(open(path).read())
+    out = []
+
+    def visit(node, guard):
+        for ch in ast.iter_child_nodes(node):
+            g = guard
+            if isinstance(ch, ast.Call) and isinstance(ch.func, ast.Name) and ch.func.id in NB_GUARDS:
+                g = ch.func.id
+            if isinstance(ch, ast.Call):
+                f, k, sql = ch.func, None, None
+                if isinstance(f, ast.Attribute) and f.attr == "sql" and ast.unparse(f.value) == "spark" and ch.args:
+                    sql = ch.args[0]
+                elif isinstance(f, ast.Name) and f.id == "run" and len(ch.args) > 1:
+                    sql = ch.args[1]
+                elif isinstance(f, ast.Name) and f.id == "guarded_sql_write" and len(ch.args) > 2:
+                    sql = ch.args[2]
+                if sql is not None and _nb_lit(sql) and NB_SQL.match(_nb_lit(sql)):
+                    k = "SQL " + " ".join(_nb_lit(sql).split()[:2]).upper()
+                elif isinstance(f, ast.Attribute):
+                    r = ast.unparse(f.value)
+                    if (r == "w" or r.startswith("w.")) and (f.attr in NB_SDK or (r == "w.permissions" and
+                                                                                 f.attr in ("set", "update"))):
+                        k = f"SDK {r}.{f.attr}"
+                elif isinstance(f, ast.Name) and f.id == "api" and ch.args and _nb_lit(ch.args[0]) in ("DELETE", "PATCH",
+                                                                                                      "PUT"):
+                    k = f"API {_nb_lit(ch.args[0])}"
+                if k:
+                    out.append((ch.lineno, k, g or (f.id if isinstance(f, ast.Name) and f.id in NB_GUARDS else None)))
+            visit(ch, g)
+    visit(tree, None)
+    return out
+
+
+def test_g_every_notebook_change_is_guarded_or_documented():
+    import glob
+    used = set()
+    for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
+        nb = os.path.basename(path)
+        lines = open(path).read().splitlines()
+        for line, call, guard in notebook_sites(path):
+            if guard:
+                continue
+            text = lines[line - 1]
+            hits = [key for key in NOTEBOOK_SITES if key[0] == nb and key[1] in text]
+            assert len(hits) == 1, f"{nb}:{line} {call} is neither guarded nor documented ({text.strip()[:100]})"
+            used.add(hits[0])
+            window = "\n".join(lines[max(0, line - 41):line + 2])       # up to the statement's continuation
+            for tok in NOTEBOOK_SITES[hits[0]][1]:
+                assert tok in window, f"{nb}:{line}: proof {tok!r} not checked before {call}"
+    assert used == set(NOTEBOOK_SITES), f"documented notebook sites that no longer exist: {set(NOTEBOOK_SITES) - used}"
+    # the guard helpers carry their proof before the change
+    for fn, (where, proof, change) in NB_GUARDS.items():
+        path = os.path.join(REPO, where if "/" in where else os.path.join("src", "notebooks", where))
+        src = open(path).read()
+        body = src[src.index(f"def {fn}("):]
+        body = body[:body.index("\ndef ", 1)] if "\ndef " in body[1:] else body
+        assert proof in body and body.index(proof) < body.index(change), (fn, proof, change)
+    # the policy / function / table drops of the teardown are all inside drop_owned
+    td = [s for s in notebook_sites(os.path.join(REPO, "src", "notebooks", "99_teardown.py"))
+          if s[1].startswith(("SQL DROP POLICY", "SQL DROP FUNCTION", "SQL DROP TABLE"))]
+    assert sum(1 for _, _, g in td if g == "drop_owned") == 4 and len(td) == 5      # + the sealed-ID protected drop
+
+
+def notebook_site_table() -> list:
+    import glob
+    rows = []
+    for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
+        nb = os.path.basename(path)
+        lines = open(path).read().splitlines()
+        for line, call, guard in notebook_sites(path):
+            if guard:
+                rows.append((f"src/notebooks/{nb}:{line}", call, f"guarded by {guard}()"))
+                continue
+            key = next(k for k in NOTEBOOK_SITES if k[0] == nb and k[1] in lines[line - 1])
+            rows.append((f"src/notebooks/{nb}:{line}", call, NOTEBOOK_SITES[key][0]))
+    return rows

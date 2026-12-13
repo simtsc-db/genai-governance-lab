@@ -218,7 +218,9 @@ def test_r1_runner_tables_dropped_only_with_marker():
     assert "no runner marker" in raises(lambda: r._destroy("runner_tables", "cat.lab_s", {}, None))
     tables.t["cat.lab_s.lab_runner_steps"]["props"] = {R.KIND_PROP: "steps"}
     tables.t["cat.lab_s.labtest_chat_payload"] = {"rows": [], "props": {}, "id": "y", "owner": "someone"}
-    r._destroy("runner_tables", "cat.lab_s", {"inference_tables": ["cat.lab_s.labtest_chat_payload"]}, None)
+    cp = {"deployment": r._dep.as_dict(), "inference_table": {"table": "cat.lab_s.labtest_chat_payload",
+                                                              "absent_before": True, "table_id": "y"}}
+    r._destroy("runner_tables", "cat.lab_s", cp, None)              # the recorded ID matches: dropped
     assert not tables.t
 
 
@@ -743,7 +745,9 @@ def test_f2_teardown_notebook_uses_the_shared_rule_and_keeps_tables_on_failure()
     tail = src[src.index("RESULT_TABLES = "):]
     assert tail.index("if not DRY and failures") < tail.index("drop_tables(data_t)")
     assert tail.index("drop_tables(data_t)") < tail.index("drop_tables(staging_result_t)") \
-        < tail.index("latest_protected = protected_table_decisions") < tail.index("lab_manifest\", lambda")
+        < tail.index("latest_protected = protected_table_decisions") < tail.index('drop_owned("table", man_row')
+    # the manifest goes last, and only after every UC-ID-kept object stopped the teardown (kept_uc)
+    assert tail.index("if not DRY and kept_uc:") < tail.index('drop_owned("table", man_row')
     assert "drop_sealed_tables(protected_t, SEALED, w, drop)" in src
     assert tail.index("initial_manual") < tail.index("# MAGIC %md ## Workspace objects")
     assert 'failures.append({"step": f"read Genie space {sid}"' in src
