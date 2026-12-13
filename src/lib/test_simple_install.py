@@ -89,14 +89,16 @@ def test_si_old_scripts_and_overlays_are_gone():
               "scripts/teardown_identities.sh", "scripts/export_results.sh", ".lab.env.example",
               "local.example/targets.yml", "src/notebooks/00_run_lab.py", "resources/demo"):
         assert not os.path.exists(os.path.join(REPO, p)), p
-    assert os.access(os.path.join(REPO, "lab"), os.X_OK) and os.path.isfile(os.path.join(REPO, "RUN.py"))
+    assert os.access(os.path.join(REPO, "lab"), os.X_OK)
+    assert all(os.path.isfile(os.path.join(REPO, nb)) for nb in ("RUN.py", "UNINSTALL.py", "EVIDENCE.py"))
 
 
 # ---------------------------------------------------------------------------------------------- discovery
 def test_si_no_warehouse_discovery_remains():
     """The lab never picks compute: no automatic warehouse selection in the runner, CLI, RUN notebook or docs."""
     assert not hasattr(R, "pick_warehouse")
-    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "RUN.py", "databricks.yml", "README.md"] + \
+    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "src/lib/notebook_steps.py", "RUN.py", "UNINSTALL.py",
+             "EVIDENCE.py", "databricks.yml", "README.md"] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "docs", "*.md"))] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "resources", "**", "*.yml"), recursive=True)]
     for f in files:

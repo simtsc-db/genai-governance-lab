@@ -5,14 +5,22 @@
                   nothing.
   run             idempotent and resumable. audit target: preflight -> audit -> results. lab target: preflight ->
                   personas -> setup -> persona tests -> collect -> audit -> results, then one evidence run scheduled
-                  about 24 hours later. Finished steps are skipped; an unfinished suite is resumed. Asks for
-                  confirmation (shell prompt / notebook `confirm` widget) before it changes anything.
+                  about 24 hours later. Finished steps are skipped; an unfinished suite is resumed. Changes
+                  nothing unless confirmed: the shell prompt, or (RUN notebook) the preflight report shown by
+                  the preflight cell of the same notebook session (run(shown=...), bound to its checksum).
   results         the latest suite, MISSING / PENDING spelled out, MANUAL tests with their instruction, the dashboard
                   link.
   evidence        lab target: run the evidence job now for the latest finished suite (the fallback when its
                   scheduled run didn't happen).
   uninstall-plan  what uninstall would remove (changes nothing).
   uninstall       export -> everything the lab created, incl. personas, schedule, dashboard, jobs, schemas.
+                  Shell: plan, prompt, removal. UNINSTALL notebook: the plan cell, then the uninstall cell, which
+                  removes only after CONFIRM = True is set in it and only what that plan showed.
+
+Git folder: the notebooks (RUN, UNINSTALL, EVIDENCE; helpers in notebook_steps.py) have no target, catalog, prefix
+or warehouse setting: detect_deployments() reads them from this bundle's deployment(s) by the current user
+(/Workspace/Users/<me>/.bundle/genai-governance-lab/<target>: the bundle state plus the deployed audit job) and
+git_folder_mismatches() cross-checks them against the Git folder's databricks.yml.
 
 Two bundle targets, each with a fixed suite (no mode setting): `audit` (read-only checks, results schema, one job)
 and `lab` (sandbox + personas + every test). Settings: catalog, prefix, the SQL warehouse (the required bundle variable
@@ -103,10 +111,11 @@ GEN_RE = re.compile(r"^gen-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 WAREHOUSE_ROLES = ("clinicians", "pii_readers", "outsiders")   # persona groups that get CAN_USE on the warehouse
 EVIDENCE_DELAY_H = 24                              # audit logs and gateway usage arrive within about a day
 
-# (key, default, label): the notebook widgets and the shell settings. No default points at a specific workspace,
-# catalog, warehouse or identity. The two manual_* keys are an optional fallback for pre-provisioned personas. There is
-# no warehouse widget: the warehouse is the deployment's (bundle variable warehouse_id, set before Deploy).
-WIDGETS = [
+# (key, default, label): the settings parse_config validates (shell: saved by ./lab install and the command line; Git
+# folder: inferred from the deployment, see detect_deployments). No default points at a specific workspace, catalog,
+# warehouse or identity. The two manual_* keys are an optional fallback for pre-provisioned personas. warehouse_id is
+# not listed: it is always the deployment's (bundle variable warehouse_id, set before Deploy).
+SETTING_KEYS = [
     ("action", "preflight", "action"),
     ("target", "lab", "target (the one you deployed)"),
     ("catalog", "", "catalog"),
@@ -221,7 +230,7 @@ def _fail(msg):
 
 def parse_config(raw: dict) -> Config:
     """Validate every setting; raises ConfigError listing every problem at once."""
-    g = {k: str(raw.get(k, d) if raw.get(k) is not None else d).strip() for k, d, _ in WIDGETS}
+    g = {k: str(raw.get(k, d) if raw.get(k) is not None else d).strip() for k, d, _ in SETTING_KEYS}
     g["warehouse_id"] = str(raw.get("warehouse_id") or "").strip()      # shell only (saved by ./lab install)
     errors, out = [], {}
 
@@ -421,6 +430,232 @@ def persona_jobs(w, dep: Deployment) -> dict:
             raise Stop(f"job {jid} (lab_persona_{p}) probes persona {bp.get('persona')!r}, not {p!r}")
         out[p] = int(jid)
     return out
+
+
+# --------------------------------------------------------------------------------------------
+# Git folder: the deployment the notebooks run against (no target / catalog / prefix / warehouse setting)
+# --------------------------------------------------------------------------------------------
+BUNDLE_NAME = "genai-governance-lab"               # databricks.yml bundle.name
+NO_CHOICE = "none"                                 # the ambiguous-target dropdown's default: nothing chosen yet
+
+
+class Ambiguous(Stop):
+    """Both targets are deployed: the notebook asks which one (the only case with a target widget)."""
+
+
+def bundle_root(user: str, target: str) -> str:
+    """Where Deploy (and `databricks bundle deploy`) puts a target of this bundle for `user`: the default root_path
+    ~/.bundle/<bundle name>/<target> (databricks.yml sets no workspace.root_path)."""
+    if target not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+    if not user or "/" in user:
+        raise Stop(f"can't place the bundle folder of user {user!r}")
+    return f"/Workspace/Users/{user}/.bundle/{BUNDLE_NAME}/{target}"
+
+
+@dataclass(frozen=True)
+class Found:
+    """One deployment of this bundle by the current user, as its bundle state and deployed audit job record it."""
+    target: str
+    root: str
+    catalog: str = ""
+    prefix: str = ""
+    warehouse_id: str = ""        # the deployed lab_audit job's warehouse_id (the bundle variable)
+    own_warehouse: str = ""       # the lab's own warehouse (choice B) in the bundle state, else ""
+    source_root: str | None = None
+    problem: str = ""             # why this deployment can't be used as it is ("" = consistent)
+
+    def summary(self) -> str:
+        return (f"target {self.target}, catalog {self.catalog}, prefix {self.prefix}, SQL warehouse "
+                f"{self.warehouse_id or '(unknown)'}" + (" (the lab's own)" if self.own_warehouse and
+                                                          self.own_warehouse == self.warehouse_id else ""))
+
+
+def found_from_state(target: str, root: str, state: dict, audit_job) -> Found:
+    """Pure: the settings a deployment was made with, from its parsed bundle state (parse_bundle_state) and the
+    settings of its deployed lab_audit job (None: the job is gone or not readable). The lab schema's name in the
+    state gives catalog and prefix (<catalog>.<prefix>_genai_<target>); the job's own parameters must agree."""
+    def bad(why, **kw):
+        return Found(target=target, root=root, problem=why, **kw)
+    full = str((state.get("schemas") or {}).get("lab") or "")
+    cat, _, sch = full.partition(".")
+    suffix = f"_genai_{target}"
+    if not cat or not sch.endswith(suffix):
+        return bad(f"its bundle state has no lab schema <catalog>.<prefix>{suffix} (found {full or 'none'})")
+    pfx = sch[:-len(suffix)]
+    try:
+        name(cat, "catalog")
+        prefix_ok(pfx, "prefix")
+    except ValueError as e:
+        return bad(f"its lab schema {full!r} is not one this lab deploys ({e})")
+    own = str((state.get("sql_warehouses") or {}).get("lab_warehouse") or "")
+    base = dict(catalog=cat, prefix=pfx, own_warehouse=own)
+    if not (state.get("jobs") or {}).get("lab_audit"):
+        return bad("its bundle state has no lab_audit job", **base)
+    if audit_job is None:
+        return bad(f"its audit job {state['jobs']['lab_audit']} is gone or not readable (a partly removed "
+                   "deployment?)", **base)
+    st = getattr(audit_job, "settings", None)
+    tasks = getattr(st, "tasks", None) or []
+    task = next((t for t in tasks if getattr(t, "task_key", "") == "settings"), tasks[0] if tasks else None)
+    nb = getattr(task, "notebook_task", None)
+    bp = (getattr(nb, "base_parameters", None) or {}) if nb else {}
+    wh = next((str(getattr(x, "default", "") or "") for x in (getattr(st, "parameters", None) or [])
+               if getattr(x, "name", "") == "warehouse_id"), "")
+    base["source_root"] = source_root_of(getattr(nb, "notebook_path", None) if nb else None)
+    if bp.get("catalog") != cat or bp.get("schema") != sch:
+        return bad(f"its audit job runs for {bp.get('catalog')}.{bp.get('schema')}, the bundle state says {full}",
+                   warehouse_id=wh, **base)
+    if suite_mode_of(bp.get("mode")) != MODE_OF[target]:
+        return bad(f"its audit job runs the {bp.get('mode')} suite, not the {target} target's", warehouse_id=wh, **base)
+    if not wh:
+        return bad("its audit job has no warehouse_id (deployed without a SQL warehouse choice)", **base)
+    try:
+        name(wh, "warehouse_id")
+    except ValueError as e:
+        return bad(f"its warehouse_id is invalid ({e})", **base)
+    return Found(target=target, root=root, warehouse_id=wh, **base)
+
+
+def detect_deployments(user: str, read_optional, get_job) -> list:
+    """[Found] for every target of this bundle that `user` deployed: read_optional(path) -> text | None (None only
+    for a proven absence); get_job(job_id) -> the job, or None if it is gone. A target folder without bundle state
+    is not a deployment (an uninstalled one leaves at most the empty parent folder)."""
+    out = []
+    for t in TARGETS:
+        root = bundle_root(user, t)
+        res = read_optional(f"{root}/state/resources.json")
+        tf = None if res is not None else read_optional(f"{root}/state/terraform.tfstate")
+        if res is None and tf is None:
+            continue
+        try:
+            st = parse_bundle_state(json.loads(res) if res is not None else None,
+                                    json.loads(tf) if tf is not None else None)
+        except (TypeError, ValueError, AttributeError):
+            out.append(Found(target=t, root=root, problem="its bundle state is not valid JSON"))
+            continue
+        jid = (st.get("jobs") or {}).get("lab_audit")
+        out.append(found_from_state(t, root, st, get_job(jid) if jid else None))
+    return out
+
+
+def choose_deployment(found: list, choice: str = "", allow_partial: bool = False) -> Found:
+    """Pure: the deployment the notebook uses. None -> NoDeployment ('Deploy first'). One -> it. Both targets ->
+    Ambiguous until `choice` names one. A deployment with a problem stops (allow_partial: the UNINSTALL notebook may
+    still remove a partly removed one whose catalog and prefix are known)."""
+    if not found:
+        raise NoDeployment("No deployment of this lab found for you. Deploy first: in this Git folder set catalog / "
+                           "prefix and the SQL warehouse choice in databricks.yml, then Deploy (target audit or lab; "
+                           "docs/workspace-setup.md). Then run this notebook again.")
+    choice = "" if choice in ("", NO_CHOICE) else choice
+    if choice and choice not in TARGETS:
+        raise Stop(f"target {choice!r}: audit or lab")
+    if len(found) > 1 and not choice:
+        raise Ambiguous("Both targets are deployed (" + "; ".join(f.summary() for f in found) + "). Choose one in "
+                        "the 'target' widget at the top of this notebook, then run the notebook again.")
+    pick = [f for f in found if f.target == choice] if choice else found
+    if not pick:
+        raise Stop(f"target {choice} is not deployed; deployed: {', '.join(f.target for f in found)}")
+    f = pick[0]
+    if f.problem and not (allow_partial and f.catalog and f.prefix):
+        raise Stop(f"the {f.target} deployment at {f.root} can't be used: {f.problem}. Deploy it again from this Git "
+                   "folder (or remove it with the UNINSTALL notebook).")
+    return f
+
+
+def git_folder_settings(source_dir: str, target: str) -> dict:
+    """What the Git folder's databricks.yml (plus warehouse/existing.yml) says a Deploy of `target` uses:
+    {catalog, prefix, choice: 'existing' | 'created' | 'both' | None, existing_id}. Target-level variable overrides
+    win over the defaults, as in the bundle."""
+    import yaml
+
+    def load(rel):
+        try:
+            with open(os.path.join(source_dir, rel)) as f:
+                return yaml.safe_load(f) or {}
+        except (OSError, ValueError):
+            return {}
+    b = load("databricks.yml")
+    var = b.get("variables") or {}
+    tvar = (((b.get("targets") or {}).get(target) or {}).get("variables") or {})
+
+    def value(k, extra=None):
+        if k in tvar:
+            v = tvar[k]
+            return str((v.get("default") if isinstance(v, dict) else v) or "")
+        for src in (var, extra or {}):
+            v = src.get(k)
+            if isinstance(v, dict) and v.get("default") is not None:
+                return str(v["default"])
+        return ""
+    found = tracked_warehouse_choices(source_dir)
+    choice = "both" if len(found) > 1 else (found[0] if found else None)
+    existing = (load(WAREHOUSE_CHOICES["existing"]).get("variables") or {}) if choice == "existing" else {}
+    return {"catalog": value("catalog"), "prefix": value("prefix"), "choice": choice,
+            "existing_id": value("warehouse_id", existing) if choice == "existing" else ""}
+
+
+def git_folder_mismatches(f: Found, yml: dict) -> list:
+    """Pure: where the Git folder's databricks.yml and the deployment disagree ([] = they match)."""
+    out = []
+    for k in ("catalog", "prefix"):
+        if yml.get(k) != getattr(f, k):
+            out.append(f"{k}: databricks.yml says {yml.get(k) or '(empty)'!r}, the deployment has {getattr(f, k)!r}")
+    ch = yml.get("choice")
+    if ch is None:
+        out.append("SQL warehouse: databricks.yml enables no warehouse choice (uncomment one `- warehouse/...` "
+                   "include line)")
+    elif ch == "both":
+        out.append("SQL warehouse: databricks.yml enables both warehouse choices (keep exactly one)")
+    elif ch == "existing":
+        if f.own_warehouse:
+            out.append(f"SQL warehouse: databricks.yml chooses an existing warehouse ({yml.get('existing_id') or 'no '
+                       'ID set'}), the deployment uses the lab's own warehouse {f.own_warehouse}")
+        elif yml.get("existing_id") != f.warehouse_id:
+            out.append(f"SQL warehouse: warehouse/existing.yml says {yml.get('existing_id') or '(no ID)'!r}, the "
+                       f"deployment uses {f.warehouse_id!r}")
+    elif ch == "created" and not (f.own_warehouse and f.own_warehouse == f.warehouse_id):
+        out.append(f"SQL warehouse: databricks.yml chooses the lab's own warehouse (warehouse/lab_created.yml), the "
+                   f"deployment uses the existing warehouse {f.warehouse_id or '(none)'}")
+    return out
+
+
+def account_from_record(text: str | None) -> str:
+    """The account ID an earlier run bound its identity store to (runner/identity_store.json: a sealed record whose
+    binding starts with the account ID); '' if there is none or it doesn't verify."""
+    if not text:
+        return ""
+    try:
+        acc = str(unseal(text, "identity store record").get("binding") or "").split("|", 1)[0]
+    except Stop:
+        return ""
+    return acc if _ACCOUNT_RE.fullmatch(acc) else ""
+
+
+def account_from_rows(rows: list) -> str:
+    """The single account ID in system.access.workspaces_latest rows for this workspace ('' if not exactly one)."""
+    ids = {str(r.get("account_id") or "") for r in rows or []}
+    return ids.pop() if len(ids) == 1 and _ACCOUNT_RE.fullmatch(next(iter(ids))) else ""
+
+
+def infer_account_id(config_value: str, record_text: str | None, query_rows) -> tuple:
+    """(account ID, where it came from) or ('', why not), first match wins: the SDK configuration, the identity
+    store record of an earlier run of this deployment, the system table system.access.workspaces_latest
+    (query_rows() -> rows; any error = not available). Never guessed."""
+    v = str(config_value or "").strip()
+    if _ACCOUNT_RE.fullmatch(v):
+        return v, "the workspace client configuration"
+    v = account_from_record(record_text)
+    if v:
+        return v, "the identity store record of an earlier run"
+    try:
+        v = account_from_rows(query_rows())
+    except Exception as e:  # noqa: BLE001 - the system table is optional
+        return "", f"not in the client configuration or an earlier run; system.access.workspaces_latest: " \
+                   f"{first_line(e, 100)}"
+    if v:
+        return v, "system.access.workspaces_latest"
+    return "", "not in the client configuration, an earlier run or system.access.workspaces_latest"
 
 
 # --------------------------------------------------------------------------------------------
@@ -722,8 +957,8 @@ def manual_steps(cfg: Config, me: str, failed: str = "") -> str:
              "5. Workspace settings > Identity and access > Service principals: give each 'Workspace access' and "
              "'Databricks SQL access'",
              f"6. Each service principal > Permissions: grant 'Service principal: User' to {me} (needed to set run_as)",
-             "7. Run again with the two optional settings (RUN notebook widgets, or ./lab install lab --manual-app-ids "
-             "... --manual-groups ...)",
+             "7. Run again with the two optional settings (RUN notebook: the manual_* widgets, or ./lab install lab "
+             "--manual-app-ids ... --manual-groups ...)",
              "     manual_app_ids = <clinician app ID>,<pii_reader app ID>,<outsider app ID>",
              f"     manual_groups  = {gr['clinicians']},{gr['pii_readers']},{gr['all_facilities']},{gr['outsiders']}",
              "   Identities given this way are bound as 'provided' and never deleted by teardown. Receipts of identities",
@@ -1010,6 +1245,22 @@ ST_RUN = "will run"
 ST_SKIP = "will SKIP"
 ST_MANUAL = "manual step"
 ST_STOP = "STOP"
+
+
+def shown_digest(kind: str, rep: dict) -> dict:
+    """Pure: the parts of a shown report that must still hold when the next cell acts on it. preflight: the
+    deployment, every row's status and item (details such as a warehouse's RUNNING / STOPPED state may change), the
+    inventory state and the checksum a re-seal would seal, the resume point. uninstall plan: the deployment
+    generation, what it removes and the checksum it seals. evidence check: the suite, tables and personas."""
+    if kind == "preflight":
+        return {"root": rep.get("root"), "rows": [[r[0], r[1]] for r in rep.get("rows") or []],
+                "inventory": rep.get("inventory"), "sha": rep.get("proposed_inventory_sha"),
+                "resume": rep.get("resume"), "personas": rep.get("personas")}
+    if kind == "uninstall plan":
+        return {"generation": rep.get("generation"),
+                "bundle_resources": [list(x) for x in rep.get("bundle_resources") or []],
+                "sha": rep.get("proposed_inventory_sha")}
+    return {k: rep.get(k) for k in ("suite", "sealed_table_ids", "personas", "root")}
 
 
 def render_dicts(rows: list) -> str:
@@ -1721,6 +1972,7 @@ class Runner:
         self._resumed = False                            # teardown resumed from a home-folder checkpoint
         self._endpoints = None
         self._gen = {}                                   # deployment root -> generation ID (verified)
+        self._shown = {}                                 # token -> (kind, digest) of reports this runner showed
         self.names = lab_names(cfg.resource_prefix)
         self.T = f"{q(cfg.catalog)}.{q(cfg.schema)}"
 
@@ -2120,8 +2372,9 @@ class Runner:
             return None if is_not_found(e) else {"error": first_line(e, 160)}
 
     # ---- preflight ---------------------------------------------------------------------------
-    def preflight(self) -> dict:
-        """The table of what `run` would do. Reads only; never raises for a finding (STOP rows block `run`)."""
+    def preflight(self, echo: bool = True) -> dict:
+        """The table of what `run` would do. Reads only; never raises for a finding (STOP rows block `run`).
+        echo=False: one summary line instead of the table (run's re-check of a preflight shown earlier)."""
         cfg, rows = self.cfg, []
 
         def add(status, item, detail):
@@ -2250,8 +2503,14 @@ class Runner:
             "(docs/manual-steps.md): never block the run, listed again with the results")
         rep["rows"] = rows
         rep["blockers"] = [r for r in rows if r[0] == ST_STOP]
+        rep["root"] = dep.root if dep is not None else None
+        if not echo:
+            self.log(f"preflight re-checked ({cfg.target} target, {cfg.full_schema}): {len(rep['blockers'])} STOP "
+                     "rows")
+            return rep
         self.log(f"PREFLIGHT ({cfg.target} target, {cfg.full_schema}, prefix {cfg.prefix}): nothing changed\n"
                  + render_table(rows))
+        rep["token"] = self.issue_token("preflight", rep)
         if rep.get("inventory_delta"):
             self.log(f"Bundle inventory change, every entry ({len(rep['inventory_delta'])}); confirming run re-seals "
                      f"exactly inventory {rep['proposed_inventory_sha']}:")
@@ -2347,12 +2606,37 @@ class Runner:
         except OSError:
             return []
 
+    # ---- confirmation by a report shown earlier in the same session (the notebooks) --------------
+    def issue_token(self, kind: str, rep: dict) -> str:
+        """Register a report this runner just showed; the notebooks pass it back to the next cell as the
+        confirmation evidence (take_shown). Only this runner instance knows its tokens: a report from an earlier
+        session, another runner or a hand-made dict is never accepted."""
+        tok = uuid.uuid4().hex
+        self._shown[tok] = (kind, shown_digest(kind, rep))
+        return tok
+
+    def take_shown(self, kind: str, rep, fresh=None):
+        """Accept `rep` as confirmation only if this runner showed it (its token, single use) and the fresh report
+        (fresh() -> dict, called only for a valid token) still says the same (shown_digest). Else NotConfirmed /
+        Stop: nothing was changed."""
+        cell = {"preflight": "preflight", "uninstall plan": "plan", "evidence check": "check"}[kind]
+        tok = rep.get("token") if isinstance(rep, dict) else None
+        if not tok or tok not in self._shown or self._shown[tok][0] != kind:
+            raise NotConfirmed(f"no {kind} shown by this notebook session: run the {cell} cell (after the detect "
+                               "cell), review it, then this cell. Nothing was changed.")
+        want = self._shown.pop(tok)[1]
+        fresh = fresh() if fresh is not None else None
+        if fresh is not None and shown_digest(kind, fresh) != want:
+            raise Stop(f"what the {kind} showed has changed since (now: {json.dumps(shown_digest(kind, fresh))[:600]})"
+                       f": nothing was changed. Run the {cell} cell again and review it.")
+
     def require_confirmation(self, what: str):
-        """Nothing is changed unless the caller confirmed the preflight table (shell prompt / confirm widget)."""
+        """Nothing is changed unless the caller confirmed the preflight table (shell prompt; the notebooks confirm with
+        the report their earlier cell showed instead, see take_shown)."""
         ok = self.confirm(f"{what}: make the changes listed above?") if self.confirm else self.cfg.confirm
         if not ok:
             raise NotConfirmed(f"{what} not confirmed: nothing was changed. Review the table above, then confirm "
-                               "(shell: answer y; notebook: confirm=yes) and run again.")
+                               "(shell: answer y; notebook: run the preflight / plan cell, then the next cell) and run again.")
 
     # ---- personas ----------------------------------------------------------------------------
     def setup_personas(self) -> dict:
@@ -2786,14 +3070,25 @@ class Runner:
             raise Stop(f"{t} exists but wasn't created by this runner: not used")
         return resume_decision(self.tables.rows(t), run_plan(dep.mode), gen)
 
-    def run(self, resume_id: str = "") -> str:
-        """preflight -> confirm -> (lab: personas) -> suite steps -> (lab: evidence schedule) -> results."""
-        pf = self.preflight()
+    def run(self, resume_id: str = "", shown: dict | None = None) -> str:
+        """preflight -> confirm -> (lab: personas) -> suite steps -> (lab: evidence schedule) -> results.
+        shown (RUN notebook): the preflight report the preflight cell displayed in this session. It is the
+        confirmation: accepted only without STOP rows, only once, and only if a fresh preflight still says the same
+        (same deployment, inventory state and checksum, rows and resume point); any re-seal is bound to its checksum."""
+        if shown is not None:
+            if isinstance(shown, dict) and shown.get("blockers"):
+                raise Stop("the preflight shown above has STOP rows; nothing was changed. Fix them, then run the "
+                           "preflight cell again:\n  " + "\n  ".join(f"{i}: {d}" for _, i, d in shown["blockers"]))
+            self.take_shown("preflight", shown, fresh=lambda: self.preflight(echo=False))
+            pf = shown
+        else:
+            pf = self.preflight()
         if pf["blockers"]:
             raise Stop("preflight found blockers (STOP rows above); nothing was changed:\n  "
                        + "\n  ".join(f"{i}: {d}" for _, i, d in pf["blockers"]))
-        self.require_confirmation("run" + (f" (and re-seal bundle inventory {pf['proposed_inventory_sha']})"
-                                           if pf.get("inventory") in ("redeploy", "unsealed") else ""))
+        if shown is None:
+            self.require_confirmation("run" + (f" (and re-seal bundle inventory {pf['proposed_inventory_sha']})"
+                                               if pf.get("inventory") in ("redeploy", "unsealed") else ""))
         self.require_admin()
         dep = self.deployment()
         mode = dep.mode
@@ -3044,7 +3339,7 @@ class Runner:
         key = "lab_evidence"
         jid = dep.jobs.get(key)
         job_name = self.names["jobs"][key]
-        fallback = "tomorrow, run `./lab evidence` (RUN notebook: action=evidence) for this suite"
+        fallback = "tomorrow, run `./lab evidence` (Git folder: the EVIDENCE notebook) for this suite"
         if not jid:
             notes.append(f"{job_name} isn't deployed: O-01 … O-03 and G-04 stay PENDING")
             return
@@ -3120,9 +3415,9 @@ class Runner:
             return None
         return finished_suite(self.tables.rows(t), run_plan(dep.mode), gen)
 
-    def evidence(self) -> dict:
-        """Run <prefix>_evidence now for the latest finished suite, with that suite's persona application IDs and
-        the generation's sealed table IDs (the fallback when the scheduled run didn't happen)."""
+    def evidence_check(self, echo: bool = True) -> dict:
+        """What `evidence` would do now (changes nothing): {suite, job, sealed_table_ids, personas} plus, when shown
+        (echo), the token the EVIDENCE notebook's next cell passes back."""
         self.require_admin()
         dep = self.deployment()
         if dep.mode != "demo":
@@ -3133,12 +3428,26 @@ class Runner:
         if not suite:
             raise Stop("no finished suite in this deployment yet: run first")
         sealed = self.require_sealed_results_ids(dep)
-        self.log(f"EVIDENCE: run {self.names['jobs']['lab_evidence']} now for suite {suite} (writes only its own "
-                 "evidence results)")
-        self.require_confirmation("evidence")
-        r = self.run_job("lab_evidence", {"suite_run_id": new_suite_id(), "evidence_run_id": suite,
-                                          "persona_apps": ",".join(ident["apps"][p] for p in PERSONAS),
-                                          "sealed_table_ids": sealed})
+        rep = {"suite": suite, "job": self.names["jobs"]["lab_evidence"], "sealed_table_ids": sealed,
+               "personas": ",".join(ident["apps"][p] for p in PERSONAS), "root": dep.root}
+        if echo:
+            self.log(f"EVIDENCE: would run {rep['job']} now for suite {suite} (writes only its own evidence results)")
+            rep["token"] = self.issue_token("evidence check", rep)
+        return rep
+
+    def evidence(self, shown: dict | None = None) -> dict:
+        """Run <prefix>_evidence now for the latest finished suite, with that suite's persona application IDs and
+        the generation's sealed table IDs (the fallback when the scheduled run didn't happen). shown (EVIDENCE
+        notebook): the check its earlier cell displayed; it must still be the same suite and tables."""
+        dep = self.deployment()
+        if shown is not None:
+            self.take_shown("evidence check", shown, fresh=lambda: self.evidence_check(echo=False))
+            chk = shown
+        else:
+            chk = self.evidence_check()
+            self.require_confirmation("evidence")
+        r = self.run_job("lab_evidence", {"suite_run_id": new_suite_id(), "evidence_run_id": chk["suite"],
+                                          "persona_apps": chk["personas"], "sealed_table_ids": chk["sealed_table_ids"]})
         if r["state"] != "SUCCESS":
             raise Stop(f"{self.names['jobs']['lab_evidence']} ended {r['state']} ({r['url']})")
         return self.results(dep=dep)
@@ -3455,6 +3764,7 @@ class Runner:
             report["personas"] = ("identities with a creation receipt are deleted (exact match only); provided or "
                                   "lab-marked ones without a receipt are kept") if dep.mode == "demo" else "none"
             self.log("UNINSTALL PLAN (nothing changed):\n" + json.dumps(report, indent=1, default=str))
+            report["token"] = self.issue_token("uninstall plan", report)
             return report
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
@@ -3558,13 +3868,26 @@ class Runner:
         return {"export": cp["export"], "phases": phases, "lab_teardown": cp.get("lab_teardown"),
                 "identities_unresolved": cp.get("identities_unresolved", [])}
 
-    def uninstall(self) -> dict:
+    def uninstall(self, shown: dict | None = None) -> dict:
         """The plan first (changes nothing), then confirmation, then the removal. A deployment that never ran has
         no sealed inventory yet: the plan shows the initial one and its checksum, and the confirmed uninstall seals
-        exactly that one (else STOP) before anything is removed."""
-        plan = self.teardown(apply=False)
+        exactly that one (else STOP) before anything is removed. shown (UNINSTALL notebook, after CONFIRM = True):
+        the plan its plan cell displayed in this session; it is the confirmation, used once, and the removal stops
+        if the deployment's resources or its inventory checksum differ from what it showed."""
+        if shown is not None:
+            def fresh():
+                dep_, _, gen_ = self._teardown_context(apply=False)
+                return {"bundle_resources": self.bundle_resources(dep_, (self.generation_record(dep_) or {})
+                                                                  if gen_ else {}),
+                        "proposed_inventory_sha": self.proposed_inventory(dep_)["sha256"]
+                        if shown.get("proposed_inventory_sha") else None, "generation": gen_}
+            self.take_shown("uninstall plan", shown, fresh=fresh)
+            plan = shown
+        else:
+            plan = self.teardown(apply=False)
         sha = plan.get("proposed_inventory_sha")
-        self.require_confirmation("uninstall" + (f" (and seal bundle inventory {sha})" if sha else ""))
+        if shown is None:
+            self.require_confirmation("uninstall" + (f" (and seal bundle inventory {sha})" if sha else ""))
         if sha:
             dep = self.deployment()
             self.generation(dep, create=True)

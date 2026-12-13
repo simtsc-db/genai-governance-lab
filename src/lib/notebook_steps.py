@@ -1,0 +1,216 @@
+"""The cells of the Git-folder notebooks (RUN, UNINSTALL, EVIDENCE), on top of the same runner as ./lab (runner.py).
+
+No notebook has a target, catalog, prefix, warehouse, action or confirm setting:
+* detect()  reads them from this bundle's deployment(s) by the current user (runner.detect_deployments: the bundle
+            state and the deployed audit job under /Workspace/Users/<me>/.bundle/genai-governance-lab/<target>) and
+            cross-checks them against the Git folder's databricks.yml. None deployed: STOP (Deploy first). Both
+            targets deployed: the one widget `target` (default none) and STOP until a target is chosen. The lab
+            target's account ID is inferred (client configuration, an earlier run's identity store record,
+            system.access.workspaces_latest); only if that fails is there an `account_id` widget.
+* RUN       detect -> preflight -> run -> results. `run` acts only on the preflight report the preflight cell of
+            this notebook session showed (no STOP rows, single use, re-checked unchanged; a re-seal is bound to its
+            checksum), so Run all does the normal thing and nothing else.
+* UNINSTALL detect -> plan -> uninstall: the uninstall cell removes only after CONFIRM = True is set in that cell,
+            and only what the plan cell showed; otherwise it prints the plan again and removes nothing.
+* EVIDENCE  (lab target, the next day) detect -> check -> evidence.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+from checks import first_line, is_not_found
+from runner import (NO_CHOICE, TARGETS, Ambiguous, NotConfirmed, Runner, Stop, choose_deployment,  # noqa: F401
+                    detect_deployments, git_folder_mismatches, git_folder_settings, infer_account_id,
+                    parse_config)
+
+PURPOSES = {"run": "run", "uninstall": "uninstall", "evidence": "evidence"}     # notebook -> runner action
+# The only widgets a notebook may create: `target` only when both targets are deployed, `account_id` only for the lab
+# target when the account ID can't be inferred, the two optional manual_* settings only for the lab target.
+TARGET_WIDGET, ACCOUNT_WIDGET, MANUAL_WIDGETS = "target", "account_id", ("manual_app_ids", "manual_groups")
+ACCOUNT_HELP = "the Account console: your profile menu, top right, shows the account ID"
+ACCOUNT_SQL = ("SELECT DISTINCT account_id FROM system.access.workspaces_latest "
+               "WHERE CAST(workspace_id AS STRING) = :ws")
+
+
+class StepStop(RuntimeError):
+    """How a notebook cell stops: one clear message, no runner traceback."""
+
+
+def _cell(fn):
+    def wrapped(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except Stop as e:            # NotConfirmed, NoDeployment, Ambiguous are Stops too
+            raise StepStop(f"STOP: {e}") from None
+    wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
+    return wrapped
+
+
+def read_optional(w, path: str) -> str | None:
+    """A workspace file's text, None only for a structured not-found (Workspace API, not the FUSE mount)."""
+    from databricks.sdk.service.workspace import ExportFormat
+    try:
+        with w.workspace.download(path, format=ExportFormat.AUTO) as f:
+            return f.read().decode("utf-8")
+    except Exception as e:  # noqa: BLE001
+        if is_not_found(e):
+            return None
+        raise Stop(f"{path} not readable ({first_line(e, 150)}): the deployment can't be read")
+
+
+def get_job(w, job_id):
+    try:
+        return w.jobs.get(int(job_id))
+    except Exception as e:  # noqa: BLE001
+        if is_not_found(e):
+            return None
+        raise Stop(f"job {job_id} not readable ({first_line(e, 150)})")
+
+
+def _widget(dbutils, key: str, make) -> str:
+    try:
+        return dbutils.widgets.get(key)
+    except Exception:  # noqa: BLE001 - not created yet in this session
+        make()
+        return dbutils.widgets.get(key)
+
+
+def _table(display):
+    def show(rows):
+        try:
+            import pandas as pd
+            display(pd.DataFrame(rows))
+        except ImportError:
+            display(rows)
+    return show
+
+
+@_cell
+def detect(dbutils, spark, display, root: str, purpose: str, w=None, log=print, runner_cls=Runner,
+           read=None) -> Runner:
+    """The detect cell: the deployment this Git folder made, printed, and a runner bound to exactly it.
+    read(path) -> text | None: how workspace files are read (default: the Workspace API)."""
+    if purpose not in PURPOSES:
+        raise ValueError(purpose)
+    if w is None:
+        from databricks.sdk import WorkspaceClient
+        w = WorkspaceClient()
+    read = read or (lambda p: read_optional(w, p))
+    me = w.current_user.me().user_name
+    found = detect_deployments(me, read, lambda j: get_job(w, j))
+    choice = ""
+    if len(found) > 1:                      # the one case with a target widget: both targets are deployed
+        choice = _widget(dbutils, TARGET_WIDGET, lambda: dbutils.widgets.dropdown(
+            TARGET_WIDGET, NO_CHOICE, [NO_CHOICE, *TARGETS], "target (both are deployed: choose one)"))
+    f = choose_deployment(found, choice, allow_partial=purpose == "uninstall")
+    if purpose == "evidence" and f.target != "lab":
+        raise Stop("the EVIDENCE notebook is for the lab target; the audit target has no evidence run")
+    mism = git_folder_mismatches(f, git_folder_settings(root, f.target))
+    if mism and purpose != "uninstall":
+        raise Stop(f"this Git folder's databricks.yml doesn't match the {f.target} deployment at {f.root}:\n  - "
+                   + "\n  - ".join(mism) + "\nRedeploy from this Git folder (Deploy, same target), or undo the edit "
+                   "in databricks.yml, then run this notebook again.")
+    acc, acc_from, manual = "", "", {}
+    if f.target == "lab":
+        acc, acc_from = infer_account_id(
+            getattr(w.config, "account_id", "") or "", read(f"{f.root}/runner/identity_store.json"),
+            lambda: [r.asDict() for r in spark.sql(ACCOUNT_SQL, args={"ws": str(w.get_workspace_id())}).collect()])
+        if not acc:
+            acc = _widget(dbutils, ACCOUNT_WIDGET, lambda: dbutils.widgets.text(
+                ACCOUNT_WIDGET, "", "account_id (lab target; see the detect cell)")).strip()
+            if not acc:
+                raise Stop(f"the account ID couldn't be inferred ({acc_from}). Enter it in the account_id widget at "
+                           f"the top of this notebook ({ACCOUNT_HELP}), then run the notebook again.")
+            acc_from = "the account_id widget"
+        for k in MANUAL_WIDGETS:            # optional fallback for pre-provisioned personas (docs/workspace-setup.md)
+            manual[k] = _widget(dbutils, k, lambda k=k: dbutils.widgets.text(k, "", f"optional: {k}"))
+    cfg = parse_config({"action": PURPOSES[purpose], "target": f.target, "catalog": f.catalog, "prefix": f.prefix,
+                        "warehouse_id": f.warehouse_id, "account_id": acc, **manual})
+    lab = runner_cls(w, spark, cfg, log=log, display=_table(display), docs_dir=os.path.join(root, "docs"))
+    lab.found = f
+    wh = f.warehouse_id or "(unknown)"
+    if not f.problem:
+        dep = lab.deployment()
+        if dep.root.rstrip("/") != f.root.rstrip("/"):
+            raise Stop(f"the audit job of prefix {f.prefix} belongs to the deployment at {dep.root}, not {f.root}: "
+                       "remove the stale one first")
+        lab.warehouse()
+        wh = f"{lab._wh[1]} [{lab._wh[0]}]"
+    src = f.source_root or "(unknown)"
+    log("DEPLOYMENT (read from your bundle folder; none of this is a notebook setting)\n"
+        f"  target     {f.target}" + (" (chosen in the target widget)" if choice else "") + "\n"
+        f"  catalog    {f.catalog}  (schema {cfg.full_schema})\n"
+        f"  prefix     {f.prefix}\n"
+        f"  warehouse  {wh}\n"
+        f"  deployed   {f.root}  (notebooks from {src})"
+        + (f"\n  account    {acc}  (from {acc_from})" if f.target == "lab" else "")
+        + (f"\n  NOTE       {f.problem}: uninstall removes what is left" if f.problem else "")
+        + ("\n  NOTE       databricks.yml has changed since this deployment (uninstall removes the deployment as "
+           "deployed):\n    - " + "\n    - ".join(mism) if mism else ""))
+    if src != "(unknown)" and src.rstrip("/") != str(root).rstrip("/"):
+        log(f"  (the deployed notebooks are not this Git folder's: {src}; databricks.yml here matches the deployment)")
+    return lab
+
+
+@_cell
+def preflight(lab) -> dict:
+    """The preflight cell: the table of what the run cell will do. Changes nothing."""
+    rep = lab.preflight()
+    lab.log("Nothing changed. " + ("STOP rows above: the run cell will refuse. Fix them, then run the notebook again."
+                                   if rep["blockers"] else "The run cell runs exactly this (Run all continues)."))
+    return rep
+
+
+@_cell
+def run(lab, shown) -> str:
+    """The run cell: acts only on the preflight this session's preflight cell showed."""
+    if shown is None:
+        raise NotConfirmed("run the preflight cell first (it shows what this cell will do)")
+    return lab.run(shown=shown)
+
+
+@_cell
+def results(lab) -> dict:
+    return {k: v for k, v in lab.results().items() if k != "rows"}
+
+
+@_cell
+def uninstall_plan(lab) -> dict:
+    """The plan cell: what uninstall would remove. Changes nothing."""
+    plan = lab.teardown(apply=False)
+    lab.log("Nothing changed. To remove all of this: in the next cell set CONFIRM = True, then run that cell.")
+    return plan
+
+
+@_cell
+def uninstall(lab, plan, confirm) -> dict:
+    """The uninstall cell: removes only with confirm is True, and only what `plan` (the plan cell's report) showed."""
+    if plan is None:
+        raise NotConfirmed("run the plan cell first (it shows what this cell would remove)")
+    if confirm is not True:
+        lab.log("NOT CONFIRMED: nothing was removed. This is what the uninstall would remove:\n"
+                + json.dumps({k: v for k, v in plan.items() if k != "token"}, indent=1, default=str)
+                + "\nTo remove it: set CONFIRM = True in this cell, then run this cell.")
+        return {"removed": False}
+    return {"removed": True, **lab.uninstall(shown=plan)}
+
+
+@_cell
+def evidence_check(lab) -> dict:
+    """The check cell: which suite the evidence run would cover. Changes nothing."""
+    return lab.evidence_check()
+
+
+@_cell
+def evidence(lab, shown) -> dict:
+    if shown is None:
+        raise NotConfirmed("run the check cell first")
+    return {k: v for k, v in lab.evidence(shown=shown).items() if k != "rows"}
+
+
+def exit_value(lab, **out) -> str:
+    """The notebook's exit value (a job run's output): the detected deployment plus the cell results."""
+    f = getattr(lab, "found", None)
+    det = {k: getattr(f, k) for k in ("target", "catalog", "prefix", "warehouse_id", "root")} if f else {}
+    return json.dumps({"deployment": det, **out}, default=str)[:30000]

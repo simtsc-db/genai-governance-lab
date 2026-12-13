@@ -446,11 +446,11 @@ def test_runner_config_validates_every_widget():
             pass
 
 
-def test_runner_widget_defaults_point_nowhere():
-    from runner import ACTIONS, WIDGETS
-    d = {k: v for k, v, _ in WIDGETS}
+def test_runner_setting_defaults_point_nowhere():
+    from runner import ACTIONS, SETTING_KEYS
+    d = {k: v for k, v, _ in SETTING_KEYS}
     assert d["catalog"] == d["account_id"] == d["manual_app_ids"] == ""
-    assert "warehouse_id" not in d                     # no warehouse widget: the deployment's warehouse is used
+    assert "warehouse_id" not in d                     # never a setting with a default: the deployment's is used
     assert d["prefix"] == "lab" and d["action"] == "preflight" and d["confirm"] == "no" and d["target"] == "lab"
     assert ACTIONS == ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
     assert not any(k in d for k in ("mode", "schema", "vs_endpoint", "agent_endpoint", "ka_endpoint", "run_id"))
@@ -1282,6 +1282,7 @@ if __name__ == "__main__":
     import unittest
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
     from test_simple_install import *  # noqa: F401,F403,E402 - targets, runner flow and ./lab CLI
+    from test_notebooks import *  # noqa: F401,F403,E402 - Git-folder notebooks: detection, step cells, confirmation
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed, skipped = 0, 0
     for t in tests:

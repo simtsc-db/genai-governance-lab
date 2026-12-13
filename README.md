@@ -54,8 +54,14 @@ Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and P
    ID on its `default:` line) or `warehouse/lab_created.yml` (a dedicated lab warehouse). Deploy fails clearly with
    neither or both.
 2. In the Git folder's bundle panel pick target **`lab`** or **`audit`** and click **Deploy**.
-3. Open the **`RUN`** notebook (serverless): `action=preflight`, then `action=run` with `confirm=yes`. Later
-   `results`, and at the end `uninstall-plan`, then `uninstall` with `confirm=yes`.
+3. Open the **`RUN`** notebook (serverless) and **Run all**. Nothing to fill in: it detects your deployment and
+   prints its target, catalog, prefix and SQL warehouse, then the preflight table, then runs, then shows the results.
+   The run cell runs only if that preflight had no STOP rows, and only what it showed. It stops instead if nothing
+   is deployed (Deploy first) or `databricks.yml` no longer matches the deployment (Deploy again); a `target`
+   dropdown appears only if both targets are deployed.
+4. At the end, the **`UNINSTALL`** notebook: Run all shows the plan and removes nothing; to remove, set
+   `CONFIRM = True` in its last cell and run that cell. **`EVIDENCE`** (`lab`, the next day) runs the evidence job
+   by hand if the scheduled run didn't happen.
 
 Both paths use the same runner (`src/lib/runner.py`), the same checks and the same safety rules. Details:
 [docs/workspace-setup.md](docs/workspace-setup.md).
@@ -67,11 +73,12 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
 
 ## What `run` does
 * **Preflight** prints a short table: *will run*, *will SKIP* and why, *manual step*, and *STOP* rows that must be
-  fixed first. Nothing changes until you confirm (shell prompt, or the notebook's `confirm` widget).
+  fixed first. Nothing changes until you confirm: the shell prompt, or in the `RUN` notebook the run cell, which acts
+  only on the preflight its preflight cell just showed.
 * `audit`: the audit job, then the results. `lab`: personas → setup → three persona jobs → collect → audit →
   results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
-  the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (notebook:
-  `action=evidence`) runs it by hand.
+  the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (Git folder: the
+  `EVIDENCE` notebook) runs it by hand.
 * Grants, `run_as`, the model service's grants and rate limit, notebook read access and `CAN_USE` on the warehouse
   for the persona groups are applied at run time, each recorded so uninstall removes exactly it; no identity is
   referenced at deploy time.

@@ -1,0 +1,502 @@
+"""Tests for the Git-folder notebooks (RUN, UNINSTALL, EVIDENCE) and notebook_steps.py: the deployment is detected
+(none / one / both targets / databricks.yml mismatch / account ID inference), the notebooks have no action, target,
+catalog, prefix, warehouse or confirm setting (the one exception: a `target` widget when both targets are deployed),
+Run all runs only what the preflight cell showed, and the uninstall cell removes nothing without CONFIRM = True.
+Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
+import functools
+import json
+import os
+import re
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import notebook_steps as S  # noqa: E402
+import runner as R  # noqa: E402
+from test_runner import ROOT, NotFound, make, raises  # noqa: E402
+
+REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+NOTEBOOKS = ("RUN.py", "UNINSTALL.py", "EVIDENCE.py")
+ACC = "1" * 8 + "-2222-3333-4444-" + "5" * 12          # built, so no literal UUID sits in this file
+USER = "someone"
+
+
+# ---------------------------------------------------------------------------------------------- fakes
+def _state(target, catalog="cat", prefix="pfx", own_wh=None, jobs=None):
+    st = {"resources.jobs.lab_audit": {"__id__": "11" if target == "audit" else "21"},
+          "resources.schemas.lab": {"__id__": f"{catalog}.{prefix}_genai_{target}"}}
+    if target == "lab":
+        st["resources.jobs.lab_setup"] = {"__id__": "22"}
+    if own_wh:
+        st["resources.sql_warehouses.lab_warehouse"] = {"__id__": own_wh}
+    for k, v in (jobs or {}).items():
+        st[f"resources.jobs.{k}"] = {"__id__": v}
+    return json.dumps({"state": st})
+
+
+def _job(jid, target, catalog="cat", prefix="pfx", wh="wh1", mode=None):
+    root = R.bundle_root(USER, target)
+    return NS(job_id=int(jid), settings=NS(
+        deployment=NS(kind="BUNDLE", metadata_file_path=f"{root}/state/metadata.json"),
+        tasks=[NS(task_key="settings", notebook_task=NS(
+            notebook_path=f"{root}/files/src/notebooks/20_audit_settings",
+            base_parameters={"catalog": catalog, "schema": f"{prefix}_genai_{target}", "mode": mode or target}))],
+        parameters=[NS(name="warehouse_id", default=wh)]))
+
+
+class World:
+    """A workspace with 0, 1 or 2 deployments of this bundle by USER (files by path, jobs by ID)."""
+
+    def __init__(self):
+        self.files, self.jobs, self.widgets, self.created = {}, {}, {}, []
+        self.account_rows, self.config_account = None, ""
+
+    def deploy(self, target, catalog="cat", prefix="pfx", wh="wh1", own=False, mode=None):
+        root = R.bundle_root(USER, target)
+        self.files[f"{root}/state/resources.json"] = _state(target, catalog, prefix, own_wh=wh if own else None)
+        self.files[f"{root}/state/metadata.json"] = json.dumps({"config": {"bundle": {"target": target}}})
+        jid = "11" if target == "audit" else "21"
+        self.jobs[jid] = _job(jid, target, catalog, prefix, wh, mode)
+        return root
+
+    def read(self, path):
+        return self.files.get(path)
+
+    def read_text(self, path):
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[path]
+
+    def client(self):
+        def get(jid):
+            if str(jid) not in self.jobs:
+                raise NotFound(f"job {jid} does not exist")
+            return self.jobs[str(jid)]
+
+        def lst(name=None):
+            return [NS(job_id=j.job_id) for j in self.jobs.values()
+                    if name == f"{j.settings.tasks[0].notebook_task.base_parameters['schema'].split('_genai_')[0]}"
+                               "_audit"]
+        return NS(config=NS(host="https://x", account_id=self.config_account), get_workspace_id=lambda: 42,
+                  current_user=NS(me=lambda: NS(user_name=USER, groups=[NS(display="admins")])),
+                  jobs=NS(get=get, list=lst),
+                  warehouses=NS(get=lambda i: NS(name="lab wh", enable_serverless_compute=True, cluster_size="2X-Small",
+                                                 state=NS(value="STOPPED"), warehouse_type=NS(value="PRO"))))
+
+    def dbutils(self):
+        world = self
+
+        def get(k):
+            if k not in world.widgets:
+                raise ValueError(f"no widget {k}")
+            return world.widgets[k]
+
+        def make(kind):
+            def create(k, default, *a):
+                world.created.append((kind, k))
+                world.widgets.setdefault(k, default)
+            return create
+        return NS(widgets=NS(get=get, text=make("text"), dropdown=make("dropdown")))
+
+    def spark(self):
+        def sql(stmt, args=None):
+            if self.account_rows is None:
+                raise PermissionError("TABLE_OR_VIEW_NOT_FOUND system.access.workspaces_latest")
+            return NS(collect=lambda: [NS(asDict=lambda r=r: r) for r in self.account_rows])
+        return NS(sql=sql)
+
+
+def _git_folder(catalog="cat", prefix="pfx", choice="existing", existing_id="wh1", target_vars=None):
+    """A Git folder copy: databricks.yml with these defaults and include lines, plus warehouse/existing.yml."""
+    import yaml
+    d = tempfile.mkdtemp()
+    b = yaml.safe_load(open(os.path.join(REPO, "databricks.yml")))
+    b["variables"]["catalog"]["default"] = catalog
+    b["variables"]["prefix"]["default"] = prefix
+    b["include"] = list(b["include"]) + [R.WAREHOUSE_CHOICES[c] for c in (
+        ("existing", "created") if choice == "both" else (choice,) if choice else ())]
+    if target_vars:
+        b["targets"] = {**b["targets"], **target_vars}
+    os.makedirs(os.path.join(d, "warehouse"))
+    with open(os.path.join(d, "databricks.yml"), "w") as f:
+        yaml.safe_dump(b, f)
+    with open(os.path.join(d, "warehouse", "existing.yml"), "w") as f:
+        yaml.safe_dump({"variables": {"warehouse_id": {"description": "x", **(
+            {"default": existing_id} if existing_id else {})}}}, f)
+    return d
+
+
+def _detect(world, purpose="run", root=None, **gf):
+    logs = []
+    lab = S.detect(world.dbutils(), world.spark(), lambda rows: None, root or _git_folder(**gf), purpose,
+                   w=world.client(), log=logs.append, read=world.read,
+                   runner_cls=functools.partial(R.Runner, read_text=world.read_text, sleep=lambda s: None,
+                                                tables=NS(), sql=NS()))
+    return lab, "\n".join(map(str, logs))
+
+
+def _stops(fn):
+    try:
+        fn()
+    except S.StepStop as e:
+        return str(e)
+    raise AssertionError("expected the cell to stop")
+
+
+# ---------------------------------------------------------------------------------------------- detection
+def test_nb_detect_none_deployed_says_deploy_first():
+    w = World()
+    assert R.detect_deployments(USER, w.read, lambda j: None) == []
+    msg = _stops(lambda: _detect(w))
+    assert "Deploy first" in msg and "databricks.yml" in msg and not w.created
+
+
+def test_nb_detect_one_deployment_prints_it_and_creates_no_widget():
+    w = World()
+    root = w.deploy("audit", catalog="ai_cat", prefix="labnb", wh="wh9")
+    lab, out = _detect(w, catalog="ai_cat", prefix="labnb", existing_id="wh9")
+    assert lab.cfg.target == "audit" and lab.cfg.full_schema == "ai_cat.labnb_genai_audit"
+    assert lab.cfg.prefix == "labnb" and lab.cfg.warehouse_id == "wh9" and lab.cfg.action == "run"
+    assert lab.found.root == root and lab.deployment().root == root
+    for want in ("target     audit", "catalog    ai_cat", "prefix     labnb", "[wh9]", root):
+        assert want in out, (want, out)
+    assert w.created == []                                   # no widget at all
+    assert "account" not in out                              # the audit target needs no account ID
+
+
+def test_nb_detect_lab_own_warehouse_choice_b():
+    w = World()
+    w.config_account = ACC
+    w.deploy("lab", wh="whown", own=True)
+    lab, out = _detect(w, choice="created", existing_id="")
+    assert lab.cfg.target == "lab" and lab.cfg.warehouse_id == "whown" and lab.cfg.account_id == ACC
+    assert "the lab's own warehouse" in out and "the workspace client configuration" in out
+    assert [k for _, k in w.created] == ["manual_app_ids", "manual_groups"]   # optional lab-only fallback
+
+
+def test_nb_detect_both_targets_asks_for_target_only_then():
+    w = World()
+    w.deploy("audit")
+    w.deploy("lab", catalog="cat", prefix="pfx")
+    msg = _stops(lambda: _detect(w))
+    assert "Both targets are deployed" in msg and "'target' widget" in msg
+    assert w.created == [("dropdown", "target")] and w.widgets["target"] == R.NO_CHOICE
+    w.widgets["target"] = "audit"
+    lab, out = _detect(w)
+    assert lab.cfg.target == "audit" and "chosen in the target widget" in out
+    assert raises(lambda: R.choose_deployment(R.detect_deployments(USER, w.read, lambda j: w.jobs.get(str(j))),
+                                              "other"))
+
+
+def test_nb_detect_mismatch_with_databricks_yml_says_redeploy():
+    w = World()
+    w.deploy("audit", catalog="cat", prefix="pfx", wh="wh1")
+    for gf, why in (({"prefix": "other"}, "prefix: databricks.yml says 'other'"),
+                    ({"catalog": "main"}, "catalog: databricks.yml says 'main'"),
+                    ({"existing_id": "wh2"}, "warehouse/existing.yml says 'wh2'"),
+                    ({"existing_id": ""}, "(no ID)"),
+                    ({"choice": None}, "enables no warehouse choice"),
+                    ({"choice": "both"}, "both warehouse choices"),
+                    ({"choice": "created"}, "the deployment uses the existing warehouse wh1")):
+        msg = _stops(lambda: _detect(w, **gf))
+        assert "doesn't match" in msg and "Redeploy" in msg and why in msg, (gf, msg)
+    # a target-level override in databricks.yml counts, as in the bundle itself
+    msg = _stops(lambda: _detect(w, target_vars={"audit": {"variables": {"prefix": "zz"}}}))
+    assert "prefix: databricks.yml says 'zz'" in msg
+    # UNINSTALL still removes the deployment as deployed, and says so
+    lab, out = _detect(w, purpose="uninstall", prefix="other")
+    assert lab.cfg.prefix == "pfx" and lab.cfg.action == "uninstall" and "databricks.yml has changed" in out
+    # and the lab's own warehouse vs an existing one
+    w2 = World()
+    w2.deploy("audit", wh="whown", own=True)
+    assert "the deployment uses the lab's own warehouse whown" in _stops(lambda: _detect(w2, existing_id="whown"))
+
+
+def test_nb_detect_inconsistent_or_partial_deployment():
+    w = World()
+    root = w.deploy("audit")
+    w.jobs.pop("11")                                         # the audit job is gone: a partly removed deployment
+    assert "is gone" in _stops(lambda: _detect(w))
+    lab, out = _detect(w, purpose="uninstall")               # UNINSTALL may still finish it
+    assert lab.cfg.full_schema == "cat.pfx_genai_audit" and "uninstall removes what is left" in out
+    w = World()
+    w.deploy("audit", mode="lab")
+    assert "suite" in _stops(lambda: _detect(w))
+    w = World()
+    w.files[R.bundle_root(USER, "audit") + "/state/resources.json"] = "{not json"
+    assert "not valid JSON" in _stops(lambda: _detect(w))
+    assert "for the lab target" in _stops(lambda: _detect(_audit_world(), purpose="evidence"))
+    assert root.startswith("/Workspace/Users/someone/.bundle/genai-governance-lab/")
+
+
+def _audit_world():
+    w = World()
+    w.deploy("audit")
+    return w
+
+
+def test_nb_found_from_state_is_pure_and_strict():
+    st = R.parse_bundle_state(json.loads(_state("audit", "c", "p1")))
+    f = R.found_from_state("audit", "/r", st, _job(11, "audit", "c", "p1", "w7"))
+    assert (f.catalog, f.prefix, f.warehouse_id, f.problem) == ("c", "p1", "w7", "")
+    assert "no lab schema" in R.found_from_state("audit", "/r", {"schemas": {}}, None).problem
+    bad = R.parse_bundle_state(json.loads(_state("audit", "c", "p1")))
+    bad["schemas"]["lab"] = "c.p1_genai_lab"
+    assert "no lab schema" in R.found_from_state("audit", "/r", bad, None).problem
+    assert "runs for c.other" in R.found_from_state("audit", "/r", st, _job(11, "audit", "c", "other")).problem
+    assert "no warehouse_id" in R.found_from_state("audit", "/r", st, _job(11, "audit", "c", "p1", "")).problem
+    assert "invalid" in R.found_from_state("audit", "/r", st, _job(11, "audit", "c", "p1", "w;x")).problem
+
+
+# ---------------------------------------------------------------------------------------------- account ID
+def test_nb_account_id_inference_chain():
+    rec = R.seal({"binding": f"{ACC}|42|lab|/r|cat.s|p|p"})
+    assert R.infer_account_id(ACC, None, lambda: []) == (ACC, "the workspace client configuration")
+    assert R.infer_account_id("", rec, lambda: []) == (ACC, "the identity store record of an earlier run")
+    tampered = rec.replace("42", "43")
+    assert R.infer_account_id("", tampered, lambda: [{"account_id": ACC}])[1] == "system.access.workspaces_latest"
+    assert R.infer_account_id("", None, lambda: [{"account_id": ACC}, {"account_id": ACC}])[0] == ACC
+    two = ACC[:-1] + "6"
+    assert R.infer_account_id("", None, lambda: [{"account_id": ACC}, {"account_id": two}])[0] == ""
+    v, why = R.infer_account_id("not-a-uuid", None, lambda: (_ for _ in ()).throw(PermissionError("denied")))
+    assert v == "" and "denied" in why
+    assert R.account_from_record(R.seal({"binding": "audit-only|42"})) == ""
+
+
+def test_nb_account_id_widget_only_when_it_cant_be_inferred():
+    w = World()
+    w.deploy("lab")
+    msg = _stops(lambda: _detect(w))
+    assert "account_id widget" in msg and "Account console" in msg
+    assert ("text", "account_id") in w.created
+    w.widgets["account_id"] = ACC
+    lab, out = _detect(w)
+    assert lab.cfg.account_id == ACC and "from the account_id widget" in out
+    w = World()
+    w.deploy("lab")
+    w.account_rows = [{"account_id": ACC}]                  # system.access.workspaces_latest readable
+    lab, out = _detect(w)
+    assert lab.cfg.account_id == ACC and ("text", "account_id") not in w.created
+    w = World()
+    root = w.deploy("lab")
+    w.files[f"{root}/runner/identity_store.json"] = R.seal({"binding": f"{ACC}|42|lab|{root}|cat.pfx_genai_lab"})
+    lab, out = _detect(w)
+    assert lab.cfg.account_id == ACC and "earlier run" in out
+
+
+# ---------------------------------------------------------------------------------------------- notebook files
+def _cells(nb: str) -> list:
+    """The code cells of a Databricks source notebook (markdown and %pip cells dropped)."""
+    text = open(os.path.join(REPO, nb)).read()
+    assert text.startswith("# Databricks notebook source\n"), nb
+    out = []
+    for c in text.split("# COMMAND ----------")[1:]:
+        c = c.strip()
+        if c and not c.startswith("# MAGIC"):
+            out.append(c)
+    return out
+
+
+def test_nb_notebooks_have_no_action_target_or_confirm_widget():
+    for nb in NOTEBOOKS:
+        text = open(os.path.join(REPO, nb)).read()
+        assert "widgets." not in text, nb                   # no notebook creates or reads a widget itself
+        for gone in ("action", "confirm=yes", "WIDGETS", "ACTIONS", "dbutils.widgets"):
+            assert gone not in text, (nb, gone)
+        assert 'purpose="' in text and "steps.detect(" in text, nb
+    src = open(os.path.join(REPO, "src", "lib", "notebook_steps.py")).read()
+    made = re.findall(r"dbutils\.widgets\.(text|dropdown)\(\s*([A-Z_]+|k)", src)
+    assert sorted(made) == [("dropdown", "TARGET_WIDGET"), ("text", "ACCOUNT_WIDGET"), ("text", "k")], made
+    assert S.MANUAL_WIDGETS == ("manual_app_ids", "manual_groups") and S.TARGET_WIDGET == "target"
+    # the step order of each notebook
+    order = {"RUN.py": ["steps.detect(", "steps.preflight(", "steps.run(", "steps.results(", "exit"],
+             "UNINSTALL.py": ["steps.detect(", "steps.uninstall_plan(", "CONFIRM = False", "steps.uninstall(", "exit"],
+             "EVIDENCE.py": ["steps.detect(", "steps.evidence_check(", "steps.evidence(", "exit"]}
+    for nb, want in order.items():
+        cells = _cells(nb)
+        pos = [next(i for i, c in enumerate(cells) if w in c) for w in want]
+        assert pos == sorted(pos), (nb, pos)
+    confirm_cell = next(c for c in _cells("UNINSTALL.py") if "steps.uninstall(" in c)
+    assert confirm_cell.startswith("CONFIRM = False") and "CONFIRM = True" not in confirm_cell.split("#")[0]
+    assert "uninstall" not in " ".join(_cells("RUN.py")) and "evidence" not in " ".join(_cells("RUN.py"))
+
+
+class _Exit(Exception):
+    pass
+
+
+def _run_all(nb: str, lab, edit=None) -> dict:
+    """Run all: every code cell of the notebook in order, like a notebook session; the detect cell gets `lab`.
+    Stops at the first failing cell (as Run all does). Returns the session's globals."""
+    steps = NS(**{k: getattr(S, k) for k in dir(S) if not k.startswith("__")})
+    steps.detect = lambda *a, **k: lab
+    exits = []
+    g = {"dbutils": NS(library=NS(restartPython=lambda: None),
+                       notebook=NS(exit=lambda v: (exits.append(v), (_ for _ in ()).throw(_Exit()))),
+                       entry_point=None),
+         "spark": None, "display": lambda x: None, "__name__": "__nb__"}
+    for c in _cells(nb):
+        if c.startswith("# Setup"):
+            g.update(ROOT=REPO, steps=steps, json=json, os=os, sys=sys)
+            continue
+        c = edit(c) if edit else c
+        try:
+            exec(compile(c, nb, "exec"), g)
+        except _Exit:
+            break
+        except S.StepStop as e:
+            g["_stopped"] = str(e)
+            break
+    g["_exits"] = exits
+    return g
+
+
+def _pf_runner(blockers=(), inventory="unsealed", sha="a" * 64):
+    """A runner whose preflight is faked (the real one is tested elsewhere) but whose confirmation logic is real."""
+    r, *_ = make(action="run", mode="audit")
+    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="audit", jobs={"lab_audit": "2"},
+                          schemas={"lab": r.cfg.full_schema}, audit_mode="audit", warehouse_id="w1")
+    st = {"blockers": list(blockers), "inventory": inventory, "sha": sha, "calls": [], "sealed": []}
+
+    def preflight(echo=True):
+        st["calls"].append(echo)
+        rep = {"blockers": list(st["blockers"]), "rows": [(R.ST_RUN, "suite", "start")] +
+               [(R.ST_STOP, i, d) for _, i, d in st["blockers"]], "inventory": st["inventory"],
+               "proposed_inventory_sha": st["sha"], "root": ROOT, "resume": None, "personas": None}
+        if echo:
+            rep["token"] = r.issue_token("preflight", rep)
+        return rep
+
+    class Sealed(Exception):
+        pass
+
+    def reseal(dep, why, confirmed_sha=None, by_install=False):
+        st["sealed"].append(confirmed_sha)
+        raise Sealed()                                        # stop the run right after the first change
+    r.preflight, r.reseal_inventory = preflight, reseal
+    r.require_deployed_files = lambda *a, **k: None
+    r.generation = lambda dep, create=False: "gen-20260101T000000Z-00000000"
+    r.found = R.Found(target="audit", root=ROOT, catalog="cat", prefix="labtest", warehouse_id="w1")
+    return r, st, Sealed
+
+
+def test_nb_run_all_refuses_run_after_stop_rows():
+    r, st, _ = _pf_runner(blockers=[(R.ST_STOP, "workspace admin", "not an admin")])
+    g = _run_all("RUN.py", r)
+    assert "PREFLIGHT" in g and "STOP rows" in g["_stopped"] and "workspace admin" in g["_stopped"]
+    assert st["calls"] == [True] and not st["sealed"]         # never re-checked, nothing sealed or run
+    assert "SUITE" not in g and "RESULTS" not in g and not g["_exits"]
+    # also directly: the runner refuses a shown preflight with STOP rows
+    assert "STOP rows" in raises(lambda: r.run(shown=g["PREFLIGHT"]))
+
+
+def test_nb_run_binds_to_the_checksum_the_preflight_cell_showed():
+    r, st, Sealed = _pf_runner()
+    try:
+        _run_all("RUN.py", r)
+        raise AssertionError("the run cell should have reached the seal")
+    except Sealed:
+        pass
+    assert st["calls"] == [True, False]                       # shown once, re-checked quietly by the run cell
+    assert st["sealed"] == ["a" * 64]                         # exactly the checksum the preflight cell showed
+    # the inventory changed between the preflight cell and the run cell: stop, nothing sealed
+    r, st, _ = _pf_runner()
+    shown = S.preflight(r)
+    st["sha"] = "b" * 64
+    msg = _stops(lambda: S.run(r, shown))
+    assert "has changed since" in msg and "preflight cell again" in msg and not st["sealed"]
+    # single use: the same report can't confirm a second run
+    assert "no preflight shown" in _stops(lambda: S.run(r, shown))
+    # a report from another session (another runner), a hand-made one, or none at all
+    r2, st2, _ = _pf_runner()
+    for fake in (shown, {"blockers": [], "token": "0" * 32}, {"blockers": []}, "yes"):
+        assert "no preflight shown" in _stops(lambda: S.run(r2, fake)), fake
+    assert "preflight cell first" in _stops(lambda: S.run(r2, None))
+    assert not st2["sealed"] and st2["calls"] == []
+    # the shell path is unchanged: preflight, then the prompt
+    r3, st3, _ = _pf_runner()
+    r3.confirm = lambda text: False
+    assert "not confirmed" in raises(lambda: r3.run(), R.NotConfirmed) and st3["calls"] == [True]
+
+
+def _plan_runner():
+    r, *_ = make(action="uninstall", mode="audit")
+    st = {"applied": [], "sealed": [], "resources": [("job", "2"), ("bundle_folder", ROOT)], "sha": None}
+
+    def teardown(apply):
+        if apply:
+            st["applied"].append(True)
+            return {"export": "x", "phases": {}}
+        rep = {"apply": False, "generation": "gen-1", "bundle_resources": list(st["resources"])}
+        if st["sha"]:
+            rep["proposed_inventory_sha"] = st["sha"]
+        rep["token"] = r.issue_token("uninstall plan", rep)
+        return rep
+    r.teardown = teardown
+    r._teardown_context = lambda apply: (r._dep, None, "gen-1")
+    r.bundle_resources = lambda dep, rec: list(st["resources"])
+    r.generation_record = lambda dep: {}
+    r.proposed_inventory = lambda dep: {"sha256": st["sha"]}
+    r.reseal_inventory = lambda dep, why, confirmed_sha=None, by_install=False: st["sealed"].append(confirmed_sha)
+    r.found = R.Found(target="audit", root=ROOT, catalog="cat", prefix="labtest", warehouse_id="w1")
+    return r, st
+
+
+def test_nb_uninstall_cell_refuses_without_confirm():
+    r, st = _plan_runner()
+    logs = []
+    r.log = logs.append
+    g = _run_all("UNINSTALL.py", r)                           # Run all, CONFIRM = False as committed
+    assert g["CONFIRM"] is False and g["UNINSTALLED"] == {"removed": False} and not st["applied"]
+    assert any("NOT CONFIRMED: nothing was removed" in str(x) and "bundle_folder" in str(x) for x in logs)
+    assert json.loads(g["_exits"][0])["uninstall"] == {"removed": False}
+    for not_true in (None, "True", 1, "yes"):                 # only the literal True removes
+        assert S.uninstall(r, g["PLAN"], not_true) == {"removed": False}
+    assert not st["applied"]
+    # the explicit edit in that cell: CONFIRM = True
+    g = _run_all("UNINSTALL.py", r, edit=lambda c: c.replace("CONFIRM = False", "CONFIRM = True"))
+    assert g["UNINSTALLED"]["removed"] is True and st["applied"] == [True]
+
+
+def test_nb_uninstall_removes_only_what_the_plan_cell_showed():
+    r, st = _plan_runner()
+    st["sha"] = "c" * 64
+    plan = S.uninstall_plan(r)
+    st["resources"].insert(0, ("job", "99"))                  # the deployment changed after the plan cell
+    msg = _stops(lambda: S.uninstall(r, plan, True))
+    assert "has changed since" in msg and "plan cell again" in msg and not st["applied"] and not st["sealed"]
+    plan = S.uninstall_plan(r)
+    assert S.uninstall(r, plan, True)["removed"] is True and st["sealed"] == ["c" * 64] and st["applied"] == [True]
+    assert "no uninstall plan shown" in _stops(lambda: S.uninstall(r, plan, True))      # single use
+    assert "plan cell first" in _stops(lambda: S.uninstall(r, None, True))
+    assert st["applied"] == [True]
+
+
+def test_nb_evidence_runs_only_the_checked_suite():
+    r, *_ = make(action="evidence", mode="demo")
+    st = {"suite": "s1", "jobs": []}
+
+    def check(echo=True):
+        rep = {"suite": st["suite"], "job": "x_evidence", "sealed_table_ids": "{}", "personas": "a,b,c", "root": ROOT}
+        if echo:
+            rep["token"] = r.issue_token("evidence check", rep)
+        return rep
+    r.evidence_check = check
+    r.run_job = lambda key, params: (st["jobs"].append(params), {"state": "SUCCESS", "url": "u"})[1]
+    r.results = lambda dep=None: {"rows": [], "suite": st["suite"]}
+    shown = S.evidence_check(r)
+    st["suite"] = "s2"                                        # a newer suite finished in between
+    assert "has changed since" in _stops(lambda: S.evidence(r, shown)) and not st["jobs"]
+    shown = S.evidence_check(r)
+    assert S.evidence(r, shown) == {"suite": "s2"}
+    assert st["jobs"][0]["evidence_run_id"] == "s2" and st["jobs"][0]["persona_apps"] == "a,b,c"
+    assert "no evidence check shown" in _stops(lambda: S.evidence(r, shown))
+
+
+def test_nb_docs_describe_the_step_notebooks():
+    readme = open(os.path.join(REPO, "README.md")).read()
+    setup = open(os.path.join(REPO, "docs", "workspace-setup.md")).read()
+    for doc in (readme, setup):
+        assert "UNINSTALL" in doc and "EVIDENCE" in doc and "CONFIRM = True" in doc
+        assert "action=" not in doc and "confirm=yes" not in doc and "confirm` widget" not in doc
