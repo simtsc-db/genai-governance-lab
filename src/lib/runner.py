@@ -135,6 +135,7 @@ BUNDLE_DECLARED = {"dashboards": {"lab_results": "resources/results.dashboard.ym
                    "sql_warehouses": {"lab_warehouse": "warehouse/lab_created.yml"}}
 INVENTORY_KINDS = tuple(BUNDLE_DECLARED)
 WAREHOUSE_CHOICES = {"existing": "warehouse/existing.yml", "created": "warehouse/lab_created.yml"}
+JOB_WRITES = ("update", "reset", "run_now", "delete", "submit")   # Runner.job_write: the only callers of these
 
 # Bounded waits (seconds) per job; persona jobs include two 65 s rate-limit pauses.
 JOB_TIMEOUT = {"lab_setup": 3600, "lab_persona_clinician": 2700, "lab_persona_pii_reader": 2700,
@@ -468,6 +469,10 @@ def persona_jobs(w, dep: Deployment) -> dict:
 # --------------------------------------------------------------------------------------------
 BUNDLE_NAME = "genai-governance-lab"               # databricks.yml bundle.name
 NO_CHOICE = "none"                                 # the ambiguous-target dropdown's default: nothing chosen yet
+
+
+class ForeignJob(Stop):
+    """A job that is not provably the bound deployment's own (Runner.own_job): never swallowed into a note."""
 
 
 class Ambiguous(Stop):
@@ -2087,6 +2092,44 @@ class Runner:
         check_target(self.cfg, self._dep)          # every time, also for a cached deployment
         return self._dep
 
+    # ---- the only way to touch a job --------------------------------------------------------------
+    def own_job(self, job_id, missing_ok: bool = False):
+        """The job `job_id`, proven to be this bound deployment's own: its ID is in the bound deployment's bundle
+        state AND it is bundle-deployed from exactly the bound root (job_root). Else Stop, before anything is changed
+        (a bundle state can name a job of another root). missing_ok: None for a structured not-found."""
+        # a teardown resumed from a checkpoint (the deployment is no longer discoverable) uses the checkpoint's
+        # deployment, which _teardown_context bound to this root
+        dep = self._dep if (self._resumed and self._dep is not None) else self.deployment()
+        if not same_root(dep.root, self.bound_root()):
+            raise ForeignJob(f"refusing to touch job {job_id}: deployment {dep.root} is not {self.bound_root()}")
+        jid = str(job_id)
+        if jid not in {str(v) for v in (dep.jobs or {}).values()}:
+            raise ForeignJob(f"refusing to touch job {jid}: it isn't in the bundle state of {dep.root} (manual review)")
+        try:
+            job = self.w.jobs.get(int(jid))
+        except Exception as e:  # noqa: BLE001
+            if missing_ok and is_not_found(e):
+                return None
+            raise Stop(f"couldn't read job {jid}: {first_line(e, 150)}")
+        jr = job_root(job)
+        if not (same_root(jr, self.bound_root()) and same_root(jr, dep.root)):
+            raise ForeignJob(f"refusing to change, run or delete job {jid}: it belongs to deployment root "
+                       f"{jr or '(not a bundle job)'}, not {self.bound_root()} (manual review)")
+        return job
+
+    def job_write(self, op: str, job_id, **kw):
+        """Every job update / run / delete goes through here (test_nb_every_job_write_goes_through_own_job): the
+        root proof (own_job) immediately before the call."""
+        if op not in JOB_WRITES:
+            raise ValueError(op)
+        self.own_job(job_id)
+        return getattr(self.w.jobs, op)(job_id=int(job_id), **kw)
+
+    def require_own_jobs(self, dep: Deployment, missing_ok: bool = False):
+        """Every job of the deployment passes own_job, before an action changes anything."""
+        for k, jid in sorted((dep.jobs or {}).items()):
+            self.own_job(jid, missing_ok=missing_ok)
+
     def account_id(self) -> str:
         """The account ID (lab target: identities are account identities): the setting, else the CLI profile's."""
         v = self.cfg.account_id or str(getattr(self.w.config, "account_id", "") or "").strip()
@@ -2445,6 +2488,10 @@ class Runner:
         try:
             dep = self.deployment()
             add(ST_RUN, "installed target", f"{cfg.target} at {dep.root} ({len(dep.jobs)} jobs)")
+            try:
+                self.require_own_jobs(dep)
+            except Stop as e:
+                add(ST_STOP, "deployment jobs", e)
             try:
                 self.require_deployed_files(dep)
             except Stop as e:
@@ -2890,11 +2937,11 @@ class Runner:
 
     # ---- run-time bindings -------------------------------------------------------------------
     def ensure_run_as(self, job_id: int, app: str, persona: str) -> str:
-        from databricks.sdk.service.jobs import JobRunAs, JobSettings
         app_id(app)
-        if getattr(self.w.jobs.get(job_id), "run_as_user_name", None) == app:
+        if getattr(self.own_job(job_id), "run_as_user_name", None) == app:
             return "already bound"
-        self.w.jobs.update(job_id, new_settings=JobSettings(run_as=JobRunAs(service_principal_name=app)))
+        from databricks.sdk.service.jobs import JobRunAs, JobSettings
+        self.job_write("update", job_id, new_settings=JobSettings(run_as=JobRunAs(service_principal_name=app)))
         retry(lambda: self.w.jobs.get(job_id).run_as_user_name, sleep=self.sleep, ok=lambda v: v == app)
         if self.w.jobs.get(job_id).run_as_user_name != app:
             raise Stop(f"run_as of job {job_id} ({persona}) is not the persona after the update")
@@ -3003,6 +3050,8 @@ class Runner:
         """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
         root, otype, oid = self._source_object()
+        if otype == "jobs":
+            self.own_job(oid)
         added = []
         for p, a in apps.items():
             before = self.sp_direct_levels(otype, oid, a) or []
@@ -3023,9 +3072,9 @@ class Runner:
     # ---- jobs --------------------------------------------------------------------------------
     def run_job(self, key: str, params: dict) -> dict:
         jid = int(self.deployment().jobs[key])
-        defined = {p.name for p in (self.w.jobs.get(jid).settings.parameters or [])}
+        defined = {p.name for p in (self.own_job(jid).settings.parameters or [])}
         jp = job_parameters(defined, params)
-        started = self.w.jobs.run_now(job_id=jid, job_parameters=jp)
+        started = self.job_write("run_now", jid, job_parameters=jp)
         run_id = getattr(getattr(started, "response", None), "run_id", None) or getattr(started, "run_id", None)
         deadline = time.time() + JOB_TIMEOUT.get(key, 1800)
         run = self.w.jobs.get_run(run_id)
@@ -3137,6 +3186,7 @@ class Runner:
         self.require_admin()
         dep = self.deployment()
         mode = dep.mode
+        self.require_own_jobs(dep)                 # every job of the deployment is the bound root's, before any change
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
         # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
         # that changed after the preview stops the run here, with nothing sealed and nothing else done.
@@ -3380,7 +3430,6 @@ class Runner:
         pending one for an earlier suite (warned). The schedule is recorded in the generation record only once it
         reads back as set; uninstall removes it first. Never blocks the run: anything that didn't verify becomes a
         note pointing at the `evidence` action."""
-        from databricks.sdk.service.jobs import CronSchedule, JobParameterDefinition, JobSettings, PauseStatus
         key = "lab_evidence"
         jid = dep.jobs.get(key)
         job_name = self.names["jobs"][key]
@@ -3388,6 +3437,14 @@ class Runner:
         if not jid:
             notes.append(f"{job_name} isn't deployed: O-01 … O-03 and G-04 stay PENDING")
             return
+        try:                            # a job of another root stops the run (never a note); a read error is a note
+            self.own_job(jid)
+        except ForeignJob:
+            raise
+        except Stop as e:
+            notes.append(f"{job_name} not scheduled for suite {suite} ({e}). {fallback[0].upper() + fallback[1:]}")
+            return
+        from databricks.sdk.service.jobs import CronSchedule, JobParameterDefinition, JobSettings, PauseStatus
         prior = (self.generation_record(dep) or {}).get("evidence_schedule") or {}
         replaces = bool(prior.get("suite") and prior["suite"] != suite and
                         str(prior.get("at") or "") > now().isoformat())
@@ -3401,16 +3458,18 @@ class Runner:
             job = self.w.jobs.get(int(jid))
             params = [JobParameterDefinition(name=p.name, default=values.get(p.name, p.default or ""))
                       for p in (job.settings.parameters or [])]
-            self.w.jobs.update(int(jid), new_settings=JobSettings(parameters=params))
+            self.job_write("update", jid, new_settings=JobSettings(parameters=params))
             back = {p.name: p.default for p in (self.w.jobs.get(int(jid)).settings.parameters or [])}
             params_ok = all(back.get(k) == v for k, v in values.items())
             if not params_ok:
                 why = "its parameters didn't read back as set"
+        except ForeignJob:
+            raise
         except Exception as e:  # noqa: BLE001
             why = f"setting its parameters failed: {first_line(e, 150)}"
         if params_ok:
             try:
-                self.w.jobs.update(int(jid), new_settings=JobSettings(schedule=CronSchedule(
+                self.job_write("update", jid, new_settings=JobSettings(schedule=CronSchedule(
                     quartz_cron_expression=cron, timezone_id="UTC", pause_status=PauseStatus.UNPAUSED)))
                 sch = getattr(self.w.jobs.get(int(jid)).settings, "schedule", None)
                 sched_ok = bool(sch) and getattr(sch, "quartz_cron_expression", None) == cron and \
@@ -3418,6 +3477,8 @@ class Runner:
                     str(_v(getattr(sch, "pause_status", "")) or "") == "UNPAUSED"
                 if not sched_ok:
                     why = "the schedule didn't read back as set"
+            except ForeignJob:
+                raise
             except Exception as e:  # noqa: BLE001
                 why = f"the schedule was rejected: {first_line(e, 150)}"
         if sched_ok:
@@ -3467,6 +3528,7 @@ class Runner:
         dep = self.deployment()
         if dep.mode != "demo":
             raise Stop("the audit target has no evidence run (it has no personas)")
+        self.require_own_jobs(dep)
         self.require_deployed_files(dep, ["lab_evidence"])
         ident = self.personas()
         suite = self.latest_finished_suite(dep)
@@ -3501,16 +3563,13 @@ class Runner:
         jid = dep.jobs.get("lab_evidence")
         if not jid:
             return "no evidence job"
-        try:
-            job = self.w.jobs.get(int(jid))
-        except Exception as e:  # noqa: BLE001
-            if is_not_found(e):
-                return "evidence job already gone"
-            raise Stop(f"couldn't read the evidence job {jid}: {first_line(e, 150)}")
+        job = self.own_job(jid, missing_ok=True)       # the root proof before the schedule is touched
+        if job is None:
+            return "evidence job already gone"
         if not getattr(job.settings, "schedule", None):
             return "no schedule"
         from databricks.sdk.service.jobs import JobSettings
-        self.w.jobs.update(int(jid), new_settings=JobSettings(), fields_to_remove=["schedule"])
+        self.job_write("update", jid, new_settings=JobSettings(), fields_to_remove=["schedule"])
         if getattr(self.w.jobs.get(int(jid)).settings, "schedule", None):
             raise Stop(f"the evidence job {jid} still has a schedule after removing it")
         return "schedule removed (verified)"
@@ -3742,6 +3801,9 @@ class Runner:
     def teardown(self, apply: bool) -> dict:
         self.require_admin()
         dep, cp, gen = self._teardown_context(apply)
+        # every job the bundle state names is the bound root's own (or already gone), before the plan or any change:
+        # the evidence schedule, the teardown job and the deletions all touch jobs
+        self.require_own_jobs(dep, missing_ok=True)
         binding = self.binding(dep)
         groups = None
         st = self.store(dep) if dep.mode == "demo" else None
@@ -4129,6 +4191,8 @@ class Runner:
         has no direct entry and every other direct entry is still there."""
         from databricks.sdk.service.iam import AccessControlRequest
         otype, oid, _ = rec["role"].split("|")
+        if otype == "jobs":
+            self.own_job(oid)
         ptype, who = acl_principal(rec)
         why = self.acl_owner_check(rec)                  # re-checked right before the ACL is changed
         if why:
@@ -4302,17 +4366,9 @@ class Runner:
             self.sql.run(f"DROP SCHEMA {q(c)}.{q(s)}")          # never CASCADE: it is empty, verified above
             self._gone(lambda: self.w.schemas.get(rid), f"schema {rid}")
         elif kind == "job":
-            try:
-                live = self.w.jobs.get(int(rid))
-            except Exception as e:  # noqa: BLE001
-                if is_not_found(e):
-                    return
-                raise Stop(f"couldn't read job {rid}: {first_line(e, 150)}")
-            jr = job_root(live)
-            if not same_root(jr, self.bound_root()) or not same_root(jr, (self._dep or Deployment("", "", "")).root):
-                raise Stop(f"refusing to delete job {rid}: it belongs to deployment root {jr or '(not a bundle job)'}, "
-                           f"not {self.bound_root()} (manual review)")
-            self._delete(lambda: self.w.jobs.delete(int(rid)), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
+            if self.own_job(rid, missing_ok=True) is None:
+                return
+            self._delete(lambda: self.job_write("delete", rid), lambda: self.w.jobs.get(int(rid)), f"job {rid}")
             self._gone(lambda: self.w.jobs.get(int(rid)), f"job {rid}")
         elif kind == "bundle_folder":
             if not same_root(rid, self.bound_root()):

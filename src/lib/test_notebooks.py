@@ -551,9 +551,13 @@ def test_nb_teardown_refuses_resources_of_another_root():
                  bound_root=mine)
     assert r.deployment().root == mine
     w.jobs["77"] = _job("77", "audit", user=OTHER)          # a job of the other root slipped into the list
-    assert "refusing to delete job 77" in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
-    w.jobs["78"] = NS(job_id=78, settings=NS(deployment=None, tasks=[]))      # not a bundle job at all
+    assert "isn't in the bundle state" in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
+    r._dep.jobs["lab_x"] = "78"                             # in this root's state, but not a bundle job at all
+    w.jobs["78"] = NS(job_id=78, settings=NS(deployment=None, tasks=[]))
     assert "not a bundle job" in raises(lambda: r._destroy("job", "78", {}, None)) and not w.deleted
+    r._dep.jobs["lab_y"] = "77"                             # in this root's state, deployed from the other root
+    assert R.bundle_root(OTHER, "audit") in raises(lambda: r._destroy("job", "77", {}, None)) and not w.deleted
+    del r._dep.jobs["lab_x"], r._dep.jobs["lab_y"]
     assert "not the deployment root" in raises(lambda: r._destroy("bundle_folder", R.bundle_root(OTHER, "audit"),
                                                                    {}, None))
     r._destroy("job", "11", {}, None)                       # its own job: deleted
@@ -627,3 +631,132 @@ def test_nb_shell_records_and_binds_the_install_root():
     args = CLI.parse_args(["run"])
     assert CLI.merged_settings(args, {"catalog": "c", "root": "/Workspace/Users/u/.bundle/x/lab"})["root"] == \
         "/Workspace/Users/u/.bundle/x/lab"
+
+
+# ---------------------------------------------------------------------------------------------- every job write is proven
+class _Jobs:
+    """jobs API fake that records every write; jobs by ID with their deployment root."""
+
+    def __init__(self, roots: dict, schedule: bool = False):
+        self.roots, self.writes = roots, []
+        self.schedule = schedule
+
+    def get(self, jid):
+        jid = str(jid)
+        if jid not in self.roots:
+            raise NotFound(f"job {jid} does not exist")
+        root = self.roots[jid]
+        return NS(job_id=int(jid), run_as_user_name=None, settings=NS(
+            deployment=NS(kind="BUNDLE", metadata_file_path=root + "/state/metadata.json") if root else None,
+            schedule=NS(quartz_cron_expression="c") if self.schedule else None, parameters=[],
+            tasks=[NS(task_key="t", notebook_task=NS(notebook_path=f"{ROOT}/files/nb_{jid}", base_parameters={}))]))
+
+    def __getattr__(self, op):
+        if op in R.JOB_WRITES:
+            return lambda *a, **k: self.writes.append((op, a, k))
+        raise AttributeError(op)
+
+
+def _foreign_evidence_runner(action="uninstall"):
+    """A lab deployment at ROOT whose bundle state names, as lab_evidence, a job deployed from another root."""
+    r, w, *_ = make(action=action)
+    r._dep.jobs["lab_evidence"] = "8"
+    jobs = _Jobs({**{v: ROOT for k, v in r._dep.jobs.items() if k != "lab_evidence"},
+                  "8": R.bundle_root(OTHER, "lab")}, schedule=True)
+    w.jobs = jobs
+    return r, jobs
+
+
+def test_nb_foreign_evidence_job_stops_uninstall_before_any_change():
+    r, jobs = _foreign_evidence_runner()
+    other = R.bundle_root(OTHER, "lab")
+    for act in (lambda: r.teardown(apply=False), lambda: r.teardown(apply=True), lambda: r.uninstall()):
+        assert other in raises(act)
+        assert jobs.writes == []                          # no update (schedule), run_now or delete recorded
+    assert other in raises(lambda: r.unschedule_evidence(r._dep)) and jobs.writes == []
+
+
+def test_nb_foreign_job_in_the_run_path_stops_before_run_now_or_update():
+    r, jobs = _foreign_evidence_runner(action="run")
+    other = R.bundle_root(OTHER, "lab")
+    r.require_deployed_files = lambda *a, **k: None
+    r.reseal_inventory = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must stop before the seal"))
+    r.confirm = lambda text: True
+    assert other in raises(lambda: r.run()) and jobs.writes == []
+    assert other in raises(lambda: r.run_job("lab_evidence", {})) and jobs.writes == []
+    assert other in raises(lambda: R.Runner.schedule_evidence(r, r._dep, "s1", {"apps": {p: "a" for p in R.PERSONAS}},
+                                                                    "{}", [])) and jobs.writes == []
+    persona = r._dep.jobs["lab_persona_clinician"]
+    jobs.roots[persona] = other                           # a persona job of the other root: run_as never set
+    assert other in raises(lambda: r.ensure_run_as(int(persona), "1" * 8 + "-1111-1111-1111-" + "1" * 12,
+                                                  "clinician")) and jobs.writes == []
+    assert other in raises(lambda: r.evidence()) and jobs.writes == []
+
+
+def test_nb_own_jobs_still_work():
+    r, w, *_ = make(action="uninstall")
+    jobs = _Jobs({v: ROOT for v in r._dep.jobs.values()}, schedule=True)
+    w.jobs = jobs
+    r._dep.jobs["lab_evidence"] = "8"
+    jobs.roots["8"] = ROOT
+    r.require_own_jobs(r._dep)
+    jobs.schedule = True
+    seen = {"n": 0}
+    orig = jobs.get
+
+    def get(jid):                                         # the schedule reads back as removed after the update
+        j = orig(jid)
+        if jobs.writes:
+            j.settings.schedule = None
+        return j
+    jobs.get = get
+    assert r.unschedule_evidence(r._dep) == "schedule removed (verified)"
+    assert jobs.writes[0][0] == "update" and jobs.writes[0][2]["job_id"] == 8
+    app = "1" * 8 + "-1111-1111-1111-" + "1" * 12
+    persona = r._dep.jobs["lab_persona_clinician"]
+    jobs.get = lambda jid: NS(**{**vars(orig(jid)), "run_as_user_name": app if len(jobs.writes) > 1 else None})
+    assert r.ensure_run_as(int(persona), app, "clinician") == "bound"
+    assert jobs.writes[1][0] == "update" and jobs.writes[1][2]["job_id"] == int(persona)
+    jobs.get = orig
+    r._delete = lambda fn, get, what: fn()
+    r._gone = lambda fn, what: seen.__setitem__("n", seen["n"] + 1)
+    r._destroy("job", persona, {}, None)
+    assert jobs.writes[2] == ("delete", (), {"job_id": int(persona)}) and seen["n"] == 1
+
+
+def test_nb_every_job_write_goes_through_own_job():
+    """Grep-style: every jobs.update / reset / run_now / delete / submit call in the runner is inside job_write, and
+    every job_write call site and job permission change is preceded by the root proof."""
+    import ast
+    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
+    tree = ast.parse(src)
+    owner = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef):
+            for node in ast.walk(fn):
+                owner.setdefault(id(node), fn.name)
+    writes, perm_calls = [], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            f = node.func
+            base = f.value
+            if f.attr in R.JOB_WRITES and isinstance(base, ast.Attribute) and base.attr == "jobs":
+                writes.append((node.lineno, owner.get(id(node))))
+            if f.attr in ("set", "update") and isinstance(base, ast.Attribute) and base.attr == "permissions":
+                perm_calls.append((node.lineno, owner.get(id(node))))
+    assert writes == [], f"direct job writes outside job_write: {writes}"
+    assert "return getattr(self.w.jobs, op)(job_id=int(job_id), **kw)" in src
+    body = src.split("    def job_write(", 1)[1].split("\n    def ", 1)[0]
+    assert body.index("self.own_job(job_id)") < body.index("getattr(self.w.jobs, op)")
+    assert not re.search(r"\.jobs\.(update|reset|run_now|delete|submit|set_permissions|update_permissions)\(", src)
+    # job ACLs: none are changed today; the ACL helpers prove a 'jobs' object before any change
+    for fn in ("grant_source_read", "_remove_acl_entry"):
+        body = src.split(f"    def {fn}(", 1)[1].split("\n    def ", 1)[0]
+        assert 'if otype == "jobs":\n            self.own_job(oid)' in body, fn
+    assert {f for _, f in perm_calls} <= {"grant_warehouse_use", "grant_source_read", "_remove_acl_entry"}, perm_calls
+    assert R.JOB_WRITES == ("update", "reset", "run_now", "delete", "submit")
+    for other in ("lab_cli.py", "notebook_steps.py", "checks.py"):     # no other module writes to a job at all
+        text = open(os.path.join(REPO, "src", "lib", other)).read()
+        assert not re.search(r"\.jobs\.(update|reset|run_now|delete|submit|set_permissions|update_permissions)\(",
+                             text), other
+    assert issubclass(R.ForeignJob, R.Stop)

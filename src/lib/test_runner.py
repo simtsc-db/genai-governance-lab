@@ -14,6 +14,7 @@ from checks import identity_marker  # noqa: E402
 
 ACCOUNT = "0" * 8 + "-0000-0000-0000-" + "0" * 12
 ROOT = "/Workspace/Users/someone/.bundle/b/workspace"
+BUNDLE_DEP = NS(kind="BUNDLE", metadata_file_path=ROOT + "/state/metadata.json")   # a job deployed from ROOT
 
 
 class NotFound(Exception):
@@ -118,7 +119,7 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
            current_user=NS(me=lambda: NS(user_name="someone", groups=[NS(display="admins")])),
            tables=NS(get=lambda full: _uc_get(tables, full)),
            workspace=NS(get_status=lambda path: NS(object_type="NOTEBOOK")),
-           jobs=NS(get=lambda jid: NS(settings=NS(tasks=[NS(task_key="t", notebook_task=NS(
+           jobs=NS(get=lambda jid: NS(settings=NS(deployment=BUNDLE_DEP, tasks=[NS(task_key="t", notebook_task=NS(
                notebook_path=f"{ROOT}/files/src/notebooks/nb_{jid}", base_parameters={}))]))))
     fs = fs or FakeFS()
 

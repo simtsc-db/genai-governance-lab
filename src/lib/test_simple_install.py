@@ -15,7 +15,7 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner as R  # noqa: E402
 import lab_cli as CLI  # noqa: E402
-from test_runner import ACCOUNT, ROOT, NotFound, make, raises  # noqa: E402
+from test_runner import ACCOUNT, BUNDLE_DEP, ROOT, NotFound, make, raises  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -25,6 +25,10 @@ def _needs_sdk():
     import unittest
     if importlib.util.find_spec("databricks") is None or importlib.util.find_spec("databricks.sdk") is None:
         raise unittest.SkipTest("databricks-sdk not installed")
+
+
+def _job_gone(jid):
+    raise NotFound(f"job {jid} does not exist")
 
 
 def _wh(i, name, serverless=True, state="STOPPED", size="Small", wtype="PRO", tags=None):
@@ -184,10 +188,11 @@ class _Jobs:
         self.drop_params, self.drop_schedule = drop_params, drop_schedule
 
     def get(self, jid):
-        return NS(settings=NS(parameters=[NS(name=k, default=v) for k, v in self.params.items()],
+        return NS(settings=NS(deployment=BUNDLE_DEP, parameters=[NS(name=k, default=v) for k, v in self.params.items()],
                               schedule=self.schedule))
 
-    def update(self, jid, new_settings=None, fields_to_remove=None):
+    def update(self, job_id, new_settings=None, fields_to_remove=None):
+        jid = job_id
         self.updates.append((jid, new_settings, fields_to_remove))
         if fields_to_remove:
             self.schedule = None
@@ -1868,7 +1873,7 @@ def test_si_uninstall_finishes_everything_else_while_service_principals_wait_for
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])                                    # the deployment is gone
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)                                    # the deployment is gone
     r2._destroy = lambda *a: (_ for _ in ()).throw(AssertionError("nothing left to destroy"))
     out = r2.teardown(apply=True)
     assert out["phases"]["identities"] == "done"
@@ -1898,7 +1903,7 @@ def test_si_pending_identities_survive_a_folder_failure_after_the_store_was_drop
         r2, w2, *_ = make(fs=fs, tables=tables)
         r2.api, r2.w.service_principals = r.api, w.service_principals
         r2._dep = None
-        r2.w.jobs = NS(list=lambda name=None: [])                                # the deployment's jobs are gone
+        r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)                                # the deployment's jobs are gone
         r2._destroy = real
         return r2
     # a tampered checkpoint copy is refused (its checksum no longer matches), nothing more is done
@@ -1929,7 +1934,7 @@ def test_si_still_present_service_principal_keeps_the_checkpoint_open():
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)
     assert "account admin" in raises(lambda: r2.teardown(apply=True), R.PendingAccountAdmin)    # not yet deleted
     assert not R.unseal(fs.files[home[0]], "cp")["complete"]
 
@@ -2039,7 +2044,7 @@ def test_si_resume_after_account_admin_does_not_recreate_the_folder():
     r2, w2, *_ = make(fs=fs, tables=tables)
     r2.api, r2.w.service_principals = r.api, w.service_principals
     r2._dep = None
-    r2.w.jobs = NS(list=lambda name=None: [])
+    r2.w.jobs = NS(list=lambda name=None: [], get=_job_gone)
     r2.w.workspace = NS(get_status=lambda p: (_ for _ in ()).throw(NotFound(p)))
     r2.teardown(apply=True)
     assert not [p for p in fs.files if p.startswith(ROOT + "/")]                # nothing written under the folder
