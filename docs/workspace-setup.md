@@ -451,10 +451,14 @@ the declaring YAML file exists proves nothing about the IDs). So they are never 
   and run uninstall again.
 
 ### What else is checked by ID
-* The model service's **inference table** (`<prefix>_chat_payload`): `run` records that it was absent before the
-  first request and its Unity Catalog table ID when it first appears (sealed generation record). Uninstall drops it
-  only while it still has exactly that ID; a table that existed before, has no recorded ID or was replaced is kept
-  (manual review), and uninstall resumes once it is resolved.
+* The model service's **inference table** (`<prefix>_chat_payload`): `run` records whether it was absent before the
+  first request and, the first time the runner sees it (after each step, at the end of `run`, after `evidence`, at
+  the start of uninstall), its Unity Catalog table ID (sealed generation record). Uninstall drops it only while it
+  still has exactly that ID. A table that existed before the first run, has no recorded ID or was replaced is **left
+  for manual review**: never dropped, listed at the end, and with it the lab schema that holds it and the deployment
+  folder (its records); everything else is still removed, and uninstall resumes once you resolve them. Seen live: the
+  platform can create the table when Deploy creates the service, before the first run, so it can't be proven; then
+  drop the table by hand if it is the lab's, and run uninstall again.
 * The sandbox's **tables, functions and ABAC policies** (`lab_manifest`): the setup records each object's immutable
   Unity Catalog ID (table ID, function ID, policy ID) right after creating it; the teardown job drops an object only
   while its live ID matches. A replaced object, or a row from an older setup without an ID, is kept and listed for

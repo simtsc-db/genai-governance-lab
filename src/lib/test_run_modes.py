@@ -266,3 +266,102 @@ def test_rm_dashboard_is_generated_and_fields_bind():
     for d in DASH["datasets"]:
         assert all(ln.endswith("\n") for ln in d["queryLines"]) and not re.search(r"(?<!DISTINCT )\bFROM \w+\.\w+", "".join(
             d["queryLines"])), d["name"]                    # bare table names only
+
+
+def test_rm_inference_table_recorded_when_it_appears_after_the_last_step():
+    """Seen live: the platform writes the model service's inference table asynchronously, after the last step.
+    Its ID is recorded the first time the runner sees it: after each step, at the end of run, after evidence and at
+    the start of uninstall (before the checkpoint copies the record); a resumed uninstall takes the recorded ID."""
+    r, w, tables, fs, _ = make(action="uninstall")
+    r.generation(r._dep, create=True)
+    r.record_inference_absence(r._dep)                       # absent before the first request
+    full = r.inference_table_full()
+    tables.t[full] = {"rows": [], "props": {}, "id": "inf-late", "owner": "someone"}   # appears after the steps
+    r.seal_inference_table(r._dep)
+    assert r.generation_record(r._dep)["inference_table"]["table_id"] == "inf-late"
+    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
+    run = src.split("    def run(self, resume_id", 1)[1].split("\n    def ", 1)[0]
+    assert run.index("self.schedule_evidence(") < run.index("self.seal_inference_table(dep)") < \
+        run.index('self.register_end(dep, suite, "SUCCESS")')
+    ev = src.split("    def evidence(self, shown", 1)[1].split("\n    def ", 1)[0]
+    assert "self.seal_inference_table(dep)" in ev
+    td = src.split("    def teardown(self, apply: bool)", 1)[1].split("\n    def ", 1)[0]
+    assert td.index("self.seal_inference_table(dep)") < td.index('"inference_table": gen_rec.get("inference_table")')
+    assert 'cp["inference_table"] = gen_rec["inference_table"]' in td            # a resumed uninstall
+
+
+# ---------------------------------------------------------------------------------------------- uninstall resume
+def test_rm_store_dropped_in_progress_needs_the_sealed_checkpoints_proof():
+    sch = "cat.lab_s"
+    base = {"bundle_resources": [["model_service", "cat.lab_s.x_chat"], ["dashboard", "d1"],
+                                 ["runner_tables", sch], ["schema", sch], ["job", "2"]],
+            "phases": {"identities": "pending_account_admin",
+                       "destroyed": ["model_service:cat.lab_s.x_chat", "dashboard:d1"]},
+            "receipts": [{"kind": "service_principal", "state": "pending_account_admin"}]}
+    gone = {"receipts": False, "bindings": False}
+    assert R.store_dropped_in_progress(base, sch, gone)                   # the live case: runner_tables in progress
+    alt = json.loads(json.dumps(base))
+    alt["phases"]["destroyed"].remove("dashboard:d1")                     # an earlier resource isn't destroyed
+    assert not R.store_dropped_in_progress(alt, sch, gone)
+    assert not R.store_dropped_in_progress(base, sch, {"receipts": True, "bindings": False})   # a table is there
+    for ph in ("unresolved", None):                                       # the identities phase didn't finish
+        alt = json.loads(json.dumps(base))
+        alt["phases"]["identities"] = ph
+        assert not R.store_dropped_in_progress(alt, sch, gone)
+    alt = dict(base, receipts=[])                                         # no receipts kept in the checkpoint
+    assert not R.store_dropped_in_progress(alt, sch, gone)
+    alt = json.loads(json.dumps(base))
+    alt["phases"]["destroyed"].append(f"runner_tables:{sch}")             # already done: another path
+    assert not R.store_dropped_in_progress(alt, sch, gone)
+    assert not R.store_dropped_in_progress(None, sch, gone) and not R.store_dropped_in_progress(base, sch, {})
+
+
+def _runner_tables_case(inference_id):
+    r, w, tables, fs, _ = make(action="uninstall")
+    tables.t["cat.lab_s.lab_runner_steps"] = {"rows": [], "props": {R.KIND_PROP: "steps"}, "id": "s", "owner": "x"}
+    full = r.inference_table_full()
+    tables.t[full] = {"rows": [], "props": {}, "id": "inf-1", "owner": "x"}
+    dropped = []
+    st = NS(full={"receipts": "cat.lab_s.lab_identity_receipts", "bindings": "cat.lab_s.lab_persona_bindings"},
+            drop=lambda: dropped.append("store"))
+    saved = []
+    r.save_checkpoint = lambda cp, dep, root_too=True: saved.append(json.loads(json.dumps(cp, default=str)))
+    cp = {"deployment": r._dep.as_dict(), "inference_table": {"table": full, "absent_before": True,
+                                                               "table_id": inference_id}}
+    return r, tables, st, cp, dropped, saved, full
+
+
+def test_rm_unprovable_inference_table_is_left_and_the_rest_removed():
+    """Seen live: the inference table exists before the first run (Deploy creates it with the service), so no ID is
+    ever recorded. It is never dropped: left for manual review, with its schema and the deployment folder; every
+    other proven resource is still removed and uninstall ends listing what is left."""
+    r, tables, st, cp, dropped, saved, full = _runner_tables_case(None)   # no ID recorded
+    cp["inference_table"]["absent_before"] = False
+    assert r._destroy("runner_tables", "cat.lab_s", cp, st) is None        # the step itself completes
+    assert full in tables.t and "cat.lab_s.lab_runner_steps" not in tables.t and dropped == ["store"]
+    assert cp["left_for_manual_review"] == [["tables", "inference_table", full]]
+    assert "existed before the first run" in cp["left_reasons"][full]
+    # the schema: only the left table is still in it -> left too (never dropped); anything else in it -> stop
+    r.schema_inventory = lambda rid: {"table": [full.rsplit(".", 1)[-1]]}
+    sqls = []
+    r.sql = NS(run=lambda q, **k: sqls.append(q))
+    assert r._destroy("schema", "cat.lab_s", cp, None) == R.LEFT and not sqls
+    assert ["schemas", "lab", "cat.lab_s"] in cp["left_for_manual_review"]
+    r.schema_inventory = lambda rid: {"table": [full.rsplit(".", 1)[-1], "someone_elses"]}
+    assert "not empty" in raises(lambda: r._destroy("schema", "cat.lab_s", cp, None)) and not sqls
+    # the deployment folder is kept while anything is left
+    assert r._destroy("bundle_folder", r.bound_root(), cp, None) == R.LEFT
+    # a table that IS provable is still dropped by the same step (other test) and an ID mismatch is never dropped
+    r2, tables2, st2, cp2, dropped2, _, full2 = _runner_tables_case("other-id")
+    r2._destroy("runner_tables", "cat.lab_s", cp2, st2)
+    assert full2 in tables2.t and cp2["left_for_manual_review"][0][2] == full2
+
+
+def test_rm_runner_tables_records_the_store_drop_in_the_checkpoint():
+    r, tables, st, cp, dropped, saved, full = _runner_tables_case("inf-1")
+    r._destroy("runner_tables", "cat.lab_s", cp, st)
+    assert dropped == ["store"] and full not in tables.t and "cat.lab_s.lab_runner_steps" not in tables.t
+    assert saved and saved[0]["identity_store_dropped"]["tables"] == sorted(st.full.values())   # saved at once
+    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
+    td = src.split("    def teardown(self, apply: bool)", 1)[1].split("\n    def ", 1)[0]
+    assert 'bool((cp or {}).get("identity_store_dropped"))' in td and "store_dropped_in_progress(" in td

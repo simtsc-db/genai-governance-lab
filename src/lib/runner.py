@@ -156,6 +156,7 @@ UPGRADE_NOTE = ("the bundle inventory was sealed by the previous version, which 
                 "verified deploy (docs/workspace-setup.md, 'Upgrading from a previous-version seal'). Until then run "
                 "stops, and uninstall removes only what the old seal proves and leaves the rest for manual review")
 # the bundle resource kind each uninstall resource stands for (runner_tables live in the lab schema)
+LEFT = "left for manual review"                     # what a _destroy_* method returns for a resource it leaves
 RESOURCE_KIND = {"model_service": "model_services", "dashboard": "dashboards", "sql_warehouse": "sql_warehouses",
                  "runner_tables": "schemas", "schema": "schemas", "job": "jobs"}
 WAREHOUSE_CHOICES = {"existing": "warehouse/existing.yml", "created": "warehouse/lab_created.yml"}
@@ -1566,6 +1567,25 @@ def sealed_key(kind: str, rid, live: dict, sealed: dict | None) -> str:
     return keys[0]
 
 
+def store_dropped_in_progress(cp: dict | None, full_schema: str, exists: dict) -> bool:
+    """Pure: for an uninstall checkpoint written before the store drop was recorded in it (identity_store_dropped),
+    True only if the sealed checkpoint proves THIS uninstall dropped the identity store: its runner_tables step (the
+    only step that drops it) is the one in progress (every bundle resource before it destroyed, it not), the
+    identities phase finished with the receipts copied into the checkpoint, and both store tables are verifiably
+    absent. Anything else is not proof (the store guard stops)."""
+    if not cp:
+        return False
+    ph = cp.get("phases") or {}
+    done = set(ph.get("destroyed") or [])
+    order = [f"{k}:{r}" for k, r in cp.get("bundle_resources") or []]
+    key = f"runner_tables:{full_schema}"
+    if key not in order or key in done:
+        return False
+    before = order[:order.index(key)]
+    return (all(x in done for x in before) and ph.get("identities") in ("done", "pending_account_admin")
+            and bool(cp.get("receipts")) and exists and not any(exists.values()))
+
+
 def dep_mode_demo(cp: dict) -> bool:
     """The uninstall checkpoint's deployment is the lab target (it has the sandbox jobs and the model service)."""
     d = (cp or {}).get("deployment") or {}
@@ -2554,8 +2574,10 @@ class Runner:
             self.log(f"NOTE: {full} existed before this generation's first run: uninstall won't drop it")
 
     def seal_inference_table(self, dep: Deployment):
-        """When the inference table first appears (after a step), record its UC table ID once in the sealed
-        generation record. Never for a table that existed before, never overwritten."""
+        """The first time the runner sees the inference table (after each step, at the end of run, after evidence,
+        at the start of uninstall: the platform writes it asynchronously, often after the last step), record its UC
+        table ID once in the sealed generation record. Only for a table recorded absent before the first request;
+        never overwritten."""
         rec = (self.generation_record(dep) or {}).get("inference_table") or {}
         if not rec.get("absent_before") or rec.get("table_id") or rec.get("table") != self.inference_table_full():
             return
@@ -3647,6 +3669,7 @@ class Runner:
             raise
         if mode == "demo":
             self.schedule_evidence(dep, suite, ident, sealed, notes)
+            self.seal_inference_table(dep)       # it often appears only after the last step
         self.register_end(dep, suite, "SUCCESS")
         self.results(dep=dep, suite=suite)
         for n in notes:
@@ -3993,6 +4016,7 @@ class Runner:
                                           "persona_apps": chk["personas"], "sealed_table_ids": chk["sealed_table_ids"]})
         if r["state"] != "SUCCESS":
             raise Stop(f"{self.names['jobs']['lab_evidence']} ended {r['state']} ({r['url']})")
+        self.seal_inference_table(dep)
         try:                                               # the evidence results belong to that LAB run
             self.evolve_register(dep)
             self.refresh_register_counts(dep, chk["suite"])
@@ -4296,11 +4320,15 @@ class Runner:
             # This uninstall already dropped the store (recorded in the sealed checkpoint, whose checksum was verified
             # when it was loaded): its receipts live on in that checkpoint, e.g. for service principals still waiting
             # for an account admin while a later step (the folder cleanup) failed.
-            store_dropped = f"runner_tables:{self.cfg.full_schema}" in (ph.get("destroyed") or [])
+            store_dropped = f"runner_tables:{self.cfg.full_schema}" in (ph.get("destroyed") or []) or \
+                bool((cp or {}).get("identity_store_dropped"))
             try:
                 store_ok = False if store_dropped else st.open(create=False, verify_protection=False)
             except Stop:
-                if ph.get("identities") != "done":
+                if store_dropped_in_progress(cp, self.cfg.full_schema,
+                                             {k: self.tables.exists(f) for k, f in st.full.items()}):
+                    store_dropped = True             # proven by the sealed checkpoint, see store_dropped_in_progress
+                elif ph.get("identities") != "done":
                     raise
             if store_dropped and ph.get("identities") != "done":
                 self.log("the identity store was dropped earlier in this uninstall: the receipts of the sealed "
@@ -4375,6 +4403,8 @@ class Runner:
             self.log("UNINSTALL PLAN (nothing changed):\n" + json.dumps(report, indent=1, default=str))
             report["token"] = self.issue_token("uninstall plan", report)
             return report
+        if dep.mode == "demo" and gen and not self._resumed:
+            self.seal_inference_table(dep)        # first seen now (it appears asynchronously): before the copy below
         gen_rec = self.generation_record(dep) or {}
         cp = cp or {"version": 3, "binding": binding, "generation": gen, "deployment": dep.as_dict(), "phases": {},
                     "receipts": [], "bundle_resources": without_unproven(self.bundle_resources(dep, gen_rec), left, dep),
@@ -4383,6 +4413,9 @@ class Runner:
                     "left_for_manual_review": [list(x) for x in left]}
         if "inference_table" not in cp:            # a checkpoint of an earlier version: no recorded ID, manual review
             cp["inference_table"] = None
+        if not (cp.get("inference_table") or {}).get("table_id") and (gen_rec.get("inference_table") or {}).get(
+                "table_id"):
+            cp["inference_table"] = gen_rec["inference_table"]     # recorded since this uninstall first started
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         phases = cp["phases"]
@@ -4466,7 +4499,9 @@ class Runner:
             key = f"{kind}:{rid}"
             if key in done:
                 continue
-            self._destroy(kind, rid, cp, st if store_ok else None)
+            if self._destroy(kind, rid, cp, st if store_ok else None) == LEFT:
+                self.save_checkpoint(cp, dep)          # left for manual review (listed at the end), never removed
+                continue
             done.append(key)
             if kind == "bundle_folder":
                 # complete only after the folder is verifiably gone AND no identity waits for an account admin
@@ -4476,13 +4511,17 @@ class Runner:
                 self.save_checkpoint(cp, dep)
             self.log(f"deleted (verified): {kind} {rid}")
         if cp.get("left_for_manual_review"):
-            # everything the old seal proves is gone; the rest was never touched. Not complete: the deployment folder
-            # (its bundle state lists what is left) and this checkpoint are kept, so uninstall can resume
+            # everything proven is gone; the rest was never touched. Not complete: the deployment folder (its bundle
+            # state lists what is left) and this checkpoint are kept, so uninstall can resume once they are resolved
             self.save_checkpoint(cp, dep)
-            raise Unproven("uninstall removed everything the seal proves and left these for manual review (never "
-                           "changed):\n  " + "\n  ".join(f"{k} {key} ({v})" for k, key, v in
-                                                       cp["left_for_manual_review"])
-                           + f"\n{UPGRADE_NOTE.replace('<target>', self.cfg.target)}. The deployment folder is kept.")
+            why = cp.get("left_reasons") or {}
+            upgrade = any(str(v) not in why for _, _, v in cp["left_for_manual_review"])
+            raise Unproven("uninstall removed everything it can prove and left these for manual review (never "
+                           "changed):\n  " + "\n  ".join(f"{k} {key} ({v})" + (f": {why[str(v)]}" if str(v) in why
+                                                                                 else "")
+                                                       for k, key, v in cp["left_for_manual_review"])
+                           + (f"\n{UPGRADE_NOTE.replace('<target>', self.cfg.target)}." if upgrade else "")
+                           + "\nThe deployment folder is kept; resolve these by hand, then run uninstall again.")
         if not cp.get("complete") and all(f"{k}:{r}" in done for k, r in cp["bundle_resources"]) and \
                 phases.get("identities", "done") == "done":
             cp["complete"] = True                              # a resume that only had identities left
@@ -4879,29 +4918,58 @@ class Runner:
         model service's inference table (recorded absent before the first run and its ID when it appeared)."""
         cfg = self.cfg
         self.require_sealed("schemas", rid, cp)          # the runner's tables live only in the sealed lab schema
+        # every decision before the first drop: a table kept for manual review stops this step with nothing dropped
+        inference = None
+        if dep_mode_demo(cp):
+            try:
+                inference = self._inference_table_decision(cp)
+            except Stop as e:                         # never dropped: left for manual review, listed at the end
+                self.leave_for_manual_review(cp, "tables", "inference_table", self.inference_table_full(), str(e))
         if self.tables.exists(self.steps_table()):
             if self.tables.props(self.steps_table()).get(KIND_PROP) != "steps":
                 raise Stop(f"{self.steps_table()} has no runner marker: not dropped (manual review)")
             self.tables.drop(self.steps_table())
         if st:
             st.drop()
-        if dep_mode_demo(cp):
-            self._drop_inference_table(cp)
+            # recorded in the sealed checkpoint at once: if a later part of this step fails, the resume uses the
+            # checkpoint's receipts instead of stopping on a store whose tables are (now, by us) gone
+            cp["identity_store_dropped"] = {"tables": sorted(st.full.values()), "at": str(now())}
+            self.save_checkpoint(cp, self.bound_dep())
+        if inference:
+            self._drop_inference_table(cp, inference)
 
-    def _drop_inference_table(self, cp: dict):
-        """The model service's inference table, only if the generation recorded it absent before the first run and
-        recorded its UC table ID when it appeared, and the live table still has exactly that ID. Anything else:
-        kept, manual review (Stop; uninstall resumes once it is resolved)."""
+    def leave_for_manual_review(self, cp: dict, kind: str, key: str, rid: str, why: str):
+        """Record in the checkpoint that `rid` is left for manual review (never changed), with the reason; the
+        deployment folder is then kept, and uninstall ends listing it."""
+        left = cp.setdefault("left_for_manual_review", [])
+        if [kind, key, str(rid)] not in [list(x) for x in left]:
+            left.append([kind, key, str(rid)])
+        cp.setdefault("left_reasons", {})[str(rid)] = first_line(why, 300)
+        self.log(f"left for manual review: {kind} {rid} ({first_line(why, 200)})")
+
+    def _inference_table_decision(self, cp: dict) -> str | None:
+        """'drop' if the model service's inference table may be dropped (the generation recorded it absent before
+        the first run and recorded its UC table ID when it appeared, and the live table still has exactly that ID),
+        None if it is already gone. Anything else: kept, manual review (Stop; uninstall resumes once resolved)."""
         full = self.inference_table_full()
         proof = cp.get("inference_table") or {}
         ok = proof.get("absent_before") is True and bool(proof.get("table_id")) and proof.get("table") == full
         action, why = sealed_table_drop_decision(full, proof.get("table_id") if ok else None, self.w)
         if action == "gone":
-            return
+            return None
         if action != "drop" or not ok:
             raise Stop(f"inference table {full} is kept for manual review ("
                        + (why if ok else "no table ID recorded when it appeared, or it existed before the first run")
                        + "): drop it by hand if it is the lab's, then uninstall again")
+        return "drop"
+
+    def _drop_inference_table(self, cp: dict, decision: str | None = "check"):
+        """Drop the inference table after _inference_table_decision (decision 'check': decide now)."""
+        full = self.inference_table_full()
+        if decision == "check":
+            decision = self._inference_table_decision(cp)
+        if decision != "drop":
+            return
         self.tables.drop(full)
         self._gone(lambda: self.w.tables.get(full), f"table {full}")
 
@@ -4917,6 +4985,12 @@ class Runner:
             if is_not_found(e):
                 return
             raise Stop(f"couldn't list the contents of {rid} ({first_line(e, 150)}): not dropped")
+        kept = {f"table {str(v).rsplit('.', 1)[-1]}" for k, _, v in (cp.get("left_for_manual_review") or [])
+                if k == "tables" and str(v).startswith(rid + ".")}
+        if left and kept and set(left) <= kept:
+            # only what this uninstall left for manual review is still in it: the schema is left too, never dropped
+            self.leave_for_manual_review(cp, "schemas", "lab", rid, "holds " + ", ".join(sorted(left)))
+            return LEFT
         if left:
             raise Stop(f"schema {rid} is not empty after the scoped cleanup; not dropped. Review and remove by "
                        "hand, then uninstall again:\n  " + "\n  ".join(left[:50]))
@@ -4935,6 +5009,9 @@ class Runner:
     def _destroy_bundle_folder(self, rid, cp: dict, st: IdentityStore | None):
         """The bound deployment root, object by object, only what the sealed folder inventory proves."""
         cfg = self.cfg
+        if cp.get("left_for_manual_review"):
+            self.log(f"deployment folder {rid} kept: its bundle state and records list what is left for manual review")
+            return LEFT
         if not same_root(rid, self.bound_root()):
             raise Stop(f"refusing to delete {rid}: not the deployment root this run is bound to "
                        f"({self.bound_root()})")

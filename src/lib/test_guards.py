@@ -98,14 +98,16 @@ CALL_SITES = {
                                   ('self.require_sealed("dashboards", rid, cp)', "bundle_dashboard_check(")),
     "Runner._destroy_sql_warehouse": ("the lab's own SQL warehouse", "sealed inventory + the lab's name and tag",
                                       ('self.require_sealed("sql_warehouses", rid, cp)', "lab_warehouse_delete_check(")),
-    "Runner._destroy_runner_tables": ("runner tables (step log, identity store)", "sealed lab schema; step-log "
-                                      "marker; store creation record (IdentityStore.drop)",
-                                      ('self.require_sealed("schemas", rid, cp)', 'get(KIND_PROP) != "steps"')),
+    "Runner._destroy_runner_tables": ("runner tables (step log, identity store)", "sealed lab schema; the inference "
+                                      "table decided before any drop; step-log marker; store creation record "
+                                      "(IdentityStore.drop)",
+                                      ('self.require_sealed("schemas", rid, cp)', "self._inference_table_decision(cp)",
+                                       'get(KIND_PROP) != "steps"')),
     "Runner._drop_inference_table": ("the model service's inference table", "recorded absent before the first run, "
                                      "its UC table ID recorded when it appeared (sealed generation record, copied into "
-                                     "the checkpoint), live ID equal", ('proof.get("absent_before") is True',
-                                                                        "sealed_table_drop_decision(",
-                                                                        'if action != "drop" or not ok:')),
+                                     "the checkpoint), live ID equal (_inference_table_decision, taken before any "
+                                     "drop of the step)", ("self._inference_table_decision(cp)",
+                                                           'if decision != "drop":')),
     "Runner._destroy_schema": ("lab schema (drop, never CASCADE)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
