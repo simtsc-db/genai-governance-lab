@@ -18,7 +18,7 @@ import runner as R  # noqa: E402
 from test_runner import ROOT, NotFound, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-NOTEBOOKS = ("RUN.py", "UNINSTALL.py", "EVIDENCE.py")
+NOTEBOOKS = ("RUN.py", "RUN_AUDIT.py", "UNINSTALL.py", "EVIDENCE.py")
 ACC = "1" * 8 + "-2222-3333-4444-" + "5" * 12          # built, so no literal UUID sits in this file
 USER = "someone"
 
@@ -571,7 +571,7 @@ def test_nb_evidence_runs_only_the_checked_suite():
         return rep
     r.evidence_check = check
     r.run_job = lambda key, params: (st["jobs"].append(params), {"state": "SUCCESS", "url": "u"})[1]
-    r.results = lambda dep=None: {"rows": [], "suite": st["suite"]}
+    r.results = lambda dep=None, suite=None: {"rows": [], "suite": st["suite"]}
     shown = S.evidence_check(r)
     st["suite"] = "s2"                                        # a newer suite finished in between
     assert "has changed since" in _stops(lambda: S.evidence(r, shown)) and not st["jobs"]

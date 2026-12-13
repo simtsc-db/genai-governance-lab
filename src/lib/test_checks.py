@@ -548,7 +548,8 @@ def test_runner_results_summary_and_notes():
     assert "confirm manually" in restrict_admins_note(None)
     m = manual_steps(_cfg(), "someone")
     assert "labtest-clinician" in m and "labtest_all_facilities" in m and "manual_app_ids" in m
-    q_ = results_query({"datasets": [{"queryLines": ["SELECT 1 AS layer, 'x' AS test_id, 'p' AS persona"]}]})
+    q_ = results_query({"datasets": [{"name": "other", "queryLines": ["SELECT 2"]},
+                                     {"name": "results", "queryLines": ["SELECT 1 AS layer, 'x' AS test_id, 'p' AS persona"]}]})
     assert q_.endswith("ORDER BY layer, test_id, persona")
 
 
@@ -1284,6 +1285,7 @@ if __name__ == "__main__":
     from test_simple_install import *  # noqa: F401,F403,E402 - targets, runner flow and ./lab CLI
     from test_notebooks import *  # noqa: F401,F403,E402 - Git-folder notebooks: detection, step cells, confirmation
     from test_guards import *  # noqa: F401,F403,E402 - every destructive/modifying call site and its ownership proof
+    from test_run_modes import *  # noqa: F401,F403,E402 - run modes, the run register, RUN_AUDIT, the dashboard
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed, skipped = 0, 0
     for t in tests:

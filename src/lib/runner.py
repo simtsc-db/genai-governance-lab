@@ -26,8 +26,9 @@ Every Runner is bound to ONE deployment root (bound_root: the notebook's detecte
 install recorded, else this user's default bundle root). find_deployment only confirms a deployment at that root; a
 deployment, checkpoint, job or bundle folder of any other root is never chosen or removed (Stop, manual review).
 
-Two bundle targets, each with a fixed suite (no mode setting): `audit` (read-only checks, results schema, one job)
-and `lab` (sandbox + personas + every test). Settings: catalog, prefix, the SQL warehouse (the required bundle variable
+Two bundle targets: `audit` (read-only checks, results schema, one job) and `lab` (sandbox + personas + every test).
+Run modes: an audit install runs AUDIT; a lab install runs LAB (default) and AUDIT (run_mode AUDIT: only the
+read-only checks, no personas), both into the same tables; each run is one row of the run register (suite_runs). Settings: catalog, prefix, the SQL warehouse (the required bundle variable
 warehouse_id: the runner never picks compute, it uses exactly the deployed one) and, for the lab target, the account
 ID. Optional endpoints are discovered or SKIP with a reason.
 
@@ -83,7 +84,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
+from checks import (CATALOGUE_COLS, DEFAULT_PREFIX, GROUP_ROLES, RUN_MODES, PERSONA_GROUPS, PERSONAS, RESULTS_COLS,
                     RESULTS_TABLE_COLS, SETUP_STATUS_COLS, SUITE_RUNS_COLS, app_id, first_line, identity_marker,
                     group_identity_verdict, groups_named, is_marked, is_not_found, lab_names, load_catalogue, name, persona_identities, prefix_ok, principal,
                     q, sealed_table_drop_decision, verify_sealed_table_id)
@@ -128,7 +129,10 @@ SETTING_KEYS = [
     ("confirm", "no", "confirm (yes = make the changes preflight lists)"),
     ("manual_app_ids", "", "optional: existing persona app IDs clinician,pii_reader,outsider"),
     ("manual_groups", "", "optional: existing groups clinicians,pii_readers,all_facilities,outsiders"),
+    ("run_mode", "", "run mode: blank = the install's own (lab install: LAB, audit install: AUDIT); AUDIT on a lab "
+                     "install runs only the read-only workspace checks"),
 ]
+DEFAULT_RUN_MODE = {"lab": "LAB", "audit": "AUDIT"}      # what `run` (RUN notebook) runs on each install
 SETTINGS = ("catalog", "prefix", "warehouse_id", "account_id", "manual_app_ids", "manual_groups")
 # Every bundle resource kind the sealed inventory covers: kind -> {resource key: the source file declaring it} (the
 # source-counterpart check). Nothing the runner changes or deletes is trusted from the raw bundle state alone: its ID
@@ -218,10 +222,21 @@ class Config:
     confirm: bool = False
     manual_app_ids: tuple = ()
     manual_groups: tuple = ()
+    run_mode: str = ""              # AUDIT | LAB for run / preflight; blank = DEFAULT_RUN_MODE of the target
 
     @property
     def mode(self) -> str:
         return MODE_OF[self.target]
+
+    @property
+    def run_label(self) -> str:
+        """The mode this run records and runs: AUDIT or LAB."""
+        return self.run_mode or DEFAULT_RUN_MODE[self.target]
+
+    @property
+    def run_suite(self) -> str:
+        """The controls.yml suite of this run: audit | demo."""
+        return RUN_MODES[self.run_label]
 
     @property
     def schema(self) -> str:
@@ -275,7 +290,10 @@ def parse_config(raw: dict) -> Config:
                                                                                    "false", "") else _fail("yes or no"))
     check("manual_app_ids", lambda v: tuple(app_id(x).lower() for x in _csv(v)))
     check("manual_groups", lambda v: tuple(principal(x, "group") for x in _csv(v)))
+    check("run_mode", lambda v: v.upper() if v.upper() in ("", *RUN_MODES) else _fail("AUDIT or LAB (or blank)"))
     if not errors:
+        if out["target"] == "audit" and out["run_mode"] == "LAB":
+            errors.append("run_mode: LAB runs need the lab install (the audit install runs AUDIT only)")
         if out["target"] == "audit" and (out["manual_app_ids"] or out["manual_groups"]):
             errors.append("manual_app_ids / manual_groups: the audit target has no personas")
         errors += manual_identity_errors(out["manual_app_ids"], out["manual_groups"])
@@ -369,6 +387,19 @@ def match_deployment(cfg: Config, job_id, state: dict) -> str | None:
     return None
 
 
+JOB_PARAM_MODE = "{{job.parameters.mode}}"
+
+
+def deployed_task_mode(base_parameters: dict | None, job_parameters) -> str | None:
+    """The suite a deployed audit job runs by default: its task's `mode` base parameter, or, where that is the job
+    parameter reference (this version), the job parameter's deployed default (${bundle.target})."""
+    v = str((base_parameters or {}).get("mode") or "")
+    if v == JOB_PARAM_MODE:
+        v = next((str(getattr(x, "default", "") or "") for x in (job_parameters or []) if getattr(x, "name", "") == "mode"),
+                 "")
+    return v or None
+
+
 def suite_mode_of(value: str | None) -> str | None:
     """The suite a deployed audit job runs, from its `mode` base parameter (${bundle.target}: audit | lab)."""
     return {"audit": "audit", "lab": "demo", "demo": "demo"}.get(str(value or ""), value or None)
@@ -448,7 +479,8 @@ def find_deployment(w, cfg: Config, read_text, root: str) -> Deployment:
         wh = next((str(p.default or "") for p in (full.settings.parameters or []) if p.name == "warehouse_id"), "")
         matches.append(Deployment(root=posixpath.dirname(state_dir), state_dir=state_dir, target=target,
                                   source_root=source_root_of(nb.notebook_path if nb else None),
-                                  audit_mode=suite_mode_of((nb.base_parameters or {}).get("mode") if nb else None),
+                                  audit_mode=suite_mode_of(deployed_task_mode(nb.base_parameters if nb else None,
+                                                                              full.settings.parameters)),
                                   warehouse_id=wh, **st))
     foreign = [m for m in matches if not same_root(m.root, root)]
     matches = [m for m in matches if same_root(m.root, root)]
@@ -558,8 +590,9 @@ def found_from_state(target: str, root: str, state: dict, audit_job) -> Found:
     if bp.get("catalog") != cat or bp.get("schema") != sch:
         return bad(f"its audit job runs for {bp.get('catalog')}.{bp.get('schema')}, the bundle state says {full}",
                    warehouse_id=wh, **base)
-    if suite_mode_of(bp.get("mode")) != MODE_OF[target]:
-        return bad(f"its audit job runs the {bp.get('mode')} suite, not the {target} target's", warehouse_id=wh, **base)
+    dmode = deployed_task_mode(bp, getattr(st, "parameters", None))
+    if suite_mode_of(dmode) != MODE_OF[target]:
+        return bad(f"its audit job runs the {dmode} suite, not the {target} target's", warehouse_id=wh, **base)
     if not wh:
         return bad("its audit job has no warehouse_id (deployed without a SQL warehouse choice)", **base)
     try:
@@ -1106,8 +1139,29 @@ def guard_skip_rows(persona: str, reason: str, run_id: str, catalogue: dict, ts=
 
 
 def results_query(dashboard_json: dict) -> str:
-    """The dashboard's own dataset SQL (MISSING / PENDING included) plus a stable order."""
-    return "".join(dashboard_json["datasets"][0]["queryLines"]) + "\nORDER BY layer, test_id, persona"
+    """The dashboard's own `results` dataset SQL (one run, MISSING / PENDING included) plus a stable order. Its
+    parameters: mode (AUDIT | LAB), run (a run label) and run_id; see result_args."""
+    ds = next(d for d in dashboard_json["datasets"] if d["name"] == "results")
+    return "".join(ds["queryLines"]) + "\nORDER BY layer, test_id, persona"
+
+
+def result_args(mode: str, run_id: str | None = None) -> dict:
+    """The results dataset's parameters for one run: run_id, else the latest finished run of `mode`."""
+    return {"mode": mode, "run": "", "run_id": run_id or ""}
+
+
+REGISTER_COUNTS = {"n_pass": "PASS", "n_fail": "FAIL", "n_skip": "SKIP", "n_manual": "MANUAL", "n_info": "INFO",
+                   "n_pending": "PENDING", "n_missing": "MISSING"}
+
+
+def register_counts(counts: dict) -> dict:
+    """The register's count columns from {status: n} (summarize_results)."""
+    return {col: int(counts.get(st, 0)) for col, st in REGISTER_COUNTS.items()}
+
+
+def suite_mode_label(suite_modes: dict, run_id: str, default: str) -> str:
+    """AUDIT | LAB of a suite, from the generation record (suites of earlier versions: the install's own mode)."""
+    return (suite_modes or {}).get(run_id) or default
 
 
 def summarize_results(rows: list) -> dict:
@@ -1334,10 +1388,12 @@ def render_table(rows: list) -> str:
     return "\n".join(lines)
 
 
-def resume_decision(rows: list, plan: list, generation: str | None) -> tuple:
+def resume_decision(rows: list, plan: list, generation: str | None, keep=None) -> tuple:
     """(suite to resume or None, finished steps) from the step log of this deployment generation: the latest suite
-    whose plan isn't finished is resumed; if the latest suite finished, a new suite starts."""
-    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")]
+    whose plan isn't finished is resumed; if the latest suite finished, a new suite starts. keep(run_id) -> bool: only
+    suites of the requested run mode (an unfinished LAB run is never resumed by an AUDIT run, and vice versa)."""
+    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")
+            and (keep is None or keep(r["run_id"]))]
     if not mine:
         return None, set()
     latest = max(mine, key=lambda r: str(r.get("ts") or ""))["run_id"]
@@ -1347,9 +1403,10 @@ def resume_decision(rows: list, plan: list, generation: str | None) -> tuple:
     return None, set()
 
 
-def finished_suite(rows: list, plan: list, generation: str | None) -> str | None:
-    """The latest suite of this generation in the step log whose every plan step succeeded."""
-    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")]
+def finished_suite(rows: list, plan: list, generation: str | None, keep=None) -> str | None:
+    """The latest suite of this generation in the step log whose every plan step succeeded (keep: as above)."""
+    mine = [r for r in rows if generation and r.get("generation") == generation and r.get("run_id")
+            and (keep is None or keep(r["run_id"]))]
     by_suite = {}
     for r in mine:
         by_suite.setdefault(r["run_id"], []).append(r)
@@ -1929,6 +1986,19 @@ class Tables:
         self.sql.run(f"UPDATE {self._q(full)} SET {sets} WHERE {cond}",
                      args={**{f"s_{k}": v for k, v in values.items()}, **{f"w_{k}": v for k, v in where.items()}})
 
+    def columns(self, full: str) -> dict:
+        """{column: type} of a table (DESCRIBE; the partition / detail sections excluded)."""
+        out = {}
+        for r in self.sql.run(f"DESCRIBE TABLE {self._q(full)}"):
+            c = str(r.get("col_name") or "")
+            if not c or c.startswith("#"):
+                break
+            out[c] = str(r.get("data_type") or "").lower()
+        return out
+
+    def add_columns(self, full: str, columns: str):
+        self.sql.run(f"ALTER TABLE {self._q(full)} ADD COLUMNS ({columns})")
+
     def drop(self, full: str):
         self.sql.run(f"DROP TABLE {self._q(full)}")
 
@@ -2113,8 +2183,9 @@ class Runner:
 
     def __init__(self, w, spark=None, cfg: Config = None, log=print, display=None, read_text=None, write_text=None,
                  sleep=time.sleep, tables=None, list_dir=None, sql=None, confirm=None, docs_dir=None,
-                 bound_root=None):
+                 bound_root=None, started_from="shell"):
         self.w, self.spark, self.cfg, self.log = w, spark, cfg, log
+        self.started_from = started_from   # shell | git_folder: recorded in the run register
         self._bound_root = bound_root      # None: this user's default bundle root for the target (bundle_root)
         self.display = display or self._print_rows
         # Synchronous Workspace API, not the /Workspace FUSE mount: FUSE writes are flushed asynchronously, so a
@@ -2363,7 +2434,7 @@ class Runner:
         """Discovered optional endpoints {key: (name, reason)} (see pick_endpoints)."""
         if self._endpoints is None:
             vs = sv = None
-            if self.cfg.target == "lab":
+            if self.cfg.run_suite == "demo":
                 try:
                     vs = list(self.w.vector_search_endpoints.list_endpoints())
                 except Exception:  # noqa: BLE001 - reported as a SKIP reason
@@ -2372,7 +2443,7 @@ class Runner:
                 sv = list(self.w.serving_endpoints.list())
             except Exception:  # noqa: BLE001
                 sv = None
-            self._endpoints = pick_endpoints(self.cfg.target, vs, sv)
+            self._endpoints = pick_endpoints("lab" if self.cfg.run_suite == "demo" else "audit", vs, sv)
         return self._endpoints
 
     def _print_rows(self, rows: list):
@@ -2621,6 +2692,21 @@ class Runner:
             raise Stop(str(e)) from e
         self.tables.insert(full, row)
 
+    def guarded_results_update(self, dep: Deployment, full: str, where: dict, values: dict):
+        """Update rows of a protected results table (the run register) only after the same just-in-time UC identity
+        check as guarded_results_insert."""
+        table = full.rsplit(".", 1)[-1]
+        if table not in AUDIT_RESULT_TABLES:
+            raise Stop(f"{full} isn't a protected results table: write blocked")
+        ids = json.loads(self.sealed_results_ids(dep))
+        if table not in ids:
+            raise Stop(f"{full} has no sealed table ID for this generation: write blocked")
+        try:
+            verify_sealed_table_id(full, ids, self.w)
+        except RuntimeError as e:
+            raise Stop(str(e)) from e
+        self.tables.update(full, where, values)
+
     def audit_results_decisions(self, proofs: dict) -> list:
         """[(table, action, why)] for the audit results tables: action 'drop' (live UC ID equals the recorded one),
         'gone' (structured not-found), or 'manual' (no or incomplete proof, pre-existing, or replaced)."""
@@ -2687,7 +2773,10 @@ class Runner:
 
         def add(status, item, detail):
             rows.append((status, item, str(detail)))
-        rep = {"target": cfg.target}
+        rep = {"target": cfg.target, "run_mode": cfg.run_label}
+        lab_run = cfg.run_suite == "demo"          # LAB: personas, sandbox, every test; AUDIT: read-only checks only
+        add(ST_RUN, "run mode", f"{cfg.run_label}: " + ("personas, sandbox and every test" if lab_run else
+                                                         "the read-only workspace checks only, no personas"))
         me = self.me.user_name
         admin = self.is_admin()
         add(ST_RUN if admin else ST_STOP, "workspace admin",
@@ -2695,7 +2784,7 @@ class Runner:
         try:
             self.w.catalogs.get(cfg.catalog)
             add(ST_RUN, "catalog", f"{cfg.catalog} (schema {cfg.schema})")
-            if cfg.target == "lab":
+            if lab_run:
                 why = self.catalog_writers_check()
                 if why:
                     add(ST_STOP, "catalog write access", why)
@@ -2733,7 +2822,7 @@ class Runner:
             except Stop as e:
                 add(ST_STOP, "SQL warehouse", e)
         acc = ""
-        if cfg.target == "lab":
+        if lab_run:
             try:
                 acc = self.account_id()
             except Stop as e:
@@ -2789,11 +2878,11 @@ class Runner:
             from checks import ENFORCE_GATEWAY_KEY
             v = self.w.workspace_settings_v2.get_public_workspace_setting(ENFORCE_GATEWAY_KEY).as_dict()
             on = ((v.get("effective_boolean_val") or v.get("boolean_val") or {}).get("value"))
-            if on and cfg.target == "lab":
+            if on and lab_run:
                 add(ST_SKIP, "V-01, V-02, S-01, F-02", "Enforce Unity Gateway is on: legacy serving routes are disabled")
         except Exception:  # noqa: BLE001 - informational only
             pass
-        plan = run_plan(cfg.mode)
+        plan = run_plan(cfg.run_suite)
         if dep is not None:
             try:
                 resume, done = self.resume_point(dep, gen)
@@ -2804,7 +2893,7 @@ class Runner:
             add(ST_RUN, "suite", f"resume {resume} (finished: {', '.join(sorted(done)) or 'none'})" if resume
                 else "start a new suite")
             add(ST_RUN, "steps", " -> ".join(s_ for s_, _ in pending_steps(plan, done)))
-        if cfg.target == "lab":
+        if lab_run:
             add(ST_RUN, "evidence", f"one run of {self.names['jobs']['lab_evidence']} about {EVIDENCE_DELAY_H} h after "
                 "the suite (O-01 … O-03, G-04 PENDING until then); uninstall removes the schedule")
             try:
@@ -3395,15 +3484,102 @@ class Runner:
             self.guarded_results_insert(dep, t, {c: r[c] for c in RESULTS_COLS})  # typed: layer INT, ts TIMESTAMP
         return len(rows)
 
+    def run_suite_for(self, dep: Deployment) -> str:
+        """The suite this run runs (audit | demo): the requested run mode, which the deployment must support."""
+        if self.cfg.run_suite == "demo" and dep.mode != "demo":
+            raise Stop("LAB runs need the lab install; this is the audit install (it runs AUDIT only)")
+        return self.cfg.run_suite
+
+    def keep_mode(self, dep: Deployment, label: str | None = None):
+        """keep(run_id) for resume_decision / finished_suite: suites of one run mode (default: this run's)."""
+        modes = (self.generation_record(dep) or {}).get("suite_modes") or {}
+        default = "LAB" if dep.mode == "demo" else "AUDIT"
+        want = label or self.cfg.run_label
+        return lambda run_id: suite_mode_label(modes, run_id, default) == want
+
     def resume_point(self, dep: Deployment, gen: str | None = None) -> tuple:
-        """(unfinished suite of this generation to resume, its finished steps) or (None, set())."""
+        """(unfinished suite of this run mode and generation to resume, its finished steps) or (None, set())."""
         gen = gen if gen is not None else self.generation(dep)
         t = self.steps_table()
         if not gen or not self.tables.exists(t):
             return None, set()
         if self.tables.props(t).get(KIND_PROP) != "steps":
             raise Stop(f"{t} exists but wasn't created by this runner: not used")
-        return resume_decision(self.tables.rows(t), run_plan(dep.mode), gen)
+        return resume_decision(self.tables.rows(t), run_plan(self.cfg.run_suite), gen, self.keep_mode(dep))
+
+    # ---- the run register (suite_runs: one row per run) ---------------------------------------
+    def evolve_register(self, dep: Deployment):
+        """Add the register columns a suite_runs table of an earlier version lacks (additive only, after the sealed
+        table ID check); a column with another type stops the run (nothing written)."""
+        full = f"{self.cfg.full_schema}.suite_runs"
+        want = {c.split()[0]: c.split()[1].lower() for c in SUITE_RUNS_COLS.split(", ")}
+        if not self.tables.exists(full):
+            raise Stop(f"{full} doesn't exist: no run register yet")
+        self.require_sealed_results_ids(dep)
+        live = self.tables.columns(full)
+        bad = [f"{c} is {live[c]}, expected {t}" for c, t in want.items() if c in live and live[c] != t]
+        if bad:
+            raise Stop(f"{full} has incompatible columns ({'; '.join(bad)}): the run register isn't written")
+        missing = [f"{q(c)} {t.upper()}" for c, t in want.items() if c not in live]
+        if missing:
+            ids = json.loads(self.sealed_results_ids(dep))
+            try:
+                verify_sealed_table_id(full, ids, self.w)
+            except RuntimeError as e:
+                raise Stop(str(e)) from e
+            self.tables.add_columns(full, ", ".join(missing))
+            self.log(f"run register: added {len(missing)} column(s) to {full}")
+
+    def git_commit(self) -> str | None:
+        """The commit the runner runs from, where known: the Git folder's head (Repos API) or the checkout's."""
+        src = self.source_dir
+        try:
+            if src.startswith("/Workspace/"):
+                info = self.w.workspace.get_status(ws_path(src))
+                if str(_v(info.object_type)) == "REPO":
+                    return str(self.w.repos.get(int(info.object_id)).head_commit_id or "") or None
+                return None
+            import subprocess
+            out = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
+            return out.stdout.strip() or None if out.returncode == 0 else None
+        except Exception:  # noqa: BLE001 - informational
+            return None
+
+    def register_start(self, dep: Deployment, suite: str):
+        """The run's register row, written before the first job starts (a resumed run keeps its start time)."""
+        full = f"{self.cfg.full_schema}.suite_runs"
+        inv = self.live_inventory(dep.root) or {}
+        wid = self.warehouse()
+        try:
+            wname = str(getattr(self.w.warehouses.get(wid), "name", "") or wid)
+        except Exception:  # noqa: BLE001
+            wname = wid
+        row = {"mode": self.cfg.run_label, "status": "RUNNING", "run_by": self.me.user_name,
+               "started_from": self.started_from, "bundle_seq": inv.get("seq"), "git_commit": self.git_commit(),
+               "warehouse": wname}
+        row = {k: v for k, v in row.items() if v is not None}    # unknown stays NULL (no untyped NULL parameter)
+        if self.tables.rows(full, {"run_id": suite}):
+            self.guarded_results_update(dep, full, {"run_id": suite}, row)
+        else:
+            self.guarded_results_insert(dep, full, {"run_id": suite, "started_at": now(), **row,
+                                                    **register_counts({})})
+
+    def refresh_register_counts(self, dep: Deployment, suite: str):
+        """The register counts of a run, read again (after its evidence run filled the PENDING results)."""
+        counts = summarize_results(self.result_rows(suite))["counts"]
+        self.guarded_results_update(dep, f"{self.cfg.full_schema}.suite_runs", {"run_id": suite},
+                                    register_counts(counts))
+
+    def register_end(self, dep: Deployment, suite: str, status: str):
+        """Complete the register row: finished_at (UTC), status, counts (from this run's results)."""
+        full = f"{self.cfg.full_schema}.suite_runs"
+        try:
+            counts = summarize_results(self.result_rows(suite))["counts"]
+        except Exception as e:  # noqa: BLE001 - the row still records the end of the run
+            self.log(f"run register: counts not read ({first_line(e, 120)})")
+            counts = {}
+        self.guarded_results_update(dep, full, {"run_id": suite},
+                                    {"finished_at": now(), "status": status, **register_counts(counts)})
 
     def run(self, resume_id: str = "", shown: dict | None = None) -> str:
         """preflight -> confirm -> (lab: personas) -> suite steps -> (lab: evidence schedule) -> results.
@@ -3426,7 +3602,7 @@ class Runner:
                                                if pf.get("inventory") in ("redeploy", "unsealed") else ""))
         self.require_admin()
         dep = self.deployment()
-        mode = dep.mode
+        mode = self.run_suite_for(dep)
         self.require_own_jobs(dep, sealed=False)   # every job is the bound root's (the seal below is not yet there)
         self.require_deployed_files(dep, [k for _, k in run_plan(mode)])
         # The (first) seal comes before any other change, bound to the checksum preflight showed: a deployment record
@@ -3460,11 +3636,19 @@ class Runner:
         sealed = self.create_and_seal_results_tables(dep, retry=retry)
         self.ensure_steps_table()
         self.mark_generation(dep, "run", suite)
+        self.update_generation(dep, lambda r: r.setdefault("suite_modes", {}).__setitem__(suite, self.cfg.run_label))
+        self.evolve_register(dep)
+        self.register_start(dep, suite)
         notes = []
-        self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
+        try:
+            self._run_steps(dep, mode, suite, resume_id, ident, st, sealed)
+        except Exception:
+            self.register_end(dep, suite, "FAILED")
+            raise
         if mode == "demo":
             self.schedule_evidence(dep, suite, ident, sealed, notes)
-        self.results(dep=dep)
+        self.register_end(dep, suite, "SUCCESS")
+        self.results(dep=dep, suite=suite)
         for n in notes:
             self.log(f"[manual] {n}")
         return suite
@@ -3473,13 +3657,14 @@ class Runner:
         plan = run_plan(mode)
         done = self.done_steps(suite) if resume_id else set()
         todo = pending_steps(plan, done)
-        self.log(f"== suite run {suite} ({'lab' if mode == 'demo' else 'audit'} target); steps: {[s for s, _ in plan]}; "
+        self.log(f"== suite run {suite} ({self.cfg.run_label} run on the {dep.target} install); steps: {[s for s, _ in plan]}; "
                  f"running: {[s for s, _ in todo]}")
         if resume_id and not todo:
             self.log("nothing left to run for this suite")
             return suite
         params = self.base_params(suite, ident["groups"] if ident else None)
         params["sealed_table_ids"] = sealed
+        params["mode"] = "lab" if mode == "demo" else "audit"      # lab_audit's job parameter (AUDIT on a lab install)
         jobs = persona_jobs(self.w, dep) if mode == "demo" else {}
         if mode == "demo":
             added = self.grant_source_read(ident["apps"], st)
@@ -3769,7 +3954,7 @@ class Runner:
         t = self.steps_table()
         if not gen or not self.tables.exists(t):
             return None
-        return finished_suite(self.tables.rows(t), run_plan(dep.mode), gen)
+        return finished_suite(self.tables.rows(t), run_plan("demo"), gen, self.keep_mode(dep, "LAB"))
 
     def evidence_check(self, echo: bool = True) -> dict:
         """What `evidence` would do now (changes nothing): {suite, job, sealed_table_ids, personas} plus, when shown
@@ -3808,7 +3993,12 @@ class Runner:
                                           "persona_apps": chk["personas"], "sealed_table_ids": chk["sealed_table_ids"]})
         if r["state"] != "SUCCESS":
             raise Stop(f"{self.names['jobs']['lab_evidence']} ended {r['state']} ({r['url']})")
-        return self.results(dep=dep)
+        try:                                               # the evidence results belong to that LAB run
+            self.evolve_register(dep)
+            self.refresh_register_counts(dep, chk["suite"])
+        except Stop as e:                                  # the snapshot only: the dashboard counts live
+            self.log(f"run register: counts of {chk['suite']} not refreshed ({first_line(e, 150)})")
+        return self.results(dep=dep, suite=chk["suite"])
 
     def unschedule_evidence(self, dep: Deployment) -> str:
         jid = dep.jobs.get("lab_evidence")
@@ -3831,19 +4021,31 @@ class Runner:
         with open(os.path.join(here, "..", "dashboards", "results.lvdash.json")) as f:
             return json.load(f)
 
-    def result_rows(self) -> list:
+    def result_rows(self, suite: str | None = None) -> list:
+        """One run's results (the dashboard's `results` dataset): `suite`, else the latest finished run of this
+        run's mode (AUDIT | LAB)."""
         if not self.tables.exists(f"{self.cfg.full_schema}.suite_runs"):
             raise Stop(f"no suite has run in {self.cfg.full_schema} yet (run first)")
-        return self.sql.run(results_query(self.dashboard_json()), catalog=self.cfg.catalog, schema=self.cfg.schema)
+        return self.sql.run(results_query(self.dashboard_json()), args=result_args(self.cfg.run_label, suite),
+                            catalog=self.cfg.catalog, schema=self.cfg.schema)
 
-    def results(self, dep: Deployment | None = None) -> dict:
+    def all_result_rows(self) -> list:
+        """The results of every run in the register (oldest first), each run with its own MISSING / PENDING rows."""
+        t = f"{self.cfg.full_schema}.suite_runs"
+        if not self.tables.exists(t):
+            raise Stop(f"no suite has run in {self.cfg.full_schema} yet (run first)")
+        runs = sorted(self.tables.rows(t), key=lambda r: str(r.get("started_at") or ""))
+        return [row for r in runs for row in self.result_rows(r["run_id"])]
+
+    def results(self, dep: Deployment | None = None, suite: str | None = None) -> dict:
         dep = dep or self.deployment()             # deployment and target are checked before anything is read
-        rows = self.result_rows()
+        rows = self.result_rows(suite)
         s = summarize_results(rows)
         s["rows"] = rows
         self.display([{k: r.get(k) for k in ("test_id", "persona", "status", "expected", "observed", "title",
                                               "suite_run_id")} for r in rows])
-        self.log(f"latest suite {s['suite']} ({self.cfg.target} target): "
+        self.log(f"{'run' if suite else 'latest finished ' + self.cfg.run_label + ' run'} {s['suite']} "
+                 f"({s.get('mode') or self.cfg.run_label} on the {self.cfg.target} install): "
                  + ", ".join(f"{k} {v}" for k, v in s["counts"].items()))
         self.log(f"MISSING ({len(s['missing'])}): {', '.join(s['missing']) or 'none'}")
         self.log(f"PENDING ({len(s['pending'])}): {', '.join(s['pending']) or 'none'}"
@@ -3870,13 +4072,14 @@ class Runner:
 
     # ---- export ------------------------------------------------------------------------------
     def export(self, dep: Deployment) -> dict:
-        rows = self.result_rows()
+        """Every run of the register (the run history goes with the tables at uninstall; this CSV remains)."""
+        rows = self.all_result_rows()
         if not rows:
             raise Stop("the results query returned no rows; nothing to export")
         text = rows_csv(rows)
         suites = sorted({r["suite_run_id"] for r in rows if r.get("suite_run_id")})
         folder = f"/Workspace/Users/{self.me.user_name}/{EXPORT_DIR}"
-        base = f"{folder}/results-{self.cfg.full_schema}-{suites[0] if len(suites) == 1 else 'mixed'}"
+        base = f"{folder}/results-{self.cfg.full_schema}-{suites[0] if len(suites) == 1 else 'all-runs'}"
         out, n = base + ".csv", 1
         while self._exists(out):
             n += 1

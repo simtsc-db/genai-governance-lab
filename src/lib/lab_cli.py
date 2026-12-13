@@ -9,7 +9,10 @@
       writes the warehouse choice (.databricks/lab/warehouse/choice.yml), then `databricks bundle validate --strict`
       and `bundle deploy`.
   ./lab preflight            what run would do (changes nothing)
-  ./lab run                  preflight, confirm, then run (idempotent; resumes an unfinished suite)
+  ./lab run                  preflight, confirm, then run (idempotent; resumes an unfinished suite of that mode).
+                             Runs the install's own mode: LAB on a lab install, AUDIT on an audit install.
+  ./lab run --audit          lab install: an AUDIT run (only the read-only workspace checks, no personas) into the same
+                             tables and dashboard (--audit also for preflight and results)
   ./lab results              latest suite, MISSING / PENDING / MANUAL; writes evidence/results-<target>-<suite>.csv
   ./lab evidence             lab target: run the evidence job now for the latest finished suite
   ./lab uninstall [--plan]   plan, confirm, then remove everything the lab created (--plan: only the plan)
@@ -58,6 +61,8 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("--manual-app-ids", dest="manual_app_ids", help="optional: existing persona application IDs")
     p.add_argument("--manual-groups", dest="manual_groups", help="optional: existing persona account groups")
     p.add_argument("--plan", action="store_true", help="uninstall: show the plan only")
+    p.add_argument("--audit", action="store_true",
+                   help="run / preflight / results: AUDIT mode (on a lab install: the read-only checks, no personas)")
     p.add_argument("--yes", "-y", action="store_true", help="confirm without asking")
     a = p.parse_args(argv)
     if a.command == "evidence" and (a.target or a.target_opt) == "audit":
@@ -66,6 +71,8 @@ def parse_args(argv: list) -> argparse.Namespace:
         p.error("install needs a target: ./lab install audit | ./lab install lab")
     if a.command != "install" and a.create_warehouse:
         p.error("--create-warehouse is an install option")
+    if a.audit and a.command not in ("run", "preflight", "results"):
+        p.error("--audit is an option of run, preflight and results")
     if a.target and a.target_opt and a.target != a.target_opt:
         p.error("two different targets given")
     a.target = a.target or a.target_opt
@@ -119,9 +126,9 @@ def merged_settings(args, saved: dict) -> dict:
     return out
 
 
-def config_for(command: str, target: str, s: dict, confirm: bool = False):
+def config_for(command: str, target: str, s: dict, confirm: bool = False, run_mode: str = ""):
     action = {"uninstall": "uninstall", "install": "preflight"}.get(command, command)
-    return parse_config({"action": action, "target": target, "catalog": s.get("catalog", ""),
+    return parse_config({"action": action, "target": target, "catalog": s.get("catalog", ""), "run_mode": run_mode,
                          "prefix": s.get("prefix", "") or "lab", "warehouse_id": s.get("warehouse_id", ""),
                          "account_id": s.get("account_id", ""), "confirm": "yes" if confirm else "no",
                          "manual_app_ids": s.get("manual_app_ids", ""), "manual_groups": s.get("manual_groups", "")})
@@ -362,7 +369,7 @@ def main(argv: list, root: str = ROOT) -> int:
         if not s.get("catalog"):
             raise Stop(f"no saved settings for the {target} target: ./lab install {target}")
         cfg = config_for(args.command if not (args.command == "uninstall" and args.plan) else "uninstall-plan",
-                         target, s)
+                         target, s, run_mode="AUDIT" if args.audit else "")
         # bound to the root ./lab install recorded (settings of an earlier version: this user's default bundle root)
         r = Runner(workspace_client(s.get("profile") or None), None, cfg, confirm=confirmer(args),
                    bound_root=s.get("root") or None)

@@ -18,7 +18,9 @@
 # MAGIC
 # MAGIC Not here, on purpose: removing the lab is the **UNINSTALL** notebook (it removes only while its `confirm`
 # MAGIC widget is `true`; the default is `false`); the next-day evidence run (`lab` target, only if the scheduled one didn't
-# MAGIC happen) is the **EVIDENCE** notebook. The same runner (`src/lib/runner.py`) drives `./lab` in a shell.
+# MAGIC happen) is the **EVIDENCE** notebook. This notebook runs the install's own mode (lab install: LAB, audit install:
+# MAGIC AUDIT); an AUDIT run on a lab install is the **RUN_AUDIT** notebook. The same runner (`src/lib/runner.py`) drives
+# MAGIC `./lab` in a shell.
 
 # COMMAND ----------
 # MAGIC %pip install -q -c src/constraints.txt databricks-sdk pyyaml

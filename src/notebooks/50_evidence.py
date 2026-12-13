@@ -61,7 +61,7 @@ if SPACE:
 
 # The suite to correlate: evidence_run_id, else the latest demo suite with persona results.
 target = dbutils.widgets.get("evidence_run_id").strip() or (spark.sql(f"""
-    SELECT s.run_id FROM {T}.suite_runs s WHERE s.mode = 'demo'
+    SELECT s.run_id FROM {T}.suite_runs s WHERE s.mode IN ('LAB', 'demo')
       AND EXISTS (SELECT 1 FROM {T}.test_results r WHERE r.run_id = s.run_id AND r.persona <> 'admin')
     ORDER BY s.started_at DESC LIMIT 1""").collect() or [[None]])[0][0]
 rec = Recorder(spark, C, S, persona="admin", run_id=target or RUN, ids=SEALED, workspace=w)

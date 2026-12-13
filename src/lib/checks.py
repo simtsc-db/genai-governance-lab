@@ -44,7 +44,13 @@ RESULTS_COLS = ["run_id", "test_id", "layer", "title", "persona", "status", "exp
 RESULTS_TABLE_COLS = ("run_id STRING, test_id STRING, layer INT, title STRING, persona STRING, status STRING, "
                       "expected STRING, observed STRING, evidence STRING, doc_url STRING, ts TIMESTAMP")
 RESULTS_DDL = "CREATE TABLE IF NOT EXISTS {table} (" + RESULTS_TABLE_COLS + ")"
-SUITE_RUNS_COLS = "run_id STRING, mode STRING, started_at TIMESTAMP"
+# The run register: one row per run. mode is AUDIT or LAB (rows of earlier versions: audit / demo). The runner writes
+# the row when the run starts and completes it when it ends; a job run on its own only adds run_id, mode, started_at.
+# Additive only: an existing table gets the missing columns (sealed table ID checked first), never fewer or renamed.
+SUITE_RUNS_COLS = ("run_id STRING, mode STRING, started_at TIMESTAMP, finished_at TIMESTAMP, status STRING, "
+                   "run_by STRING, started_from STRING, bundle_seq BIGINT, git_commit STRING, warehouse STRING, "
+                   "n_pass INT, n_fail INT, n_skip INT, n_manual INT, n_info INT, n_pending INT, n_missing INT")
+RUN_MODES = {"LAB": "demo", "AUDIT": "audit"}       # run mode -> the controls.yml suite it runs
 CATALOGUE_COLS = "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING"
 SETUP_STATUS_COLS = "key STRING, value STRING"
 SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status"))
@@ -352,7 +358,8 @@ def register_suite(spark, catalog: str, schema: str, run_id: str, mode: str,
     ensure_table(runs, ids, workspace)
     guarded_sql_write(spark, runs,
                       f"""MERGE INTO {runs} t USING (SELECT :rid AS run_id, :mode AS mode, current_timestamp() AS started_at) s
-                          ON t.run_id = s.run_id WHEN NOT MATCHED THEN INSERT *""",
+                          ON t.run_id = s.run_id
+                          WHEN NOT MATCHED THEN INSERT (run_id, mode, started_at) VALUES (s.run_id, s.mode, s.started_at)""",
                       ids, workspace, {"rid": run_id, "mode": mode})
     refresh_rows(spark, f"{T}.test_catalogue", CATALOGUE_COLS, catalogue_rows(load_catalogue()), ids, workspace)
 
