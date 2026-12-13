@@ -6,6 +6,9 @@ resources:
       # Job-level parameters: the runner passes its values at run time (warehouse_id: always the deployed one).
       parameters:
         - {name: suite_run_id, default: ""}
+        # The suite: the install's own (audit | lab). On a lab install the runner passes `audit` for an AUDIT run
+        # (`./lab run --audit`, the RUN_AUDIT notebook): only the read-only workspace checks, no personas.
+        - {name: mode, default: "${bundle.target}"}
         - {name: warehouse_id, default: "${var.warehouse_id}"}
         - {name: ka_endpoint, default: ""}
         - {name: approved_builders, default: "${var.approved_builders}"}
@@ -21,8 +24,8 @@ resources:
               schema: ${resources.schemas.lab.name}
               expected_region: ${var.expected_region}
               max_token_days: "90"
-              # The target decides the suite: audit = admin checks only, lab = every test.
-              mode: ${bundle.target}
+              # The job parameter `mode` decides the suite: audit = admin checks only, lab = every test.
+              mode: "{{job.parameters.mode}}"
         - task_key: platform_probe
           depends_on: [{task_key: settings}]
           notebook_task:

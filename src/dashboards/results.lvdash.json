@@ -1,500 +1,1719 @@
 {
-  "datasets": [
+ "datasets": [
+  {
+   "name": "results",
+   "displayName": "Results of the selected run (MISSING / PENDING spelled out)",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "), res_expected AS (\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  FROM test_catalogue c CROSS JOIN sel s\n",
+    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), res_got AS (\n",
+    "  SELECT r.* FROM test_results r JOIN sel s ON r.run_id = s.run_id\n",
+    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
+    "), res AS (\n",
+    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
+    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
+    "         coalesce(g.expected, e.expected) AS expected,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
+    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
+    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
+    "           AS observed,\n",
+    "         g.doc_url, g.ts\n",
+    "  FROM res_expected e FULL OUTER JOIN res_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    ")\n",
+    "SELECT test_id, layer, CASE layer WHEN 1 THEN '1 Platform' WHEN 2 THEN '2 Data' WHEN 3 THEN '3 Models & Gateway' WHEN 4 THEN '4 Genie' WHEN 5 THEN '5 Agents, MCP & Search' WHEN 6 THEN '6 Cost' WHEN 7 THEN '7 Audit' ELSE 'other' END AS layer_name, CASE WHEN test_id IN ('D-06','D-07') THEN 'AI Functions' ELSE CASE left(test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS feature, title, persona, status, expected, observed,\n",
+    "       doc_url, ts, (SELECT run_id FROM sel) AS suite_run_id, (SELECT run_mode FROM sel) AS suite_mode,\n",
+    "       (SELECT run_label FROM sel) AS run_label\n",
+    "FROM res\n"
+   ],
+   "parameters": [
     {
-      "name": "latest",
-      "displayName": "Latest suite run: result per test and persona (MISSING / PENDING when absent)",
-      "queryLines": [
-        "WITH suite AS (\n",
-        "  SELECT run_id, mode, started_at FROM suite_runs ORDER BY started_at DESC LIMIT 1\n",
-        "), expected_rows AS (\n",
-        "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
-        "  FROM test_catalogue c CROSS JOIN suite s\n",
-        "  WHERE array_contains(split(c.modes, ','), s.mode)\n",
-        "), results AS (\n",
-        "  SELECT r.* FROM test_results r JOIN suite s ON r.run_id = s.run_id\n",
-        "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
-        "), merged AS (\n",
-        "  SELECT coalesce(r.test_id, e.test_id) AS test_id, coalesce(r.persona, e.persona) AS persona,\n",
-        "         coalesce(r.layer, e.layer) AS layer, coalesce(r.title, e.title) AS title,\n",
-        "         coalesce(r.expected, e.expected) AS expected,\n",
-        "         coalesce(r.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
-        "         coalesce(r.observed, CASE WHEN e.source = 'evidence' THEN 'evidence job not run for this suite yet (lab_evidence, next day)'\n",
-        "                                   ELSE 'no result in the latest suite run (job not run, or it failed before recording)' END) AS observed,\n",
-        "         r.doc_url, r.ts, (SELECT run_id FROM suite) AS suite_run_id, (SELECT mode FROM suite) AS suite_mode\n",
-        "  FROM expected_rows e FULL OUTER JOIN results r ON e.test_id = r.test_id AND e.persona = r.persona\n",
-        ")\n",
-        "SELECT test_id, layer,\n",
-        "  CASE layer WHEN 1 THEN '1 Platform' WHEN 2 THEN '2 Data' WHEN 3 THEN '3 Models & Gateway' WHEN 4 THEN '4 Genie'\n",
-        "             WHEN 5 THEN '5 Agents, MCP & Search' WHEN 6 THEN '6 Cost' WHEN 7 THEN '7 Audit' ELSE 'other' END AS layer_name,\n",
-        "  CASE WHEN test_id IN ('D-06','D-07') THEN 'AI Functions'\n",
-        "       ELSE CASE left(test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions'\n",
-        "            WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools'\n",
-        "            WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks'\n",
-        "            WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS feature,\n",
-        "  title, persona, status, expected, observed, doc_url, ts, suite_run_id, suite_mode\n",
-        "FROM merged"
-      ]
-    }
-  ],
-  "pages": [
-    {
-      "name": "results",
-      "displayName": "GenAI governance lab results",
-      "layout": [
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
         {
-          "widget": {
-            "name": "title",
-            "multilineTextboxSpec": {
-              "lines": [
-                "## GenAI governance lab"
-              ]
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 0,
-            "width": 6,
-            "height": 1
-          }
-        },
-        {
-          "widget": {
-            "name": "subtitle",
-            "multilineTextboxSpec": {
-              "lines": [
-                "Latest **suite run** only (shared run ID across setup, personas and audit). **PASS** = control behaved as expected \u00b7 **FAIL** = it didn't \u00b7 **SKIP** = prerequisite missing or the error didn't name the control under test (reason in Observed) \u00b7 **MANUAL** = see docs/manual-steps.md \u00b7 **INFO** = recorded, no verdict \u00b7 **PENDING** = evidence job or logs not in yet \u00b7 **MISSING** = expected for this suite but no result. Click a bar or use the filters to narrow the table."
-              ]
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 1,
-            "width": 6,
-            "height": 1
-          }
-        },
-        {
-          "widget": {
-            "name": "filter_status",
-            "queries": [
-              {
-                "name": "latest_status",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "status",
-                      "expression": "`status`"
-                    }
-                  ],
-                  "disaggregated": false
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "filter-multi-select",
-              "encodings": {
-                "fields": [
-                  {
-                    "fieldName": "status",
-                    "displayName": "Status",
-                    "queryName": "latest_status"
-                  }
-                ]
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Status"
-              }
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 2,
-            "width": 2,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "filter_persona",
-            "queries": [
-              {
-                "name": "latest_persona",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "persona",
-                      "expression": "`persona`"
-                    }
-                  ],
-                  "disaggregated": false
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "filter-multi-select",
-              "encodings": {
-                "fields": [
-                  {
-                    "fieldName": "persona",
-                    "displayName": "Persona",
-                    "queryName": "latest_persona"
-                  }
-                ]
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Persona"
-              }
-            }
-          },
-          "position": {
-            "x": 2,
-            "y": 2,
-            "width": 2,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "filter_feature",
-            "queries": [
-              {
-                "name": "latest_feature",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "feature",
-                      "expression": "`feature`"
-                    }
-                  ],
-                  "disaggregated": false
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "filter-multi-select",
-              "encodings": {
-                "fields": [
-                  {
-                    "fieldName": "feature",
-                    "displayName": "Feature",
-                    "queryName": "latest_feature"
-                  }
-                ]
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Feature"
-              }
-            }
-          },
-          "position": {
-            "x": 4,
-            "y": 2,
-            "width": 2,
-            "height": 2
-          }
-        },
-        {
-          "widget": {
-            "name": "status_bar",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "status",
-                      "expression": "`status`"
-                    },
-                    {
-                      "name": "count(test_id)",
-                      "expression": "COUNT(`test_id`)"
-                    }
-                  ],
-                  "disaggregated": false
-                }
-              }
-            ],
-            "spec": {
-              "version": 3,
-              "widgetType": "bar",
-              "encodings": {
-                "x": {
-                  "fieldName": "status",
-                  "scale": {
-                    "type": "categorical"
-                  },
-                  "displayName": "Status"
-                },
-                "y": {
-                  "fieldName": "count(test_id)",
-                  "scale": {
-                    "type": "quantitative"
-                  },
-                  "displayName": "Tests"
-                },
-                "color": {
-                  "fieldName": "status",
-                  "scale": {
-                    "type": "categorical",
-                    "mappings": [
-                      {
-                        "value": "PASS",
-                        "color": "#00A972"
-                      },
-                      {
-                        "value": "FAIL",
-                        "color": "#FF3621"
-                      },
-                      {
-                        "value": "SKIP",
-                        "color": "#919191"
-                      },
-                      {
-                        "value": "MANUAL",
-                        "color": "#FFAB00"
-                      },
-                      {
-                        "value": "INFO",
-                        "color": "#2272B4"
-                      },
-                      {
-                        "value": "PENDING",
-                        "color": "#8E7CC3"
-                      },
-                      {
-                        "value": "MISSING",
-                        "color": "#1B3139"
-                      }
-                    ]
-                  },
-                  "displayName": "Status"
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Tests by status (click a bar to filter)"
-              }
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 4,
-            "width": 2,
-            "height": 7
-          }
-        },
-        {
-          "widget": {
-            "name": "feature_bar",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "feature",
-                      "expression": "`feature`"
-                    },
-                    {
-                      "name": "status",
-                      "expression": "`status`"
-                    },
-                    {
-                      "name": "count(test_id)",
-                      "expression": "COUNT(`test_id`)"
-                    }
-                  ],
-                  "disaggregated": false
-                }
-              }
-            ],
-            "spec": {
-              "version": 3,
-              "widgetType": "bar",
-              "encodings": {
-                "x": {
-                  "fieldName": "feature",
-                  "scale": {
-                    "type": "categorical"
-                  },
-                  "displayName": "Feature"
-                },
-                "y": {
-                  "fieldName": "count(test_id)",
-                  "scale": {
-                    "type": "quantitative"
-                  },
-                  "displayName": "Tests"
-                },
-                "color": {
-                  "fieldName": "status",
-                  "scale": {
-                    "type": "categorical",
-                    "mappings": [
-                      {
-                        "value": "PASS",
-                        "color": "#00A972"
-                      },
-                      {
-                        "value": "FAIL",
-                        "color": "#FF3621"
-                      },
-                      {
-                        "value": "SKIP",
-                        "color": "#919191"
-                      },
-                      {
-                        "value": "MANUAL",
-                        "color": "#FFAB00"
-                      },
-                      {
-                        "value": "INFO",
-                        "color": "#2272B4"
-                      },
-                      {
-                        "value": "PENDING",
-                        "color": "#8E7CC3"
-                      },
-                      {
-                        "value": "MISSING",
-                        "color": "#1B3139"
-                      }
-                    ]
-                  },
-                  "displayName": "Status"
-                }
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Results by GenAI feature"
-              }
-            }
-          },
-          "position": {
-            "x": 0,
-            "y": 11,
-            "width": 2,
-            "height": 9
-          }
-        },
-        {
-          "widget": {
-            "name": "results_table",
-            "queries": [
-              {
-                "name": "main_query",
-                "query": {
-                  "datasetName": "latest",
-                  "fields": [
-                    {
-                      "name": "test_id",
-                      "expression": "`test_id`"
-                    },
-                    {
-                      "name": "feature",
-                      "expression": "`feature`"
-                    },
-                    {
-                      "name": "persona",
-                      "expression": "`persona`"
-                    },
-                    {
-                      "name": "status",
-                      "expression": "`status`"
-                    },
-                    {
-                      "name": "title",
-                      "expression": "`title`"
-                    },
-                    {
-                      "name": "expected",
-                      "expression": "`expected`"
-                    },
-                    {
-                      "name": "observed",
-                      "expression": "`observed`"
-                    },
-                    {
-                      "name": "doc_url",
-                      "expression": "`doc_url`"
-                    },
-                    {
-                      "name": "suite_run_id",
-                      "expression": "`suite_run_id`"
-                    }
-                  ],
-                  "disaggregated": true
-                }
-              }
-            ],
-            "spec": {
-              "version": 2,
-              "widgetType": "table",
-              "encodings": {
-                "columns": [
-                  {
-                    "fieldName": "test_id",
-                    "displayName": "Test"
-                  },
-                  {
-                    "fieldName": "feature",
-                    "displayName": "Feature"
-                  },
-                  {
-                    "fieldName": "persona",
-                    "displayName": "Persona"
-                  },
-                  {
-                    "fieldName": "status",
-                    "displayName": "Status"
-                  },
-                  {
-                    "fieldName": "title",
-                    "displayName": "Control"
-                  },
-                  {
-                    "fieldName": "expected",
-                    "displayName": "Expected"
-                  },
-                  {
-                    "fieldName": "observed",
-                    "displayName": "Observed"
-                  },
-                  {
-                    "fieldName": "doc_url",
-                    "displayName": "Docs"
-                  },
-                  {
-                    "fieldName": "suite_run_id",
-                    "displayName": "Suite run"
-                  }
-                ]
-              },
-              "frame": {
-                "showTitle": true,
-                "title": "Results"
-              }
-            }
-          },
-          "position": {
-            "x": 2,
-            "y": 4,
-            "width": 4,
-            "height": 16
-          }
+         "value": ""
         }
-      ]
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
     }
-  ]
+   ]
+  },
+  {
+   "name": "selection",
+   "displayName": "The selected run",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    ")\n",
+    "SELECT s.run_mode AS mode, s.run_label AS run, s.run_by, coalesce(s.status, 'FINISHED') AS status,\n",
+    "       (SELECT run_label FROM prev) AS previous_run, s.run_id\n",
+    "FROM sel s\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "mode_options",
+   "displayName": "Modes (MODE filter options)",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    ")\n",
+    "SELECT DISTINCT run_mode FROM runs ORDER BY run_mode\n"
+   ]
+  },
+  {
+   "name": "run_options",
+   "displayName": "Finished runs of the selected mode (RUN filter options)",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    ")\n",
+    "SELECT r.run_label, r.started_at FROM runs r CROSS JOIN pick p\n",
+    "WHERE r.run_mode = p.sel_mode AND r.finished ORDER BY r.started_at DESC\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "overview",
+   "displayName": "Latest AUDIT and LAB run",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), rc_expected AS (\n",
+    "  SELECT r.run_id, c.test_id, c.persona, c.source\n",
+    "  FROM runs r JOIN test_catalogue c\n",
+    "    ON array_contains(split(c.modes, ','), CASE r.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), rc_got AS (\n",
+    "  SELECT run_id, test_id, persona, status FROM test_results\n",
+    "  QUALIFY row_number() OVER (PARTITION BY run_id, test_id, persona ORDER BY ts DESC) = 1\n",
+    "), rc AS (\n",
+    "  SELECT coalesce(g.run_id, e.run_id) AS run_id,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status\n",
+    "  FROM rc_expected e FULL OUTER JOIN rc_got g\n",
+    "    ON e.run_id = g.run_id AND e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), run_counts AS (\n",
+    "  SELECT run_id, status, count(*) AS n FROM rc GROUP BY run_id, status\n",
+    "), latest AS (SELECT * FROM runs WHERE finished_rank = 1),\n",
+    "statuses AS (\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'PASS' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'FAIL' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'SKIP' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'MANUAL' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'INFO' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'PENDING' AS status FROM latest l\n",
+    "  UNION ALL\n",
+    "  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, 'MISSING' AS status FROM latest l\n",
+    ")\n",
+    "SELECT s.run_mode AS mode, concat(s.run_mode, ' \u00b7 ', s.run_label) AS run, s.run_by, s.status,\n",
+    "       coalesce(c.n, 0) AS tests\n",
+    "FROM statuses s LEFT JOIN run_counts c ON c.run_id = s.run_id AND c.status = s.status\n"
+   ]
+  },
+  {
+   "name": "run_history",
+   "displayName": "Runs of the selected mode",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "), rc_expected AS (\n",
+    "  SELECT r.run_id, c.test_id, c.persona, c.source\n",
+    "  FROM runs r JOIN test_catalogue c\n",
+    "    ON array_contains(split(c.modes, ','), CASE r.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), rc_got AS (\n",
+    "  SELECT run_id, test_id, persona, status FROM test_results\n",
+    "  QUALIFY row_number() OVER (PARTITION BY run_id, test_id, persona ORDER BY ts DESC) = 1\n",
+    "), rc AS (\n",
+    "  SELECT coalesce(g.run_id, e.run_id) AS run_id,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status\n",
+    "  FROM rc_expected e FULL OUTER JOIN rc_got g\n",
+    "    ON e.run_id = g.run_id AND e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), run_counts AS (\n",
+    "  SELECT run_id, status, count(*) AS n FROM rc GROUP BY run_id, status\n",
+    ")\n",
+    "SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from, coalesce(r.status, 'FINISHED') AS status,\n",
+    "       r.started_at, round((unix_timestamp(r.finished_at) - unix_timestamp(r.started_at)) / 60.0, 1) AS duration_min,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PASS'), 0) AS pass,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'FAIL'), 0) AS fail,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'SKIP'), 0) AS skip,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'MANUAL'), 0) AS manual,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'INFO'), 0) AS info,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PENDING'), 0) AS pending,\n",
+    "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'MISSING'), 0) AS missing,\n",
+    "       r.warehouse, r.git_commit, r.bundle_seq, r.run_id\n",
+    "FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode\n",
+    "ORDER BY r.started_at DESC\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "compare",
+   "displayName": "Selected run vs the previous run of the same mode",
+   "queryLines": [
+    "WITH runs0 AS (\n",
+    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
+    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
+    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
+    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
+    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
+    "  FROM suite_runs\n",
+    "), runs1 AS (\n",
+    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
+    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
+    "           AS finished_rank\n",
+    "  FROM runs1\n",
+    "), pick AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), cand AS (\n",
+    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
+    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
+    "  FROM runs r CROSS JOIN pick p\n",
+    "), sel AS (\n",
+    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
+    "), prev AS (\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
+    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "), cur_expected AS (\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  FROM test_catalogue c CROSS JOIN sel s\n",
+    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), cur_got AS (\n",
+    "  SELECT r.* FROM test_results r JOIN sel s ON r.run_id = s.run_id\n",
+    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
+    "), cur AS (\n",
+    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
+    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
+    "         coalesce(g.expected, e.expected) AS expected,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
+    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
+    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
+    "           AS observed,\n",
+    "         g.doc_url, g.ts\n",
+    "  FROM cur_expected e FULL OUTER JOIN cur_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), old_expected AS (\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  FROM test_catalogue c CROSS JOIN prev s\n",
+    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), old_got AS (\n",
+    "  SELECT r.* FROM test_results r JOIN prev s ON r.run_id = s.run_id\n",
+    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
+    "), old AS (\n",
+    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
+    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
+    "         coalesce(g.expected, e.expected) AS expected,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
+    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
+    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
+    "           AS observed,\n",
+    "         g.doc_url, g.ts\n",
+    "  FROM old_expected e FULL OUTER JOIN old_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    ")\n",
+    "SELECT coalesce(c.test_id, o.test_id) AS test_id, coalesce(c.persona, o.persona) AS persona,\n",
+    "       coalesce(c.title, o.title) AS title, o.status AS previous_status, c.status AS current_status,\n",
+    "       CASE WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'\n",
+    "            WHEN c.status = 'PASS' THEN 'now PASS' WHEN o.status = 'PASS' THEN 'no longer PASS' ELSE 'changed' END\n",
+    "         AS change, c.observed\n",
+    "FROM cur c FULL OUTER JOIN old o ON c.test_id = o.test_id AND c.persona = o.persona\n",
+    "WHERE (SELECT count(*) FROM prev) = 1 AND (c.status IS DISTINCT FROM o.status)\n",
+    "ORDER BY test_id, persona\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run",
+     "displayName": "run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "run_id",
+     "displayName": "run_id",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "pages": [
+  {
+   "name": "overview",
+   "displayName": "Overview",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "ov_title",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## GenAI governance lab: latest AUDIT and LAB run",
+        "AUDIT: the read-only workspace checks. LAB: the sandbox with personas and every test. This page always shows the latest finished run of each mode (the filters don't apply)."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "ov_bar",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "overview",
+         "fields": [
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "sum(tests)",
+           "expression": "SUM(`tests`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "status",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "Status"
+        },
+        "y": {
+         "fieldName": "sum(tests)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Tests"
+        },
+        "color": {
+         "fieldName": "run",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "Run"
+        }
+       },
+       "mark": {
+        "layout": "group"
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tests by status: latest AUDIT vs latest LAB"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 7,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "ov_table",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "overview",
+         "fields": [
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "run_by",
+           "expression": "`run_by`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "tests",
+           "expression": "`tests`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "run",
+          "displayName": "Run"
+         },
+         {
+          "fieldName": "run_by",
+          "displayName": "Run by"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "tests",
+          "displayName": "Tests"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Latest run per mode"
+       }
+      }
+     },
+     "position": {
+      "x": 7,
+      "y": 2,
+      "width": 5,
+      "height": 6
+     }
+    }
+   ]
+  },
+  {
+   "name": "history",
+   "displayName": "Run history",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "hist_trend",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "run_history",
+         "fields": [
+          {
+           "name": "started_at",
+           "expression": "`started_at`"
+          },
+          {
+           "name": "sum(pass)",
+           "expression": "SUM(`pass`)"
+          },
+          {
+           "name": "sum(fail)",
+           "expression": "SUM(`fail`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "line",
+       "encodings": {
+        "x": {
+         "fieldName": "started_at",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Run start"
+        },
+        "y": {
+         "fields": [
+          {
+           "fieldName": "sum(pass)",
+           "displayName": "PASS"
+          },
+          {
+           "fieldName": "sum(fail)",
+           "displayName": "FAIL"
+          }
+         ],
+         "scale": {
+          "type": "quantitative"
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "PASS and FAIL per run (selected mode)"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 5
+     }
+    },
+    {
+     "widget": {
+      "name": "hist_table",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "run_history",
+         "fields": [
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "mode",
+           "expression": "`mode`"
+          },
+          {
+           "name": "run_by",
+           "expression": "`run_by`"
+          },
+          {
+           "name": "started_from",
+           "expression": "`started_from`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "duration_min",
+           "expression": "`duration_min`"
+          },
+          {
+           "name": "pass",
+           "expression": "`pass`"
+          },
+          {
+           "name": "fail",
+           "expression": "`fail`"
+          },
+          {
+           "name": "skip",
+           "expression": "`skip`"
+          },
+          {
+           "name": "manual",
+           "expression": "`manual`"
+          },
+          {
+           "name": "info",
+           "expression": "`info`"
+          },
+          {
+           "name": "pending",
+           "expression": "`pending`"
+          },
+          {
+           "name": "missing",
+           "expression": "`missing`"
+          },
+          {
+           "name": "warehouse",
+           "expression": "`warehouse`"
+          },
+          {
+           "name": "git_commit",
+           "expression": "`git_commit`"
+          },
+          {
+           "name": "bundle_seq",
+           "expression": "`bundle_seq`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "run",
+          "displayName": "Run (UTC)"
+         },
+         {
+          "fieldName": "mode",
+          "displayName": "Mode"
+         },
+         {
+          "fieldName": "run_by",
+          "displayName": "Run by"
+         },
+         {
+          "fieldName": "started_from",
+          "displayName": "From"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "duration_min",
+          "displayName": "Minutes"
+         },
+         {
+          "fieldName": "pass",
+          "displayName": "PASS"
+         },
+         {
+          "fieldName": "fail",
+          "displayName": "FAIL"
+         },
+         {
+          "fieldName": "skip",
+          "displayName": "SKIP"
+         },
+         {
+          "fieldName": "manual",
+          "displayName": "MANUAL"
+         },
+         {
+          "fieldName": "info",
+          "displayName": "INFO"
+         },
+         {
+          "fieldName": "pending",
+          "displayName": "PENDING"
+         },
+         {
+          "fieldName": "missing",
+          "displayName": "MISSING"
+         },
+         {
+          "fieldName": "warehouse",
+          "displayName": "Warehouse"
+         },
+         {
+          "fieldName": "git_commit",
+          "displayName": "Commit"
+         },
+         {
+          "fieldName": "bundle_seq",
+          "displayName": "Deploy seq"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Runs of the selected mode, newest first"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 5,
+      "width": 12,
+      "height": 7
+     }
+    }
+   ]
+  },
+  {
+   "name": "results",
+   "displayName": "Results",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "res_sel",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "selection",
+         "fields": [
+          {
+           "name": "mode",
+           "expression": "`mode`"
+          },
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "run_by",
+           "expression": "`run_by`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "previous_run",
+           "expression": "`previous_run`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "mode",
+          "displayName": "Mode"
+         },
+         {
+          "fieldName": "run",
+          "displayName": "Run (UTC)"
+         },
+         {
+          "fieldName": "run_by",
+          "displayName": "Run by"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "previous_run",
+          "displayName": "Previous run of this mode"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Selected run"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "res_bar",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "results",
+         "fields": [
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "count(test_id)",
+           "expression": "COUNT(`test_id`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "status",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "Status"
+        },
+        "y": {
+         "fieldName": "count(test_id)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Tests"
+        },
+        "color": {
+         "fieldName": "status",
+         "scale": {
+          "type": "categorical",
+          "mappings": [
+           {
+            "value": "PASS",
+            "color": "#00A972"
+           },
+           {
+            "value": "FAIL",
+            "color": "#FF3621"
+           },
+           {
+            "value": "SKIP",
+            "color": "#919191"
+           },
+           {
+            "value": "MANUAL",
+            "color": "#FFAB00"
+           },
+           {
+            "value": "INFO",
+            "color": "#2272B4"
+           },
+           {
+            "value": "PENDING",
+            "color": "#8E7CC3"
+           },
+           {
+            "value": "MISSING",
+            "color": "#1B3139"
+           }
+          ]
+         },
+         "displayName": "Status"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tests by status"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 12,
+      "height": 4
+     }
+    },
+    {
+     "widget": {
+      "name": "res_table",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "results",
+         "fields": [
+          {
+           "name": "test_id",
+           "expression": "`test_id`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "layer_name",
+           "expression": "`layer_name`"
+          },
+          {
+           "name": "persona",
+           "expression": "`persona`"
+          },
+          {
+           "name": "feature",
+           "expression": "`feature`"
+          },
+          {
+           "name": "title",
+           "expression": "`title`"
+          },
+          {
+           "name": "expected",
+           "expression": "`expected`"
+          },
+          {
+           "name": "observed",
+           "expression": "`observed`"
+          },
+          {
+           "name": "doc_url",
+           "expression": "`doc_url`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "test_id",
+          "displayName": "Test"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "layer_name",
+          "displayName": "Layer"
+         },
+         {
+          "fieldName": "persona",
+          "displayName": "Persona"
+         },
+         {
+          "fieldName": "feature",
+          "displayName": "Feature"
+         },
+         {
+          "fieldName": "title",
+          "displayName": "Title"
+         },
+         {
+          "fieldName": "expected",
+          "displayName": "Expected"
+         },
+         {
+          "fieldName": "observed",
+          "displayName": "Observed"
+         },
+         {
+          "fieldName": "doc_url",
+          "displayName": "Docs"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Results of the selected run, test by test"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 6,
+      "width": 12,
+      "height": 9
+     }
+    }
+   ]
+  },
+  {
+   "name": "compare",
+   "displayName": "Compare",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "cmp_sel",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "selection",
+         "fields": [
+          {
+           "name": "mode",
+           "expression": "`mode`"
+          },
+          {
+           "name": "run",
+           "expression": "`run`"
+          },
+          {
+           "name": "run_by",
+           "expression": "`run_by`"
+          },
+          {
+           "name": "status",
+           "expression": "`status`"
+          },
+          {
+           "name": "previous_run",
+           "expression": "`previous_run`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "mode",
+          "displayName": "Mode"
+         },
+         {
+          "fieldName": "run",
+          "displayName": "Run (UTC)"
+         },
+         {
+          "fieldName": "run_by",
+          "displayName": "Run by"
+         },
+         {
+          "fieldName": "status",
+          "displayName": "Status"
+         },
+         {
+          "fieldName": "previous_run",
+          "displayName": "Previous run of this mode"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Selected run and the previous run of the same mode"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "cmp_table",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "compare",
+         "fields": [
+          {
+           "name": "test_id",
+           "expression": "`test_id`"
+          },
+          {
+           "name": "persona",
+           "expression": "`persona`"
+          },
+          {
+           "name": "change",
+           "expression": "`change`"
+          },
+          {
+           "name": "previous_status",
+           "expression": "`previous_status`"
+          },
+          {
+           "name": "current_status",
+           "expression": "`current_status`"
+          },
+          {
+           "name": "title",
+           "expression": "`title`"
+          },
+          {
+           "name": "observed",
+           "expression": "`observed`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "test_id",
+          "displayName": "Test"
+         },
+         {
+          "fieldName": "persona",
+          "displayName": "Persona"
+         },
+         {
+          "fieldName": "change",
+          "displayName": "Change"
+         },
+         {
+          "fieldName": "previous_status",
+          "displayName": "Previous"
+         },
+         {
+          "fieldName": "current_status",
+          "displayName": "Selected"
+         },
+         {
+          "fieldName": "title",
+          "displayName": "Title"
+         },
+         {
+          "fieldName": "observed",
+          "displayName": "Observed now"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tests whose status changed (empty: none changed, or no previous run of this mode)"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 12,
+      "height": 9
+     }
+    }
+   ]
+  },
+  {
+   "name": "filters",
+   "displayName": "Filters",
+   "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "filter_mode",
+      "queries": [
+       {
+        "name": "opts_mode",
+        "query": {
+         "datasetName": "mode_options",
+         "fields": [
+          {
+           "name": "run_mode",
+           "expression": "`run_mode`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_results",
+        "query": {
+         "datasetName": "results",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_selection",
+        "query": {
+         "datasetName": "selection",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_run_options",
+        "query": {
+         "datasetName": "run_options",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_run_history",
+        "query": {
+         "datasetName": "run_history",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_mode_compare",
+        "query": {
+         "datasetName": "compare",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-single-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "run_mode",
+          "displayName": "MODE",
+          "queryName": "opts_mode"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_results"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_selection"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_run_options"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_run_history"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_compare"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "MODE"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "filter_run",
+      "queries": [
+       {
+        "name": "opts_run",
+        "query": {
+         "datasetName": "run_options",
+         "fields": [
+          {
+           "name": "run_label",
+           "expression": "`run_label`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_results",
+        "query": {
+         "datasetName": "results",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_selection",
+        "query": {
+         "datasetName": "selection",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_run_options",
+        "query": {
+         "datasetName": "run_options",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_run_history",
+        "query": {
+         "datasetName": "run_history",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_run_compare",
+        "query": {
+         "datasetName": "compare",
+         "parameters": [
+          {
+           "name": "run",
+           "keyword": "run"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-single-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "run_label",
+          "displayName": "RUN",
+          "queryName": "opts_run"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_results"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_selection"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_run_options"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_run_history"
+         },
+         {
+          "parameterName": "run",
+          "queryName": "p_run_compare"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "RUN"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    }
+   ]
+  }
+ ]
 }

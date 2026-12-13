@@ -30,6 +30,7 @@ CALL_SITES = {
     "Tables.insert": ("table rows (primitive)", "callers below", PRIMITIVE),
     "Tables.update": ("table rows (primitive)", "callers below", PRIMITIVE),
     "Tables.drop": ("table (primitive)", "callers below", PRIMITIVE),
+    "Tables.add_columns": ("table columns (primitive, additive only)", "callers below", PRIMITIVE),
     # identity store (two tables in the lab schema)
     "IdentityStore.open": ("identity store tables", "created only when neither the creation record nor the tables "
                            "exist; then the record (table IDs, store marker) is written",
@@ -53,6 +54,11 @@ CALL_SITES = {
                                               "after creation", ("absence proof",)),
     "Runner.guarded_results_insert": ("results table rows", "sealed table ID verified right before the write",
                                       ("verify_sealed_table_id(",)),
+    "Runner.guarded_results_update": ("results table rows (the run register)", "sealed table ID verified right "
+                                      "before the write", ("verify_sealed_table_id(",)),
+    "Runner.evolve_register": ("suite_runs columns (added, never removed or retyped)", "sealed table ID verified "
+                               "right before the ALTER; incompatible types stop", ("verify_sealed_table_id(full, ids",
+                                                                                   "if bad:")),
     "Runner.teardown_audit_results": ("results tables (drop)", "exact sealed / live table ID match",
                                       ("self.audit_results_decisions(",)),
     # step log
@@ -92,24 +98,27 @@ CALL_SITES = {
                                   ('self.require_sealed("dashboards", rid, cp)', "bundle_dashboard_check(")),
     "Runner._destroy_sql_warehouse": ("the lab's own SQL warehouse", "sealed inventory + the lab's name and tag",
                                       ('self.require_sealed("sql_warehouses", rid, cp)', "lab_warehouse_delete_check(")),
-    "Runner._destroy_runner_tables": ("runner tables (step log, identity store)", "sealed lab schema; step-log "
-                                      "marker; store creation record (IdentityStore.drop)",
-                                      ('self.require_sealed("schemas", rid, cp)', 'get(KIND_PROP) != "steps"')),
+    "Runner._destroy_runner_tables": ("runner tables (step log, identity store)", "sealed lab schema; the inference "
+                                      "table decided before any drop; step-log marker; store creation record "
+                                      "(IdentityStore.drop)",
+                                      ('self.require_sealed("schemas", rid, cp)', "self._inference_table_decision(cp)",
+                                       'get(KIND_PROP) != "steps"')),
     "Runner._drop_inference_table": ("the model service's inference table", "recorded absent before the first run, "
                                      "its UC table ID recorded when it appeared (sealed generation record, copied into "
-                                     "the checkpoint), live ID equal", ('proof.get("absent_before") is True',
-                                                                        "sealed_table_drop_decision(",
-                                                                        'if action != "drop" or not ok:')),
-    "Runner._destroy_schema": ("lab schema (drop, never CASCADE)", "sealed inventory + empty",
+                                     "the checkpoint), live ID equal (_inference_table_decision, taken before any "
+                                     "drop of the step)", ("self._inference_table_decision(cp)",
+                                                           'if decision != "drop":')),
+    "Runner._destroy_schema": ("lab schema (Unity Catalog API delete, never force)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
                                       ("same_root(rid, self.bound_root())", "self.folder_inventory(rid, cp)")),
 }
-SCANNED = ("src/lib/runner.py", "src/lib/notebook_steps.py", "src/lib/lab_cli.py", "RUN.py", "UNINSTALL.py",
+SCANNED = ("src/lib/runner.py", "src/lib/notebook_steps.py", "src/lib/lab_cli.py", "RUN.py", "RUN_AUDIT.py", "UNINSTALL.py",
            "EVIDENCE.py")
 WRITE_ATTRS = {"delete", "trash", "create", "patch", "update", "set", "put", "run_now", "submit", "reset", "upload",
                "mkdirs", "update_rule_set", "drop", "insert", "cancel_run", "import_", "update_permissions",
-               "set_permissions", "start", "stop", "edit", "update_rule_set", "rmtree", "remove", "unlink"}
+               "set_permissions", "start", "stop", "edit", "update_rule_set", "rmtree", "remove", "unlink",
+               "add_columns"}
 RECV = re.compile(r"^(self\.)?(r\.)?(w|tables|acp|shutil|os)(\.|$)")
 SQL_W = re.compile(r"^\s*(DROP|CREATE|INSERT|UPDATE|DELETE|MERGE|GRANT|REVOKE|ALTER|TRUNCATE)\b", re.I)
 
@@ -201,7 +210,7 @@ def test_g_every_change_is_guarded():
         text = open(os.path.join(REPO, path)).read()
         if path != "src/lib/runner.py":
             continue
-        for prim in ("tables.create(", "tables.insert(", "tables.update(", "tables.drop("):
+        for prim in ("tables.create(", "tables.insert(", "tables.update(", "tables.drop(", "tables.add_columns("):
             for m in re.finditer(re.escape(prim), text):
                 line = text.count("\n", 0, m.start()) + 1
                 qual = next((q for ln, q, _ in scan(path) if ln == line), None)

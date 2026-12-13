@@ -97,7 +97,11 @@ def test_si_lab_resources_attach_only_to_the_lab_target_and_carry_no_identity():
     assert R.lab_schema("lab", "audit") == "lab_genai_audit" and R.lab_schema("abc", "lab") == "abc_genai_lab"
     audit = _yaml("resources/lab_audit.job.yml")["resources"]["jobs"]["lab_audit"]
     settings = next(t for t in audit["tasks"] if t["task_key"] == "settings")
-    assert settings["notebook_task"]["base_parameters"]["mode"] == "${bundle.target}"
+    # the suite comes from the job parameter `mode` (default: the target), so a lab install can also run AUDIT
+    assert settings["notebook_task"]["base_parameters"]["mode"] == "{{job.parameters.mode}}"
+    params = {p["name"]: p["default"] for p in _yaml("resources/lab_audit.job.yml")["resources"]["jobs"]["lab_audit"]
+              ["parameters"]}
+    assert params["mode"] == "${bundle.target}"
 
 
 def test_si_old_scripts_and_overlays_are_gone():
@@ -113,7 +117,7 @@ def test_si_old_scripts_and_overlays_are_gone():
 def test_si_no_warehouse_discovery_remains():
     """The lab never picks compute: no automatic warehouse selection in the runner, CLI, RUN notebook or docs."""
     assert not hasattr(R, "pick_warehouse")
-    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "src/lib/notebook_steps.py", "RUN.py", "UNINSTALL.py",
+    files = ["src/lib/runner.py", "src/lib/lab_cli.py", "src/lib/notebook_steps.py", "RUN.py", "RUN_AUDIT.py", "UNINSTALL.py",
              "EVIDENCE.py", "databricks.yml", "README.md"] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "docs", "*.md"))] + \
         [os.path.relpath(p, REPO) for p in glob.glob(os.path.join(REPO, "resources", "**", "*.yml"), recursive=True)]
@@ -1259,7 +1263,7 @@ def test_si_results_report_the_live_evidence_state():
     w.jobs = NS(get=lambda jid: NS(settings=NS(
         schedule=NS(quartz_cron_expression="0 0 7 12 12 ? 2026"),
         parameters=[NS(name="evidence_run_id", default="suite-b")])))
-    r.result_rows = lambda: [{"test_id": "O-01", "persona": "admin", "status": "PENDING", "suite_run_id": "suite-b"}]
+    r.result_rows = lambda suite=None: [{"test_id": "O-01", "persona": "admin", "status": "PENDING", "suite_run_id": "suite-b"}]
     logs = []
     r.log = logs.append
     out = r.results()

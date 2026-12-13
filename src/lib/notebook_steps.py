@@ -27,7 +27,10 @@ from runner import (NO_CHOICE, TARGETS, Ambiguous, NoDeployment, NotConfirmed, R
                     detect_deployments, git_folder_mismatches, git_folder_settings, infer_account_id,
                     parse_config)
 
-PURPOSES = {"run": "run", "uninstall": "uninstall", "evidence": "evidence"}     # notebook -> runner action
+PURPOSES = {"run": "run", "run_audit": "run", "uninstall": "uninstall", "evidence": "evidence"}   # -> runner action
+# The run mode each notebook runs: RUN the install's own (lab install: LAB, audit install: AUDIT), RUN_AUDIT always
+# AUDIT (lab install only), so Run all never picks the wrong mode.
+RUN_MODE_OF = {"run": "", "run_audit": "AUDIT", "uninstall": "", "evidence": ""}
 # The only widgets a notebook may create: `target` only when both targets are deployed, `account_id` only for the lab
 # target when the account ID can't be inferred, the two optional manual_* settings only for the lab target.
 TARGET_WIDGET, ACCOUNT_WIDGET, MANUAL_WIDGETS = "target", "account_id", ("manual_app_ids", "manual_groups")
@@ -113,13 +116,16 @@ def detect(dbutils, spark, display, root: str, purpose: str, w=None, log=print, 
     f = choose_deployment(found, choice, allow_partial=purpose == "uninstall")
     if purpose == "evidence" and f.target != "lab":
         raise Stop("the EVIDENCE notebook is for the lab target; the audit target has no evidence run")
+    if purpose == "run_audit" and f.target != "lab":
+        raise Stop("this is the audit install: every run of it is an AUDIT run. Use the RUN notebook (RUN_AUDIT is "
+                   "for an AUDIT run on a lab install)")
     mism = git_folder_mismatches(f, git_folder_settings(root, f.target))
     if mism and purpose != "uninstall":
         raise Stop(f"this Git folder's databricks.yml doesn't match the {f.target} deployment at {f.root}:\n  - "
                    + "\n  - ".join(mism) + "\nRedeploy from this Git folder (Deploy, same target), or undo the edit "
                    "in databricks.yml, then run this notebook again.")
     acc, acc_from, manual = "", "", {}
-    if f.target == "lab":
+    if f.target == "lab" and purpose != "run_audit":     # an AUDIT run needs no account ID (no personas)
         acc, acc_from = infer_account_id(
             getattr(w.config, "account_id", "") or "", read(f"{f.root}/runner/identity_store.json"),
             lambda: [r.asDict() for r in spark.sql(ACCOUNT_SQL, args={"ws": str(w.get_workspace_id())}).collect()])
@@ -133,10 +139,11 @@ def detect(dbutils, spark, display, root: str, purpose: str, w=None, log=print, 
         for k in MANUAL_WIDGETS:            # optional fallback for pre-provisioned personas (docs/workspace-setup.md)
             manual[k] = _widget(dbutils, k, lambda k=k: dbutils.widgets.text(k, "", f"optional: {k}"))
     cfg = parse_config({"action": PURPOSES[purpose], "target": f.target, "catalog": f.catalog, "prefix": f.prefix,
-                        "warehouse_id": f.warehouse_id, "account_id": acc, **manual})
+                        "warehouse_id": f.warehouse_id, "account_id": acc, "run_mode": RUN_MODE_OF[purpose],
+                        **manual})
     # bound to the detected root: the runner never uses or removes a deployment found at any other root
     lab = runner_cls(w, spark, cfg, log=log, display=_table(display), docs_dir=os.path.join(root, "docs"),
-                     bound_root=f.root)
+                     bound_root=f.root, started_from="git_folder")
     lab.found = f
     wh = f.warehouse_id or "(unknown)"
     if f.problem:
@@ -151,11 +158,12 @@ def detect(dbutils, spark, display, root: str, purpose: str, w=None, log=print, 
     src = f.source_root or "(unknown)"
     log("DEPLOYMENT (read from your bundle folder; none of this is a notebook setting)\n"
         f"  target     {f.target}" + (" (chosen in the target widget)" if choice else "") + "\n"
-        f"  catalog    {f.catalog}  (schema {cfg.full_schema})\n"
+        + (f"  run mode   {cfg.run_label}\n" if purpose in ("run", "run_audit") else "")
+        + f"  catalog    {f.catalog}  (schema {cfg.full_schema})\n"
         f"  prefix     {f.prefix}\n"
         f"  warehouse  {wh}\n"
         f"  deployed   {f.root}  (notebooks from {src})"
-        + (f"\n  account    {acc}  (from {acc_from})" if f.target == "lab" else "")
+        + (f"\n  account    {acc}  (from {acc_from})" if f.target == "lab" and purpose != "run_audit" else "")
         + (f"\n  NOTE       {f.problem}: uninstall removes what is left" if f.problem else "")
         + ("\n  NOTE       databricks.yml has changed since this deployment (uninstall removes the deployment as "
            "deployed):\n    - " + "\n    - ".join(mism) if mism else ""))

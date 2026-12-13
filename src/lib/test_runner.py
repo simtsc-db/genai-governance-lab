@@ -38,8 +38,17 @@ class FakeTables:
         if full in self.t:
             raise RuntimeError("TABLE_ALREADY_EXISTS")
         self.n += 1
-        self.t[full] = {"rows": [], "props": dict(props), "id": f"tid-{self.n}", "owner": "someone"}
+        cols = {c.split()[0]: c.split()[1].lower() for c in columns.split(", ")} if columns else {}
+        self.t[full] = {"rows": [], "props": dict(props), "id": f"tid-{self.n}", "owner": "someone", "cols": cols}
         self.ops.append(("create", full))
+
+    def columns(self, full):
+        return dict(self.t[full].get("cols") or {})
+
+    def add_columns(self, full, columns):
+        for c in columns.split(", "):
+            self.t[full].setdefault("cols", {})[c.split()[0].strip("`")] = c.split()[1].lower()
+        self.ops.append(("add_columns", full))
 
     def props(self, full):
         return dict(self.t[full]["props"])
@@ -135,7 +144,7 @@ def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, j
     r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": []}
     r.schedule_evidence = lambda *a, **k: None
     if cfg.action != "results":                 # the results tests use the real one
-        r.results = lambda dep=None: {}
+        r.results = lambda dep=None, suite=None: {}
     r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="lab",
                           jobs={k: str(i + jobs_offset) for k, i in (
                               ("lab_setup", 1), ("lab_audit", 2), ("lab_teardown", 3), ("lab_collect", 4),
@@ -200,15 +209,17 @@ def receipt(kind, role, name, scim_id, app="", proof=None):
 # ---------------------------------------------------------------------------------------------- 1. no CASCADE
 def test_r1_schema_dropped_only_when_empty_and_never_cascade():
     r, w, *_ = make()
-    sqls = []
+    sqls, deletes = [], []
     r.sql = NS(run=lambda s, **k: sqls.append(s))
-    w.schemas = NS(get=lambda full: (_ for _ in ()).throw(NotFound("gone")))
+    # Unity Catalog API, never force (force would drop a non-empty schema): the call carries no keyword at all
+    w.schemas = NS(get=lambda full: (_ for _ in ()).throw(NotFound("gone")),
+                   delete=lambda full, **kw: deletes.append((full, kw)))
     r.schema_inventory = lambda full: {"table": ["someone_elses_table"], "function": ["f"]}
     msg = raises(lambda: r._destroy("schema", "cat.lab_s", {}, None))
-    assert "not empty" in msg and "table someone_elses_table" in msg and not sqls
+    assert "not empty" in msg and "table someone_elses_table" in msg and not deletes
     r.schema_inventory = lambda full: {}
     r._destroy("schema", "cat.lab_s", {}, None)
-    assert sqls == ["DROP SCHEMA `cat`.`lab_s`"] and not any("CASCADE" in s for s in sqls)
+    assert deletes == [("cat.lab_s", {})] and not sqls             # no warehouse needed, no force
     assert "not this lab" in raises(lambda: r._destroy("schema", "cat.other", {}, None))
 
 
@@ -531,7 +542,7 @@ def test_r8_target_must_match_the_deployment():
 
 def test_r8_results_checks_mode_before_reading_anything():
     r, w, tables, *_ = make(action="results", mode="audit")
-    r.result_rows = lambda: (_ for _ in ()).throw(AssertionError("read results before the mode check"))
+    r.result_rows = lambda suite=None: (_ for _ in ()).throw(AssertionError("read results before the mode check"))
     assert "is the lab target" in raises(lambda: r.results())
 
 
