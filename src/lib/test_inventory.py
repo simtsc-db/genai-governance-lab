@@ -74,7 +74,7 @@ def test_inv_record_rejects_unknown_state_and_keeps_none_as_null():
     assert r["explicit_value"] is None and r["effective_value"] is None and r["collection_state"] == "observed"
     assert I.record("workspace", "setting", effective=False)["effective_value"] == "false"
     raises(lambda: I.record("workspace", "setting", state="guess"), ValueError)
-    assert set(I.STATES) == {"observed", "empty", "denied", "not_exposed", "not_collected", "not_tested"}
+    assert set(I.STATES) == {"observed", "empty", "partial", "denied", "not_exposed", "not_collected", "not_tested"}
 
 
 def test_inv_error_states():
@@ -121,19 +121,19 @@ def test_inv_oauth_integration_record():
               "create_time": "2026-01-01T00:00:00Z", "token_access_policy": {
                   "access_token_ttl_in_minutes": 60, "refresh_token_ttl_in_minutes": 10080,
                   "enable_single_use_refresh_tokens": False}}
-    r = I.integration_record(custom, False, "user", True)
+    r = I.integration_record(custom, False, True)
     a = json.loads(r["attributes"])
     assert r["object_id"] == "i-1" and r["key"] == "My MCP bridge" and r["scope"] == "account"
     assert a["kind"] == "custom" and a["all_apis"] is True and a["confidential"] is False
     assert a["redirect_host_classes"] == ["loopback", "remote"]
     assert a["redirect_hosts"] == ["bridge.example.org", "localhost"]
-    assert a["ai_or_mcp_hints"] == ["mcp"] and a["creator_type"] == "user"
+    assert a["ai_or_mcp_hints"] == ["mcp"] and a["created"] == "2026-01-01T00:00:00Z" and "creator_type" not in a
     assert a["access_token_ttl_min"] == 60 and a["refresh_token_ttl_min"] == 10080
     assert a["ai_assistant_integration"] is None and a["ai_assistant_setting"] is None
     dumped = json.dumps(r)
     assert "secret-id" not in dumped and "/cb" not in dumped and "4242" not in dumped   # no URLs, no creator ID
     pub = I.integration_record({"app_id": "p-1", "integration_id": "p-1", "name": "Claude Code", "created_by": 0,
-                                "token_access_policy": {}}, True, "databricks", False)
+                                "token_access_policy": {}}, True, False)
     pa = json.loads(pub["attributes"])
     assert pa["kind"] == "published" and pa["ai_assistant_integration"] == "claude code"
     assert pa["ai_assistant_setting"] is False and pa["ai_or_mcp_hints"] == ["claude"]
@@ -166,8 +166,9 @@ def test_inv_summary_and_detail_rows_capped_with_truncated_flag():
     recs = [I.record("workspace", "setting", key=f"k{i}") for i in range(5)] + \
         [I.record("workspace", "setting", key="d", state="denied")]
     text, ev = I.summary("P-09", recs, cap=4, headline="h", collected_by="notebook")
-    assert ev == {"inventory": True, "records": 6, "states": {"observed": 5, "denied": 1}, "truncated": True,
-                  "detail_rows": 4, "cap": 4, "collected_by": "notebook"}
+    assert {k: ev[k] for k in ("collection_state", "records", "states", "truncated", "detail_rows", "cap")} == \
+        {"collection_state": "partial", "records": 6, "states": {"observed": 5, "denied": 1}, "truncated": True,
+         "detail_rows": 4, "cap": 4}
     assert "observed 5, denied 1" in text and "capped at 4" in text and I.DETAIL_TABLE in text
     rows = I.detail_rows("s1", "P-09", recs, "notebook", cap=4)
     assert len(rows) == 4 and [r["seq"] for r in rows] == [0, 1, 2, 3]
@@ -262,7 +263,6 @@ ACC_ROUTES = {
     "/api/2.0/accounts/acc-1/oauth2/custom-app-integrations": {"apps": [
         {"integration_id": "c1", "name": "team tool", "created_by": 7, "confidential": True, "scopes": ["sql"],
          "redirect_urls": ["https://tool.example.org/cb"], "token_access_policy": {}}]},
-    "/api/2.0/accounts/acc-1/scim/v2/Users/7": {"id": "7"},
     "/api/2.0/accounts/acc-1/ip-access-lists": {"ip_access_lists": [
         {"label": "office", "list_type": "ALLOW", "enabled": True, "address_count": 3}]},
     "/api/2.0/accounts/acc-1/workspaces/42/network": {"network_policy_id": "np-1", "workspace_id": 42},
@@ -294,7 +294,7 @@ def test_inv_account_collectors_use_only_get_and_record_no_personal_data():
     p11 = res["P-11"][0]
     ints = {r["key"]: json.loads(r["attributes"]) for r in p11 if r["object_type"] == "oauth_integration"}
     assert ints["ChatGPT"]["ai_assistant_integration"] == "chatgpt" and ints["ChatGPT"]["ai_assistant_setting"] is True
-    assert ints["team tool"]["creator_type"] == "user" and ints["team tool"]["redirect_hosts"] == ["tool.example.org"]
+    assert ints["team tool"]["redirect_hosts"] == ["tool.example.org"] and "creator_type" not in ints["team tool"]
     assert json.loads(res["P-14"][0][0]["effective_value"]) == {"lists": 1, "enabled": 1, "allow": 1, "block": 0,
                                                                 "addresses": 3}
     att = next(r for r in res["P-15"][0] if r["object_type"] == "network_attachment")
@@ -305,6 +305,10 @@ def test_inv_account_collectors_use_only_get_and_record_no_personal_data():
     assert json.loads(next(r for r in c04 if r["object_type"] == "budget" and r["key"] == "count")
                       ["effective_value"]) == {"all": 2, "this_workspace": 1}
     assert [r["object_id"] for r in c04 if r["object_type"] == "budget" and r["object_id"]] == ["b1"]
+    b1 = json.loads(next(r for r in c04 if r["object_id"] == "b1")["attributes"])
+    assert b1 == {"targets_this_workspace": True, "alerts_configured": True, "blocking_actions_configured": False,
+                  "threshold_count": 1}                                    # no amounts, no targets of alerts
+    assert "100" not in json.dumps(c04)
     assert [r["object_id"] for r in c04 if r["object_type"] == "budget_policy" and r["object_id"]] == ["bp1"]
 
 
@@ -499,3 +503,127 @@ def test_inv_teardown_lists_know_the_detail_table():
     assert f'"{I.DETAIL_TABLE}")' in td.split("RESULT_TABLES = ", 1)[1].split("\n", 1)[0]
     setup = open(os.path.join(REPO, "src", "notebooks", "00_setup_data.py")).read()
     assert f'"{I.DETAIL_TABLE}"' in setup
+
+
+# ---------------------------------------------------------------------------------------------- review fixes
+import checks as C  # noqa: E402
+
+
+def test_inv_sanitizer_redacts_emails_paths_tokens_and_known_names():
+    C.set_person_names(C.name_tokens(["jane.roe@example.org"], ["Jane Roe"]))
+    try:
+        assert C.redact("ping jane.roe@example.org") == "ping <email>"
+        assert C.redact("/Users/someone@example.org/x/nb") == "/Users/<user>/x/nb"
+        assert C.redact("key dapi" + "0" * 32) == "key <redacted>"
+        assert C.redact("password=hunter2 rest") == "password=<redacted> rest"
+        assert C.redact("jane-roe-test-app") == "<name>-<name>-test-app" and C.redact("test demo") == "test demo"
+        assert C.redact({"client_secret": "s3", "note": ["roe"]}) == {"client_secret": "<redacted>", "note": ["<name>"]}
+        assert C.name_tokens(["metastore.admin.bot1@x.org", "lakebase-ops@x.org", "min.lee@x.org"]) == \
+            {"min", "lee", "minlee"}
+        assert C.redact("https://janeroe.site/cb") == "https://<name>.site/cb"
+        rec = I.record("account", "oauth_integration", "i1", "custom-app-integrations", "Jane's app",
+                       attrs={"path": "/Users/jane.roe@example.org/a"})
+        assert "Jane" not in json.dumps(rec) and "jane" not in json.dumps(rec) and "<name>" in rec["key"]
+    finally:
+        C.set_person_names(set(), "not loaded")
+
+
+def test_inv_email_recipient_setting_value_is_withheld():
+    """Reviewer reproduction: a recipients setting held an e-mail address and was stored as is."""
+    meta = [{"name": "operational_email_custom_recipient", "type": '{"string_val": {"value": ""}}'},
+            {"name": "some_flag", "type": '{"boolean_val": {"value": true}}'}]
+    vals = {"operational_email_custom_recipient": {"string_val": {"value": "ops@example.org"},
+                                                    "effective_string_val": {"value": "ops@example.org"}},
+            "some_flag": {"boolean_val": {"value": True}, "effective_boolean_val": {"value": True}}}
+    recs = {r["key"]: r for r in I._settings_records("workspace", "workspace-settings-v2", meta, lambda n: vals[n])}
+    rcp = recs["operational_email_custom_recipient"]
+    assert "ops@" not in json.dumps(rcp) and "example.org" not in json.dumps(rcp)
+    assert json.loads(rcp["effective_value"]) == {"set": True, "entries": 1, "value": "withheld"}
+    assert recs["some_flag"]["effective_value"] == "true"                          # booleans are kept
+
+
+def test_inv_genie_parent_path_and_permission_error_are_sanitized():
+    """Reviewer reproduction: Genie parent_path and raw error messages kept e-mail addresses."""
+    err = HTTP(403, "User someone@example.org does not have permission to read /Users/someone@example.org/x")
+    err.error_code = "PERMISSION_DENIED"
+    api = FakeApi({"/api/2.0/genie/spaces/s1": {"space_id": "s1", "parent_path": "/Users/someone@example.org/genie"},
+                   "/api/2.0/genie/spaces": {"spaces": [{"space_id": "s1", "title": "t"}]},
+                   "/api/2.0/permissions/genie/s1": err})
+    recs, _ = I.WorkspaceInventory(NS(api_client=api), lambda q: [], "42").a07()
+    dumped = json.dumps(recs)
+    assert "someone" not in dumped and "example.org" not in dumped
+    a = json.loads(recs[0]["attributes"])
+    assert a["parent_path"] == "/Users/<user>/genie"
+    assert a["errors"] == [{"class": "HTTP", "code": "PERMISSION_DENIED",
+                            "message": "User <email> does not have permission to read /Users/<user>/x"}]
+    assert recs[0]["collection_state"] == "denied"
+
+
+def test_inv_a_failed_read_is_never_empty():
+    """Reviewer reproductions: a denied settings listing made A-06 / T-03 'empty'; T-06 dropped denied schemas."""
+    w = NS(api_client=FakeApi({}), workspace_settings_v2=NS(
+        list_workspace_settings_metadata=lambda: (_ for _ in ()).throw(HTTP(403))))
+    inv = I.WorkspaceInventory(w, lambda q: [], "42")
+    for tid in ("A-06", "T-03"):
+        recs, _ = inv.collect(only=[tid])[tid]
+        assert I.check_state(recs) == "denied", tid
+        assert '"collection_state": "denied"' in json.dumps(I.summary(tid, recs)[1])
+    schemas = [{"catalog_name": "c", "schema_name": s} for s in ("a", "b")]
+    for routes, want in (({"/api/2.1/unity-catalog/skills": HTTP(403)}, "denied"),
+                         ({"/api/2.1/unity-catalog/skills": lambda p, q: (_ for _ in ()).throw(HTTP(403))
+                           if q["parent"].endswith(".a") else {"skills": []}}, "partial"),
+                         ({"/api/2.1/unity-catalog/skills": {"skills": []}}, "empty")):
+        recs, _ = I.WorkspaceInventory(NS(api_client=FakeApi(routes)), lambda q: schemas, "42").t06()
+        assert I.check_state(recs) == want, (want, recs)
+    assert I.check_state([I.record("w", "x", state="observed"), I.record("w", "x", state="empty")]) == "observed"
+    assert I.check_state([I.record("w", "x", state="empty"), I.record("w", "x", state="not_exposed")]) == "partial"
+
+
+def test_inv_inheritance_unknown_when_it_cant_be_queried():
+    """Reviewer reproduction: without the inherited_from column every grant was labelled set_here."""
+    def sql(q):
+        if "inherited_from AS inherited_from" in q:
+            raise Exception("[UNRESOLVED_COLUMN] inherited_from")
+        return [{"level": "catalog", "object": "c", "grantee": "account users", "privilege_type": "USE_CATALOG",
+                 "inherited_from": None}]
+    recs, _ = I.WorkspaceInventory(NS(api_client=FakeApi({})), sql, "42")._privileges("TRUE", 10)
+    assert recs and all(r["inheritance"] is None and json.loads(r["attributes"])["inherited_from"] is None
+                        for r in recs)
+
+    def sql2(q):
+        return [{"object": "c.s", "grantee": "account users", "privilege_type": "USE_SCHEMA", "inherited_from": "CATALOG"},
+                {"object": "c.t", "grantee": "account users", "privilege_type": "USE_SCHEMA", "inherited_from": "NONE"}]
+    recs, _ = I.WorkspaceInventory(NS(api_client=FakeApi({})), sql2, "42")._privileges("TRUE", 10)
+    assert [r["inheritance"] for r in recs[:2]] == ["inherited", "set_here"]
+
+
+def test_inv_pagination_follows_tokens_then_stops_at_the_time_limit_as_partial():
+    """Reviewer reproduction: pages() stopped silently after a page limit."""
+    def page(p, q):
+        n = int((q or {}).get("page_token") or 0)
+        return {"items": [{"network_policy_id": f"np{n}"}], "next_page_token": str(n + 1) if n < 49 else None}
+    r = I.ReadOnly(FakeApi({"/x": page}))
+    assert len(r.pages("/x", "items")) == 50 and not r.incomplete                   # every page, no page limit
+    ticks = iter(range(1000))
+    r = I.ReadOnly(FakeApi({"/x": page}), seconds=3, clock=lambda: next(ticks))
+    got = r.pages("/x", "items")
+    assert len(got) < 50 and r.incomplete == [("/x", len(got))]
+    a, _ = _account({"/api/2.0/accounts/acc-1/network-policies": page,
+                     "/api/2.0/accounts/acc-1/workspaces/42": {"deployment_name": "x"}})
+    acc = I.AccountInventory(a, "42", "https://x")
+    ticks2 = iter(range(1000))
+    acc.r = I.ReadOnly(a.api_client, seconds=3, clock=lambda: next(ticks2))
+    recs, _ = I.run_check("P-15", acc.p15, acc.r, "account")
+    count = next(r for r in recs if r["object_type"] == "network_policy" and r["key"] == "count")
+    assert count["collection_state"] == "partial"
+    listing = next(r for r in recs if r["object_type"] == "listing")
+    assert listing["collection_state"] == "partial" and json.loads(listing["attributes"])["pages_read"] > 0
+    text, ev = I.summary("P-15", recs)
+    assert ev["truncated"] is True and ev["collection_state"] == "partial" and "lower bounds" in text
+
+
+def test_inv_recorder_sanitizes_every_stored_string():
+    rec = object.__new__(C.Recorder)
+    rec.persona, rec.cat, rec.rows, rec.run_id, rec.job_run_id = "admin", CAT, [], "s1", ""
+    rec.record("B-06", "FAIL", "grant to someone@example.org", {"grants": [{"grantee": "someone@example.org"}]})
+    assert "someone" not in json.dumps(rec.rows, default=str)

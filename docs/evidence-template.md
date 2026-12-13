@@ -95,7 +95,7 @@ INFO only: what is configured, with no expected value and no verdict. Records: `
 | 5 Agents, MCP & Search | V-03 | AI Search endpoints and indexes (inventory) | audit job | | | |
 | 5 Agents, MCP & Search | T-03 | MCP settings (inventory) | audit job | | | |
 | 5 Agents, MCP & Search | T-04 | MCP services (inventory) | audit job | | | |
-| 5 Agents, MCP & Search | T-05 | Connections and connectors (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | T-05 | Connections (inventory) | audit job | | | |
 | 5 Agents, MCP & Search | T-06 | Agent skills (inventory) | audit job | | | |
 | 5 Agents, MCP & Search | S-02 | Serving endpoints (inventory) | audit job | | | |
 | 5 Agents, MCP & Search | S-03 | Databricks Apps (inventory) | audit job | | | |

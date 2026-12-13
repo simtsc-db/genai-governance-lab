@@ -11,11 +11,12 @@ Inventory checks are INFO rows (no expected value, no PASS / FAIL) in the existi
   explicit_value   the value set at this scope (JSON), null when nothing is set here or it is unknown
   effective_value  the value that applies (JSON), null when unknown
   inheritance      set_here | inherited | default | null (unknown)
-  collection_state observed | empty | denied | not_exposed | not_collected | not_tested
+  collection_state observed | empty | partial | denied | not_exposed | not_collected | not_tested
   attributes       further observed facts (JSON)
 
 Unknown stays null: nothing is guessed. Personal data is never recorded: users appear only as their type ('user'),
-groups by name, service principals by application ID; no e-mail addresses, no creator names, no full redirect URLs.
+groups by name, service principals by application ID; every stored string passes checks.redact (e-mail addresses,
+/Users/ paths, tokens, the account's users' name parts); settings holding recipients or free text keep no value.
 
 Workspace checks run in the audit job (notebook, the caller's credentials). Account checks need an account login and
 run only from the shell (`./lab run --account-profile <profile>`); without it they are recorded as not_collected.
@@ -26,8 +27,11 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
+
+from checks import error_info, person_names_status, redact
 
 DETAIL_TABLE = "test_results_detail"
 DETAIL_COLS = ["run_id", "test_id", "seq", "scope", "object_type", "object_id", "api", "key", "explicit_value",
@@ -36,7 +40,10 @@ DETAIL_TABLE_COLS = ("run_id STRING, test_id STRING, seq INT, scope STRING, obje
                      "api STRING, key STRING, explicit_value STRING, effective_value STRING, inheritance STRING, "
                      "collection_state STRING, attributes STRING, collected_by STRING, ts TIMESTAMP")
 DETAIL_CAP = 2000                       # detail rows per check; the summary row says when a check was truncated
-STATES = ("observed", "empty", "denied", "not_exposed", "not_collected", "not_tested")
+# partial: some reads succeeded and some didn't, or a listing stopped at the time limit (counts are lower bounds)
+STATES = ("observed", "empty", "partial", "denied", "not_exposed", "not_collected", "not_tested")
+FAILED = ("denied", "not_exposed", "not_collected")
+LIST_SECONDS = 900                      # one overall time limit for following page tokens, per collector run
 ACCOUNT_NOTE = "run from the shell with an account profile: ./lab run --account-profile <profile>"
 MAX_THREADS = 8
 
@@ -58,7 +65,6 @@ BUILDER_PRIVS = ("CREATE_CATALOG", "CREATE_SCHEMA", "CREATE_SERVICE", "CREATE_CO
 EVERYONE = ("account users", "users")
 GENIE_SETTING_RE = re.compile(r"genie|databricks_one|dbone", re.I)
 MCP_SETTING_RE = re.compile(r"mcp", re.I)
-CONNECTOR_SETTING_RE = re.compile(r"_connector$|^connector_", re.I)
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -72,15 +78,15 @@ def jv(v):
 
 def record(scope, object_type, object_id="", api="", key="", explicit=None, effective=None, inheritance=None,
            state="observed", attrs=None) -> dict:
+    """One record. Every stored string goes through the sanitizer (checks.redact); platform-defined fields (scope,
+    object type, API, setting keys) only through its e-mail / path / token part."""
     if state not in STATES:
         raise ValueError(f"unknown collection_state {state!r}")
-    return {"scope": scope, "object_type": object_type, "object_id": str(object_id or ""), "api": api, "key": key,
-            "explicit_value": jv(explicit), "effective_value": jv(effective), "inheritance": inheritance,
-            "collection_state": state, "attributes": jv(attrs or None)}
-
-
-def first_line(e, n: int = 200) -> str:
-    return (str(e).strip().splitlines() or [""])[0][:n]
+    platform_key = object_type in ("setting", "workspace_conf", "privilege", "warehouse_config", "system_table")
+    return {"scope": scope, "object_type": object_type, "object_id": redact(str(object_id or "")),
+            "api": redact(api, names=False), "key": redact(key, names=not platform_key) if key else key,
+            "explicit_value": jv(redact(explicit)), "effective_value": jv(redact(effective)),
+            "inheritance": inheritance, "collection_state": state, "attributes": jv(redact(attrs or None))}
 
 
 def error_state(e) -> str:
@@ -100,7 +106,7 @@ def error_state(e) -> str:
 
 
 def failed_record(scope, object_type, e, api="", key="", object_id="") -> dict:
-    return record(scope, object_type, object_id, api, key, state=error_state(e), attrs={"error": first_line(e)})
+    return record(scope, object_type, object_id, api, key, state=error_state(e), attrs={"error": error_info(e)})
 
 
 def principal_ref(name=None, kind=None) -> dict:
@@ -200,7 +206,7 @@ def ai_assistant_app(name: str) -> str | None:
     return n if n in AI_ASSISTANT_APPS else None
 
 
-def integration_record(it: dict, published: bool, creator_type: str | None, assistant_setting) -> dict:
+def integration_record(it: dict, published: bool, assistant_setting) -> dict:
     """One OAuth app connection (published or custom integration), without personal data or full URLs."""
     pol = it.get("token_access_policy") or {}
     redirects = it.get("redirect_urls") or []
@@ -220,8 +226,7 @@ def integration_record(it: dict, published: bool, creator_type: str | None, assi
         "access_token_ttl_min": pol.get("access_token_ttl_in_minutes"),
         "refresh_token_ttl_min": pol.get("refresh_token_ttl_in_minutes"),
         "single_use_refresh_tokens": pol.get("enable_single_use_refresh_tokens"),
-        "absolute_session_lifetime_min": pol.get("absolute_session_lifetime_in_minutes"),
-        "created": it.get("create_time"), "creator_type": creator_type,
+        "created": it.get("create_time"),
         "ai_or_mcp_hints": ai_hints(name, *[h["host"] for h in hosts]),
     }
     return record("account", "oauth_integration", it.get("integration_id") or it.get("app_id") or it.get("client_id"),
@@ -276,17 +281,34 @@ def system_table_state(metadata_error, query_error, rows) -> tuple:
     return "observed", {"metadata": "visible", "query": "allowed", "rows": "at least one"}
 
 
+def check_state(records: list) -> str:
+    """The check's collection_state: empty only if every read succeeded and returned nothing; observed if every read
+    succeeded; the failure state if every read failed the same way; anything mixed is partial."""
+    st = {r["collection_state"] for r in records} or {"empty"}
+    if st == {"empty"}:
+        return "empty"
+    if st <= {"observed", "empty"}:
+        return "observed"
+    if len(st) == 1 and st <= set(FAILED):
+        return next(iter(st))
+    return "partial"
+
+
 def summary(test_id: str, records: list, cap: int = DETAIL_CAP, headline: str = "", collected_by: str = "") -> tuple:
     """(observed text, evidence) of a check's summary row."""
     counts = {}
     for r in records:
         counts[r["collection_state"]] = counts.get(r["collection_state"], 0) + 1
-    truncated = len(records) > cap
+    state = check_state(records)
+    truncated = len(records) > cap or any(r["object_type"] == "listing" for r in records)
     parts = ", ".join(f"{k} {counts[k]}" for k in STATES if counts.get(k))
-    text = (f"inventory: {len(records)} record(s) ({parts or 'none'})" + (f"; {headline}" if headline else "")
-            + (f"; detail capped at {cap} rows" if truncated else "") + f"; detail rows in {DETAIL_TABLE}")
-    return text, {"inventory": True, "records": len(records), "states": counts, "truncated": truncated,
-                  "detail_rows": min(len(records), cap), "cap": cap, "collected_by": collected_by}
+    text = (f"inventory {state}: {len(records)} record(s) ({parts or 'none'})" + (f"; {headline}" if headline else "")
+            + (f"; detail capped at {cap} rows" if len(records) > cap else "")
+            + ("; a listing stopped at the time limit (counts are lower bounds)"
+               if any(r["object_type"] == "listing" for r in records) else "") + f"; detail rows in {DETAIL_TABLE}")
+    return redact(text), {"inventory": True, "collection_state": state, "records": len(records), "states": counts,
+                          "truncated": truncated, "detail_rows": min(len(records), cap), "cap": cap,
+                          "collected_by": collected_by, "name_redaction": person_names_status()}
 
 
 def detail_rows(run_id: str, test_id: str, records: list, collected_by: str, cap: int = DETAIL_CAP, ts=None) -> list:
@@ -305,23 +327,28 @@ def not_collected_records(test_id: str, why: str = ACCOUNT_NOTE) -> list:
 class ReadOnly:
     """GET-only access to a Databricks REST API (an SDK api_client). There is no other method: nothing can change."""
 
-    def __init__(self, api_client):
-        self._api = api_client
+    def __init__(self, api_client, seconds: float = LIST_SECONDS, clock=time.monotonic):
+        self._api, self._clock = api_client, clock
+        self._deadline = clock() + seconds
+        self.incomplete = []                # (path, pages read) of every listing stopped at the time limit
 
     def get(self, path: str, query: dict | None = None):
         return self._api.do("GET", path, query=query) or {}
 
-    def pages(self, path: str, key: str, query: dict | None = None, limit: int = 100) -> list:
-        out, token, q = [], None, dict(query or {})
-        for _ in range(limit):
-            if token:
-                q["page_token"] = token
+    def pages(self, path: str, key: str, query: dict | None = None) -> list:
+        """Every page (next_page_token to the end); at the overall time limit the listing stops and is recorded in
+        `incomplete` (the check becomes partial)."""
+        out, q, n = [], dict(query or {}), 0
+        while True:
             r = self.get(path, q)
+            n += 1
             out += r.get(key) or []
-            token = r.get("next_page_token")
-            if not token:
-                break
-        return out
+            if not r.get("next_page_token"):
+                return out
+            if self._clock() > self._deadline:
+                self.incomplete.append((path, n))
+                return out
+            q["page_token"] = r["next_page_token"]
 
 
 def parallel(fn, items, threads: int = MAX_THREADS) -> list:
@@ -336,14 +363,59 @@ def _try(fn):
         return None, e
 
 
+SENSITIVE_SETTING_RE = re.compile(r"recipient|e-?mail|user|principal|member|owner|contact|people|person|label|"
+                                  r"message|comment|text|webhook", re.I)
+SENSITIVE_TYPES = ("string_val", "email", "permission", "label")
+
+
+def setting_type(meta: dict) -> str | None:
+    try:
+        t = json.loads(meta.get("type") or "{}")
+    except (TypeError, ValueError):
+        return None
+    return next(iter(t), None) if isinstance(t, dict) else None
+
+
+def withheld(v):
+    """What is kept of a value that may name people or hold free text: whether it is set and how many entries."""
+    if v is None:
+        return None
+    if isinstance(v, bool) or isinstance(v, (int, float)):
+        return v
+    items = next((x for x in (v.values() if isinstance(v, dict) else [v]) if isinstance(x, list)), None)
+    return {"set": v not in ("", {}, []), "entries": len(items) if items is not None else (1 if v else 0),
+            "value": "withheld"}
+
+
+def run_check(tid: str, fn, reader: ReadOnly, scope: str) -> tuple:
+    """(records, headline) of one check. A listing stopped at the time limit adds a partial 'listing' record and
+    makes the check's counts partial; a failing collector becomes one not_collected record."""
+    before = len(reader.incomplete)
+    try:
+        recs, head = fn()
+    except Exception as e:  # noqa: BLE001 - recorded, never fatal for the other checks
+        return [record(scope, "collector", "", "", tid, state="not_collected", attrs={"error": error_info(e)})], \
+            "collector failed"
+    cut = reader.incomplete[before:]
+    if cut:
+        recs = [{**r, "collection_state": "partial"} if r["key"] in ("count", "counts") else r for r in recs]
+        recs += [record(scope, "listing", "", path, "pages", state="partial",
+                        attrs={"pages_read": n, "reason": "stopped at the time limit"}) for path, n in cut]
+    return recs, head
+
+
 def _settings_records(scope: str, api: str, meta: list, get_one) -> list:
     def one(m):
         name = m.get("name")
         v, e = _try(lambda: get_one(name))
-        attrs = {"display_name": m.get("display_name"), "preview_phase": m.get("preview_phase")}
+        typ = setting_type(m)
+        sensitive = typ in SENSITIVE_TYPES or bool(SENSITIVE_SETTING_RE.search(f"{name} {m.get('display_name')}"))
+        attrs = {"display_name": m.get("display_name"), "preview_phase": m.get("preview_phase"), "type": typ}
         if e is not None:
-            return record(scope, "setting", "", api, name, state=error_state(e), attrs={**attrs, "error": first_line(e)})
+            return record(scope, "setting", "", api, name, state=error_state(e), attrs={**attrs, "error": error_info(e)})
         ex, ef, inh = setting_values(v)
+        if sensitive:
+            ex, ef = withheld(ex), withheld(ef)
         return record(scope, "setting", "", api, name, ex, ef, inh, "observed", attrs)
     return parallel(one, sorted(meta, key=lambda m: m.get("name") or ""))
 
@@ -375,7 +447,9 @@ class WorkspaceInventory:
         return self.settings(), f"{len(self.settings())} workspace setting(s) listed in settings metadata"
 
     def _subset(self, rx):
-        return [r for r in self.settings() if r["key"] and rx.search(r["key"])]
+        """The settings whose key matches; a failed settings listing is passed on, never reported as empty."""
+        return [r for r in self.settings() if (r["key"] and rx.search(r["key"])) or
+                (not r["key"] and r["collection_state"] != "empty")]
 
     # P-12 personal access tokens and token policy
     def p12(self):
@@ -494,7 +568,7 @@ class WorkspaceInventory:
                      "mode_fields_state": None if not full else ("observed" if modes else "not_exposed"),
                      "acl": acl_summary(acl) if e2 is None else None,
                      "acl_state": "observed" if e2 is None else error_state(e2),
-                     "errors": [first_line(x) for x in (e1, e2) if x is not None] or None}
+                     "errors": [error_info(x) for x in (e1, e2) if x is not None] or None}
             st = "observed" if e1 is None and e2 is None else (error_state(e1 or e2))
             return record("workspace", "genie_agent", sid, "genie/spaces", "configuration", state=st, attrs=attrs)
         return parallel(one, spaces), f"{len(spaces)} Genie Agent(s)"
@@ -565,11 +639,11 @@ class WorkspaceInventory:
                      "owner": principal_ref(s.get("effective_owner")),
                      "grants_effective": grants_summary((eff or {}).get("privilege_assignments")) if e2 is None
                      else None, "grants_state": "observed" if e2 is None else error_state(e2),
-                     "error": first_line(e1) if e1 is not None else None}
+                     "error": error_info(e1) if e1 is not None else None}
             return record("metastore", "mcp_service", full, "mcp-services", "configuration", attrs=attrs)
         return parallel(one, items), f"{len(items)} MCP service(s)"
 
-    # T-05 connections (UC) and the workspace's connector settings
+    # T-05 Unity Catalog connections (the connector settings are in P-09)
     def t05(self):
         out = []
         conns, e = _try(lambda: self.r.pages("/api/2.1/unity-catalog/connections", "connections"))
@@ -589,9 +663,7 @@ class WorkspaceInventory:
                                   "option_keys": sorted(k for k in opts if not re.search(
                                       r"secret|password|token|key", k, re.I)),
                                   "owner": principal_ref(c.get("owner"))}))
-        conn_settings = self._subset(CONNECTOR_SETTING_RE)
-        out += conn_settings
-        return out, f"{len(conns or [])} connection(s), {len(conn_settings)} connector setting(s)"
+        return out, f"{len(conns or [])} connection(s)"
 
     def _schemas(self, cap: int = 300) -> tuple:
         rows, e = _try(lambda: self.sql(
@@ -612,14 +684,23 @@ class WorkspaceInventory:
             parent = f"schemas/{s['catalog_name']}.{s['schema_name']}"
             items, e1 = _try(lambda: self.r.pages("/api/2.1/unity-catalog/skills", "skills", {"parent": parent}))
             if e1 is not None:
-                st = error_state(e1)
-                return [] if st in ("denied", "not_exposed") else [failed_record("schema", "skill", e1, "skills",
-                                                                                  object_id=parent)]
+                return [], e1
             return [record("schema", "skill", str(x.get("name") or "").split("/", 1)[-1], "skills", "configuration",
                            attrs={"owner": principal_ref(x.get("effective_owner") or x.get("owner")),
-                                  "keys": sorted(x)}) for x in items]
-        for recs in parallel(one, schemas[:cap]):
+                                  "keys": sorted(x)}) for x in items], None
+        failed, ok_empty = {}, 0
+        for recs, err in parallel(one, schemas[:cap]):
             out += recs
+            if err is not None:
+                failed.setdefault(error_state(err), []).append(err)
+            elif not recs:
+                ok_empty += 1
+        if ok_empty and failed and not out:              # read without skills, next to schemas that failed
+            out.append(record("schema", "skill", "", "skills", state="empty", attrs={"schemas_checked": ok_empty}))
+        # a schema whose skills couldn't be read is never counted as having none
+        for st, errs in sorted(failed.items()):
+            out.append(record("schema", "skill", "", "skills", "schemas", state=st,
+                              attrs={"schemas": len(errs), "error": error_info(errs[0])}))
         if not out:
             out.append(record("schema", "skill", "", "skills", state="empty",
                               attrs={"schemas_checked": min(len(schemas), cap)}))
@@ -638,19 +719,22 @@ class WorkspaceInventory:
             sql = (f"SELECT '{level}' AS level, {obj} AS object, grantee, privilege_type, {{inh}} AS inherited_from "
                    f"FROM system.information_schema.{view} WHERE {where} LIMIT {cap + 1}")
             rows, e = _try(lambda s=sql: self.sql(s.format(inh="inherited_from")))
+            known = e is None                     # without the inherited_from column inheritance stays unknown (null)
             if e is not None:
                 rows, e = _try(lambda s=sql: self.sql(s.format(inh="CAST(NULL AS STRING)")))
             if e is not None:
                 out.append(failed_record(level, "privilege", e, f"information_schema.{view}"))
                 continue
             for r in rows:
-                inh = r.get("inherited_from")
-                out.append(record(level if level != "metastore" else "metastore", "privilege", r.get("object"),
-                                  f"information_schema.{view}", r.get("privilege_type"),
-                                  inheritance=("inherited" if inh and str(inh).upper() != "NONE" else "set_here")
-                                  if "inherited_from" in r else None,
-                                  attrs={"grantee": principal_ref(r.get("grantee")),
-                                         "inherited_from": inh if inh and str(inh).upper() != "NONE" else None}))
+                inh = r.get("inherited_from") if known else None
+                src = inh if inh and str(inh).upper() != "NONE" else None
+                out.append(record(level, "privilege", r.get("object"), f"information_schema.{view}",
+                                  r.get("privilege_type"),
+                                  inheritance=("inherited" if src else "set_here") if known else None,
+                                  attrs={"grantee": principal_ref(r.get("grantee")), "inherited_from": src}))
+            if len(rows) > cap:
+                out.append(record(level, "listing", "", f"information_schema.{view}", "rows", state="partial",
+                                  attrs={"reason": f"more than {cap} rows: the first {cap + 1} were read"}))
         return out, None
 
     # B-10 builder routes: owners and CREATE CATALOG / SCHEMA / SERVICE / CONNECTION / FUNCTION / MANAGE grants
@@ -686,7 +770,10 @@ class WorkspaceInventory:
         tps, e = _try(lambda: self.r.pages("/api/2.1/tag-policies", "tag_policies"))
         if e is not None:
             out.append(failed_record("account", "tag_policy", e, "tag-policies"))
-        for t in (tps or [])[:cap]:
+        else:
+            out.append(record("account", "tag_policy", "", "tag-policies", "count", effective=len(tps),
+                              state="observed" if tps else "empty"))
+        for t in [t for t in tps or [] if str(t.get("tag_key") or "").startswith("system.")]:
             out.append(record("account", "tag_policy", t.get("id"), "tag-policies", t.get("tag_key"),
                               attrs={"values": len(t.get("values") or []),
                                      "assignment_locked": t.get("assignment_locked"),
@@ -864,7 +951,7 @@ class WorkspaceInventory:
             st, obs = system_table_state(me, qe, rows)
             out.append(record("metastore", "system_table", t, "tables.get + SELECT 1 LIMIT 1", "availability",
                               effective=obs, state=st,
-                              attrs={"error": first_line(me or qe)} if (me or qe) is not None else None))
+                              attrs={"error": error_info(me or qe)} if (me or qe) is not None else None))
         return out, ", ".join(f"{r['object_id']} {r['collection_state']}" for r in out)
 
     def collect(self, only=None) -> dict:
@@ -873,12 +960,7 @@ class WorkspaceInventory:
         for tid in WORKSPACE_CHECKS:
             if only and tid not in only:
                 continue
-            fn = getattr(self, tid.replace("-", "").lower())
-            try:
-                out[tid] = fn()
-            except Exception as e:  # noqa: BLE001 - recorded, never fatal for the other checks
-                out[tid] = ([record("workspace", "collector", "", "", tid, state="not_collected",
-                                    attrs={"error": f"{type(e).__name__}: {first_line(e)}"})], "collector failed")
+            out[tid] = run_check(tid, getattr(self, tid.replace("-", "").lower()), self.r, "workspace")
         return out
 
 
@@ -969,21 +1051,6 @@ class AccountInventory:
         raw = self._settings[key].get("effective_value")
         return json.loads(raw) if raw else None
 
-    def _creator_types(self, ids: list, cap: int = 600) -> dict:
-        def one(i):
-            if i in (None, 0, "0"):
-                return i, "databricks"
-            for kind, path in (("user", "Users"), ("service_principal", "ServicePrincipals")):
-                _, e = _try(lambda p=path: self.r.get(f"{self.base()}/scim/v2/{p}/{i}", {"attributes": "id"}))
-                if e is None:
-                    return i, kind
-                if error_state(e) != "not_exposed":
-                    return i, None
-            return i, "not_found"
-        uniq = sorted({str(i) for i in ids if i is not None})
-        got = dict(parallel(one, uniq[:cap]))
-        return {**{i: None for i in uniq[cap:]}, **got}
-
     def p11(self):
         out = []
         assist = self.setting(AI_ASSISTANT_SETTING)
@@ -998,10 +1065,8 @@ class AccountInventory:
         cus, e2 = _try(lambda: self.r.pages(f"{self.base()}/oauth2/custom-app-integrations", "apps"))
         if e2 is not None:
             out.append(failed_record("account", "oauth_integration", e2, "custom-app-integrations"))
-        types = self._creator_types([c.get("created_by") for c in cus or []])
-        out += [integration_record(p, True, "databricks" if p.get("created_by") in (0, None) else None, assist)
-                for p in pub or []]
-        out += [integration_record(c, False, types.get(str(c.get("created_by"))), assist) for c in cus or []]
+        out += [integration_record(p, True, assist) for p in pub or []]
+        out += [integration_record(c, False, assist) for c in cus or []]
         flagged = sum(1 for r in out if r["object_type"] == "oauth_integration" and r["attributes"]
                       and json.loads(r["attributes"]).get("ai_or_mcp_hints"))
         return out, (f"{len(pub or [])} published and {len(cus or [])} custom integration(s); {flagged} with "
@@ -1066,14 +1131,15 @@ class AccountInventory:
             out.append(record("account", "budget", "", "budgets", "count", effective={"all": len(bs),
                                                                                        "this_workspace": len(mine)},
                               state="observed" if bs else "empty"))
-            for b in mine[:cap]:
+            for b in mine[:cap]:              # no amounts: name, target, whether alerts / blocking actions exist
+                alerts = b.get("alert_configurations") or []
+                acts = [str(x.get("action_type") or "") for a in alerts for x in a.get("action_configurations") or []]
                 out.append(record("account", "budget", b.get("budget_configuration_id"), "budgets",
                                   b.get("display_name"), attrs={
-                                      "alerts": [{"period": a.get("time_period"), "threshold": a.get("quantity_threshold"),
-                                                  "quantity_type": a.get("quantity_type"),
-                                                  "actions": len(a.get("action_configurations") or [])}
-                                                 for a in b.get("alert_configurations") or []][:10],
-                                      "filter_keys": sorted((b.get("filter") or {}))}))
+                                      "targets_this_workspace": True, "alerts_configured": bool(alerts),
+                                      "blocking_actions_configured": any(
+                                          k in t for t in acts for k in ("BLOCK", "STOP", "DISABLE", "ENFORCE")),
+                                      "threshold_count": sum(1 for a in alerts if a.get("quantity_threshold"))}))
         bp, e = _try(lambda: self.r.pages(f"{self.base()}/budget-policies", "policies"))
         if e is not None:
             out.append(failed_record("account", "budget_policy", e, "budget-policies"))
@@ -1091,9 +1157,5 @@ class AccountInventory:
     def collect(self) -> dict:
         out = {}
         for tid in ACCOUNT_CHECKS:
-            try:
-                out[tid] = getattr(self, tid.replace("-", "").lower())()
-            except Exception as e:  # noqa: BLE001
-                out[tid] = ([record("account", "collector", "", "", tid, state="not_collected",
-                                    attrs={"error": f"{type(e).__name__}: {first_line(e)}"})], "collector failed")
+            out[tid] = run_check(tid, getattr(self, tid.replace("-", "").lower()), self.r, "account")
         return out

@@ -290,10 +290,17 @@ absence is recorded before the first writer, its ID sealed after creation, every
 generation sealed before this table existed gets it created and sealed on its next run, and uninstall drops it only
 on an exact ID match). Each record has `scope` (account, workspace, metastore, catalog, schema, object),
 `object_type`, `object_id`, `api` and `key`, `explicit_value` (set at this scope) and `effective_value` (in force),
-`inheritance` (set_here, inherited, default; empty when unknown), `collection_state` (observed, empty, denied,
-not_exposed, not_collected, not_tested) and `attributes`. Unknown values stay empty. Users appear only as their type
-(`user`), groups by name, service principals by application ID; no e-mail addresses, creator names or full redirect
-URLs. At most 2000 detail rows per check; the summary row says when a check was truncated.
+`inheritance` (set_here, inherited, default; empty when unknown), `collection_state` (observed, empty, partial,
+denied, not_exposed, not_collected, not_tested) and `attributes`. Unknown values stay empty. The summary row has the
+check's own state: `empty` only when every read succeeded and returned nothing, the failure state when every read
+failed, `partial` when some reads failed or a listing stopped at the time limit (page tokens are followed to the end
+within one overall limit; counts from such a listing are lower bounds and the check is marked truncated). Users appear
+only as their type (`user`), groups by name, service principals by application ID. Every stored string (also in
+`test_results`) passes one sanitizer: e-mail addresses become `<email>`, `/Users/<x>` path segments `/Users/<user>`,
+token- or secret-looking values `<redacted>`, and the name parts of the account's users (read from the account SCIM
+proxy, kept in memory only) `<name>`; settings that hold recipients, users, principals or free text keep only whether
+a value is set and how many entries it has. At most 2000 detail rows per check; the summary row says when a check was
+truncated.
 
 * **Workspace items** (shell and Git folder): read with the credentials of the identity running the job, through GET
   requests and SELECT statements only. Run it as a workspace and metastore admin for a complete picture; what the
@@ -306,12 +313,13 @@ URLs. At most 2000 detail rows per check; the summary row says when a check was 
   workspace reports it, and its deployment name). The runner reads them after the audit job, GET requests only, and
   writes their rows after the sealed table ID check. On large accounts only counts plus what concerns this workspace
   are recorded: the attached network policy and its ingress / egress modes, the account resource policy (enforced or
-  dry run), account IP access list counts, the budgets and budget policies that target this workspace. OAuth app
+  dry run), account IP access list counts, the counts of budgets and budget policies and those that target this
+  workspace (name, whether alerts and blocking actions are configured, threshold count; never amounts). OAuth app
   connections: every published and custom integration with its name, published or custom, whether it is one of the
   AI-assistant integrations the account setting `ai_assistant_oauth_apps` covers (Claude, Claude Code, ChatGPT,
   Codex, Cursor) and that setting's value, scopes (`all-apis` or narrower; `user_authorized_scopes`), confidential or
   public client, redirect host classes (loopback or remote; hosts only), token lifetimes and refresh-token settings,
-  creation time, creator type, and the words in its name or redirect hosts that suggest an AI assistant or MCP
+  creation time, and the words in its name or redirect hosts that suggest an AI assistant or MCP
   client. Without `--account-profile`, and always from the Git-folder notebooks, these items are recorded as
   `not_collected` ("run from the shell with an account profile").
 * **Dashboard**: the **Inventory** page shows the summary rows and the records of the run the MODE and RUN filters
