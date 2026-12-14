@@ -743,3 +743,13 @@ def test_g_function_source_chooses_top_level_over_nested_name():
             out.write("def outer():\n    def target():\n        return 'nested'\ndef target():\n    return 'top'\n")
         line, source = _function_source(path, "target")
         assert line == 4 and "return 'top'" in "\n".join(source)
+
+
+def test_g_teardown_connection_grant_revoke_is_resumable_after_the_connection_is_gone():
+    """A partly failed teardown may already have dropped the connection; the rerun must not PATCH grants on it
+    (live: 'Path resolution failed'), and only a structured 404 (conn_exists) counts as gone."""
+    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
+    body = src[src.index("    def revoke_conn_grant("):src.index('    step(f"revoke {priv} on connection')]
+    assert body.index("if not conn_exists(c):") < body.index('api("PATCH", f"{UC}/permissions/connection/{c}"')
+    exists = src[src.index("def conn_exists("):src.index("owned_conn_grants = set()")]
+    assert "if is_not_found(e):" in exists and "raise" in exists
