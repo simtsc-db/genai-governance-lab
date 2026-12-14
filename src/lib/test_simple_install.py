@@ -1373,6 +1373,21 @@ def test_si_persona_probe_guards_the_warehouse_lookup():
     assert 'rec.record("T-02", "SKIP"' in t2 and "CAN_USE" in t2
 
 
+def test_si_genie_mcp_tool_test_is_manual_and_never_automated():
+    import yaml
+    cat = yaml.safe_load(open(os.path.join(REPO, "expectations", "controls.yml")))
+    a8 = cat["A-08"]
+    assert a8["layer"] == 4 and "MANUAL" in a8["title"] and set(a8["expected"]) == {"clinician", "pii_reader", "outsider"}
+    assert "40" in a8["expected"]["clinician"] and "EXECUTE" in a8["expected"]["pii_reader"]
+    src = open(os.path.join(REPO, "src", "notebooks", "30_persona_probe.py")).read()
+    calls = [ln for ln in src.splitlines() if '"A-08"' in ln]
+    assert calls == ['rec.record("A-08", "MANUAL", "MCP tool in Agent mode: attach the tool and ask as a signed-in test '
+                     'user (docs/runbook.md, "']                             # one MANUAL record, never a verdict
+    assert "4.4 A-08" in open(os.path.join(REPO, "docs", "runbook.md")).read()
+    for nb in ("16_genie_agent.py", "17_genai_setup.py", "99_teardown.py"):   # nothing attached or removed by the lab
+        assert "A-08" not in open(os.path.join(REPO, "src", "notebooks", nb)).read()
+
+
 def test_si_install_previews_and_needs_confirmation():
     with tempfile.TemporaryDirectory() as d:
         ran = []

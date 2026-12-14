@@ -211,6 +211,11 @@ else:
 
 rec.record("A-05", "MANUAL", "Agent mode: ask the same questions in the UI (docs/runbook.md, step 4.3)",
            {"genie_conversation_ids": sorted({c for c in GENIE_CONVS if c}), "space_id": SPACE})
+# A-08 can't run as a persona: service principals can't use MCP tools in a Genie Agent, MCP sources are attached in
+# the UI only, and the Agent mode API doesn't return a connector's output.
+rec.record("A-08", "MANUAL", "MCP tool in Agent mode: attach the tool and ask as a signed-in test user (docs/runbook.md, "
+           "step 4.4); service principals can't use MCP tools in a Genie Agent",
+           {"space_id": SPACE, "tool": f"{C}.{S}_tools.{N['tool_fn']}", "expected_value": 40})
 
 # COMMAND ----------
 # MAGIC %md ## Layer 3 · Unity Gateway model service (G-01 … G-03)

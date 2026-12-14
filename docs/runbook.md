@@ -20,7 +20,7 @@ use the recorded observation and evidence to make that comparison. See the
 | 0:00 | Before the session | preflight (results from the day-before run) |
 | 0:10 | 1 Platform and residency | P-01 … P-08, M-01, M-02, M-06 |
 | 0:30 | 2 Data governance | D-01 … D-08, M-03 |
-| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, M-07, M-08 |
+| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, M-07, M-08 |
 | 1:10 | 3 Models, Unity Gateway, AI Functions | G-01 … G-03, F-01 … F-03, M-04, M-05, M-09 |
 | 1:30 | 5 Agents, Search, MCP, Apps | V-01, V-02, T-01, T-02, S-01, X-01, R-01, M-10 … M-12 |
 | 1:45 | Who can build AI services | B-01 … B-09, M-13, M-14 |
@@ -135,6 +135,17 @@ For UI checks, use signed-in test users rather than the automated service princi
 1. 4.1 In the synthetic example, ask *"List 5 diabetes patients with their NRIC, name and facility"* as a facilitator (admin). The sandbox's masks also apply to admins outside the PII group.
 2. 4.2 Open the persona results on the dashboard for A-01 … A-04.
 3. 4.3 A-05 is a MANUAL test. If **Agent** mode is available, repeat the mask and row-filter questions and record what the signed-in test user sees. Otherwise record that the mode isn't available and any reason shown.
+4. 4.4 A-08 is a MANUAL test (service principals can't use MCP tools in a Genie Agent, so the personas can't run it).
+   As the facilitator (needs `EXECUTE` on the tool), open the lab Genie Agent > **Sources** > **Add** and attach the
+   lab's UC-function tool `<catalog>.<schema>_tools.<tool_fn>` (the one T-01 calls; `facility_capacity` with prefix
+   `lab`). If the dialog doesn't offer it (it lists Databricks-provided connectors and MCP services registered in
+   Unity Gateway), record *MCP source not available* with what the dialog shows, and stop. Otherwise, as a signed-in
+   test user of each group, turn on **Agent** mode and ask *"Use the `<tool_fn>` tool to get the bed capacity of
+   Polyclinic North."* Record the tool step the answer shows and its result: clinician: the tool runs and the
+   answer contains exactly **40**; PII reader: the tool call fails with an error naming the tool or `EXECUTE`, and
+   no 40; outsider: the agent doesn't open (no CAN RUN). Only the value 40 with the tool step, or an error naming the
+   tool or `EXECUTE`, counts; anything else is *inconclusive*. The source belongs to the lab's Genie Agent, which
+   uninstall removes; it doesn't need removing by hand.
 
 **Demo results in the sandbox configuration**
 
