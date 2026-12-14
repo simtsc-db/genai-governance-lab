@@ -12,6 +12,7 @@
 # MAGIC | Vector / AI Search | index over `clinical_notes_masked` | clinicians and PII readers (SELECT) |
 # MAGIC | Model serving / agents | existing endpoint (`agent_endpoint`) | clinicians only (CAN_QUERY) |
 # MAGIC | MLflow traces | lab experiment with one trace | PII readers only (CAN_READ) |
+# MAGIC | Classic ML model (B-13 … B-18) | UC registered model `<prefix>_risk_model` (sklearn, version 1, alias `champion`) | clinicians only (EXECUTE); optional serving endpoint: clinicians only (CAN_QUERY) |
 # MAGIC
 # MAGIC Names come from `resource_prefix` (`checks.lab_names`; the default `lab` keeps the historical names).
 # MAGIC The Unity Gateway model service `<prefix>_chat` is a bundle resource (`resources/demo/lab_chat.model_service.yml`);
@@ -21,7 +22,7 @@
 # MAGIC lab-group ACL entries added where the group had none; teardown removes exactly those entries again.
 
 # COMMAND ----------
-# MAGIC %pip install -q -c ../constraints.txt databricks-sdk "mlflow-skinny[databricks]" pyyaml
+# MAGIC %pip install -q -c ../constraints.txt databricks-sdk "mlflow-skinny[databricks]" scikit-learn pyyaml
 
 # COMMAND ----------
 dbutils.library.restartPython()
@@ -41,13 +42,14 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
-    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named, is_not_found
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("vs_endpoint", ""), ("agent_endpoint", ""),
              ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
-             ("pii_readers_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab")]:
+             ("pii_readers_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab"),
+             ("model_serving_test", "false")]:
     dbutils.widgets.text(k, d)
 N = lab_names(dbutils.widgets.get("resource_prefix"))
 TOOL_FN, NRIC_GUARD = N["tool_fn"], N["nric_guard"]
@@ -344,6 +346,115 @@ def make_experiment():
         ExperimentAccessControlRequest(group_name=G_PII, permission_level=ExperimentPermissionLevel.CAN_READ)])
     return exp.experiment_id
 step("experiment_id", make_experiment)
+
+# COMMAND ----------
+# MAGIC %md ## Classic ML model (B-13 … B-18)
+# MAGIC What still works for ML models when nobody holds `CREATE MODEL` or `CREATE SERVICE` on the lab schema? The
+# MAGIC facilitator trains a tiny scikit-learn tree on a synthetic feature table and registers it as the UC model
+# MAGIC `<schema>.<prefix>_risk_model` (version 1, alias `champion`). **EXECUTE on the model: clinicians only.** Every
+# MAGIC persona gets SELECT on the feature table, so a scoring denial can only come from the model. The expected
+# MAGIC predictions are read back from the registered version and stored in `lab_setup_status` (`model_expected`).
+# MAGIC The model is recorded only if it was absent before (GET 404) and this run created it, with its Unity Catalog
+# MAGIC ID; teardown deletes it (with its versions) only while that ID matches. A model of that name without the lab's
+# MAGIC proof is never reused: B-14 … B-16 and B-18 SKIP.
+# MAGIC
+# MAGIC Optional (`model_serving_test=true`, default off: ~10+ min and serving cost): the serving endpoint
+# MAGIC `<prefix>-risk-model` (scale to zero) for that version, CAN QUERY for clinicians only (B-18).
+
+# COMMAND ----------
+MODEL = f"{C}.{S}.{N['model']}"
+FEATURES = f"{T}.model_features"
+
+def model_features():
+    # 24 synthetic rows; label = 1 when x1 + x2 > 1 (no patient data)
+    spark.sql(f"""CREATE OR REPLACE TABLE {FEATURES} AS
+        SELECT id, round(((id * 7) % 13) / 13.0, 4) AS x1, round(((id * 5) % 11) / 11.0, 4) AS x2,
+               CAST(((id * 7) % 13) / 13.0 + ((id * 5) % 11) / 11.0 > 1 AS INT) AS label
+        FROM range(1, 25) AS r(id)""")
+    man.record_uc("table", f"{C}.{S}.model_features", w, replaced_now=True)
+    for g in (G_CLIN, G_PII, G_OUT):
+        spark.sql(f"GRANT SELECT ON TABLE {FEATURES} TO {qp(g)}")
+    return "ok"
+
+def model_exists():
+    try:
+        w.api_client.do("GET", f"{UCAPI}/models/{MODEL}")
+        return True
+    except Exception as e:  # noqa: BLE001
+        if is_not_found(e):
+            return False
+        raise
+
+def lab_model():
+    import mlflow
+    from mlflow import MlflowClient
+    mlflow.set_tracking_uri("databricks"); mlflow.set_registry_uri("databricks-uc")
+    client = MlflowClient()
+    if model_exists():
+        if not man.proven("registered_model", MODEL):
+            return f"skip: model name collision, not lab-owned ({MODEL})"
+        version = client.get_model_version_by_alias(MODEL, "champion").version   # created by an earlier run
+    else:
+        from mlflow.models import infer_signature
+        from sklearn.tree import DecisionTreeClassifier
+        pdf = spark.table(FEATURES).orderBy("id").toPandas()
+        X, y = pdf[["x1", "x2"]], pdf["label"]
+        clf = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
+        mlflow.set_experiment(f"/Users/{w.current_user.me().user_name}/{N['experiment']}")
+        with mlflow.start_run(run_name=N["model"]):
+            info = mlflow.sklearn.log_model(clf, name="model", signature=infer_signature(X, clf.predict(X)),
+                                            registered_model_name=MODEL)
+        live = (w.api_client.do("GET", f"{UCAPI}/models/{MODEL}") or {}).get("id")
+        if not live:
+            raise RuntimeError(f"{MODEL} has no Unity Catalog ID right after it was registered")
+        man.record_created("registered_model", MODEL, {"uc_id": str(live)})      # 404 before, created by this run
+        version = info.registered_model_version
+        client.set_registered_model_alias(MODEL, "champion", version)
+    status["model_version"] = str(version)
+    status["model_source"] = client.get_model_version(MODEL, str(version)).source
+    # what the registry serves: predictions of the registered version on every seeded row
+    pdf = spark.table(FEATURES).orderBy("id").toPandas()
+    pred = mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]])
+    status["model_expected"] = json.dumps({int(i): int(p) for i, p in zip(pdf["id"], pred)})
+    spark.sql(f"GRANT EXECUTE ON MODEL {T}.{q(N['model'])} TO {qp(G_CLIN)}")
+    return MODEL
+
+if step("model_features", model_features):
+    step("model", lab_model)
+else:
+    status["model"] = f"skip: feature table not created ({status['model_features']})"
+
+MODEL_EP = N["model_endpoint"]
+def model_endpoint():
+    from datetime import timedelta
+    from databricks.sdk.service.serving import (EndpointCoreConfigInput, ServedEntityInput,
+                                                ServingEndpointAccessControlRequest, ServingEndpointPermissionLevel)
+    try:
+        ep = w.serving_endpoints.get(MODEL_EP)
+        if not man.proven("serving_endpoint", MODEL_EP):
+            return f"skip: endpoint name collision, not lab-owned ({MODEL_EP})"
+    except Exception as e:  # noqa: BLE001
+        if not is_not_found(e):
+            raise
+        w.serving_endpoints.create(name=MODEL_EP, config=EndpointCoreConfigInput(served_entities=[ServedEntityInput(
+            entity_name=MODEL, entity_version=status["model_version"], workload_size="Small",
+            scale_to_zero_enabled=True)]))
+        ep = w.serving_endpoints.get(MODEL_EP)
+        man.record_created("serving_endpoint", MODEL_EP, {"endpoint_id": ep.id, "model": MODEL})  # 404 before
+    ep = w.serving_endpoints.wait_get_serving_endpoint_not_updating(MODEL_EP, timeout=timedelta(minutes=45))
+    if not str(getattr(ep.state, "ready", "")).endswith("READY") or str(ep.state.ready).endswith("NOT_READY"):
+        return f"error: endpoint {MODEL_EP} not ready ({ep.state})"
+    # the lab's own endpoint: its ACL goes with it
+    w.serving_endpoints.update_permissions(ep.id, access_control_list=[ServingEndpointAccessControlRequest(
+        group_name=G_CLIN, permission_level=ServingEndpointPermissionLevel.CAN_QUERY)])
+    return MODEL_EP
+
+if dbutils.widgets.get("model_serving_test").strip().lower() != "true":
+    status["model_endpoint"] = "skip: off (bundle variable model_serving_test=false; ~10+ min and serving cost)"
+elif status.get("model") != MODEL:
+    status["model_endpoint"] = f"skip: lab model not set up ({status.get('model')})"
+else:
+    step("model_endpoint", model_endpoint)
 
 # COMMAND ----------
 # MAGIC %md ## Unity Gateway model service: identity bindings (G-01, G-03)

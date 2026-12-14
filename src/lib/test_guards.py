@@ -613,6 +613,8 @@ NOTEBOOK_SITES = {
         "creation-proof row + the recorded endpoint and source table", ("vs_index_owned(it)",)),
     ("99_teardown.py", "w.experiments.delete_experiment"): ("creation-proof row + the recorded path (immutable ID)",
                                                             ("experiment_owned(it)",)),
+    ("99_teardown.py", "w.serving_endpoints.delete"): ("creation-proof row + the recorded endpoint ID (B-18)",
+                                                       ("model_endpoint_owned(it)",)),
     ("99_teardown.py", 'api("DELETE", f"/api/2.0/serving-endpoints/{n}"'): (
         "a persona probe object: probe name pattern, logged by the probe, verified 404 after", ("PROBE_RE.fullmatch(nm)",)),
     ("99_teardown.py", 'api("PATCH", f"{UC}/permissions/connection/{c}"'): (
@@ -717,3 +719,58 @@ def notebook_site_table() -> list:
             key = next(k for k in NOTEBOOK_SITES if k[0] == nb and k[1] in lines[line - 1])
             rows.append((f"src/notebooks/{nb}:{line}", call, NOTEBOOK_SITES[key][0]))
     return rows
+
+
+# ---------------------------------------------------------------------------------------------- ML models (B-13 … B-18)
+def test_g_model_probes_and_teardown():
+    import checks as C
+    from test_runner import NotFound
+    lab, tools = "c.p_genai_lab", "c.p_genai_lab_tools"
+    # B-13 / B-17 probes live in the lab schema; the collector's expected name and the teardown pattern agree
+    m = C.expected_probe_name("models", "outsider", "0123abcd", tools, "B-13", "p-probe", lab)
+    s = C.expected_probe_name("model-services", "clinician", "0123abcd", tools, "B-17", "p-probe", lab)
+    assert (m, s) == (f"{lab}.probe_outsider_0123abcd_model", f"{lab}.probe_clinician_0123abcd_msl")
+    assert C.expected_probe_name("models", "outsider", "0123abcd", tools, "B-13") is None       # no lab schema given
+    assert C.expected_probe_name("models", "outsider", "0123abcd", tools, "B-01", "p-probe", lab) is None
+    assert C.expected_probe_name("model-services", "clinician", "0123abcd", tools, "B-01") == \
+        f"{tools}.probe_clinician_0123abcd_ms"
+    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
+    rx = re.search(r'PROBE_RE = re\.compile\((rf"[\s\S]*?)\)\n', src).group(1)
+    probe_re = re.compile(eval("(" + rx + ")", {"re": re, "TOOLS": tools, "C": "c", "S": "p_genai_lab", "PROBE_EP": "p-probe"}))
+    assert probe_re.fullmatch(m) and probe_re.fullmatch(s)
+    assert not probe_re.fullmatch(f"{lab}.p_risk_model") and not probe_re.fullmatch(f"{lab}.probe_outsider_0123abcd_ms")
+    # the lab model is dropped only while its live UC id matches the recorded one
+    w = NS(api_client=NS(do=lambda method, path: {"id": "m-1"} if path.endswith("/c.s.p_risk_model") else
+                         (_ for _ in ()).throw(NotFound(path))))
+    assert C.uc_object_id(w, "registered_model", "c.s.p_risk_model") == "m-1"
+    assert C.uc_object_id(w, "registered_model", "c.s.other") is None
+    assert C.uc_drop_decision('{"uc_id": "m-1", "confirmed_absent_before": true}', "m-1")[0] == "drop"
+    assert C.uc_drop_decision('{"uc_id": "m-1"}', "m-2")[0] == "manual"
+    # the optional serving endpoint (B-18): creation proof and the same endpoint ID
+    live = {"p-risk-model": NS(id="e-1")}
+    w = NS(serving_endpoints=NS(get=lambda n: live[n] if n in live else (_ for _ in ()).throw(NotFound(n))))
+    owned = _notebook_function("99_teardown.py", "model_endpoint_owned", {"w": w, "json": json, "has_proof": C.has_proof,
+                               "is_not_found": C.is_not_found, "first_line": C.first_line})
+    proof = {"confirmed_absent_before": True, "endpoint_id": "e-1"}
+    assert owned({"object_id": "p-risk-model", "detail": json.dumps(proof)}) is None
+    assert owned({"object_id": "p-risk-model", "detail": json.dumps({**proof, "endpoint_id": "e-0"})})
+    assert owned({"object_id": "p-risk-model", "detail": json.dumps({"endpoint_id": "e-1"})})        # no proof
+    assert owned({"object_id": "gone-ep", "detail": json.dumps(proof)}) == "gone"
+
+
+def test_g_model_denials_name_the_privilege_and_securable():
+    from checks import classify
+    sch, model = "c.p_genai_lab", "c.p_genai_lab.p_risk_model"
+    assert classify(f"PERMISSION_DENIED: User does not have CREATE MODEL on Schema '{sch}'.", [sch], ["CREATE_MODEL"]) \
+        == "denied"
+    assert classify(f"PERMISSION_DENIED: User does not have USE SCHEMA on Schema '{sch}'.", [sch], ["CREATE_MODEL"]) \
+        == "unrelated"
+    assert classify(f"PERMISSION_DENIED: User does not have EXECUTE on Registered Model '{model}'.", [model],
+                    ["EXECUTE"]) == "denied"
+    assert classify(f"User does not have CREATE MODEL VERSION on Registered Model '{model}'.", [model],
+                    ["CREATE_MODEL_VERSION"]) == "denied"
+    assert classify("PERMISSION_DENIED: User does not have CREATE MODEL on Schema 'c.other'.", [sch],
+                    ["CREATE_MODEL"]) == "unrelated"
+    assert classify(f"RESOURCE_DOES_NOT_EXIST: Registered model '{model}' does not exist.", [model], ["EXECUTE"]) \
+        == "denied"
+    assert classify("PERMISSION_DENIED: forbidden", [model], ["EXECUTE"]) == "unrelated"

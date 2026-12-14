@@ -532,14 +532,15 @@ def error_kind(exc) -> str:
 
 
 _PRIVS = ("USE CATALOG", "USE SCHEMA", "USE CONNECTION", "SELECT", "MODIFY", "EXECUTE", "CREATE SERVICE",
-          "CREATE CONNECTION", "CREATE TABLE", "CREATE FUNCTION", "CREATE SCHEMA", "MANAGE", "ALL PRIVILEGES",
+          "CREATE MODEL", "CREATE MODEL VERSION", "CREATE CONNECTION", "CREATE TABLE", "CREATE FUNCTION", "CREATE SCHEMA", "MANAGE", "ALL PRIVILEGES",
           "CAN RUN", "CAN QUERY", "CAN USE", "CAN READ", "CAN VIEW", "CAN MANAGE")
 _PRIV_ALT = "|".join(p.replace(" ", r"[ _]") for p in sorted(_PRIVS, key=len, reverse=True))
 _NAME = r"[`'\"\[]?([A-Za-z0-9_`.-]*[A-Za-z0-9_`])[`'\"\]]?"
 # Denial clauses that name BOTH what is missing and on which securable. Each yields (privilege or None, name).
 _CLAUSES = [
     # "Principal 'x' does not have CREATE SERVICE on Schema 'a.b'", "User does not have SELECT on Table `a`.`b`.`c`"
-    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:\w+ )?{_NAME}(?=[\s.,;:)]|$)", re.I),
+    # "... on Registered Model 'a.b.m'" (a two-word securable type)
+    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:(?:registered )?\w+ )?{_NAME}(?=[\s.,;:)]|$)", re.I),
     # Genie: "Unable to get space [<space id>]. Caused by User ... does not have read permission"
     re.compile(rf"unable to get space \[(?P<name>[0-9a-f]+)\]", re.I),
     # UC securable hidden: "'a.b.lab_chat' does not exist.", "Function 'a.b.f' not found"
@@ -712,17 +713,20 @@ def attempt(fn) -> tuple:
 PROBE_LOG_DDL = """CREATE TABLE IF NOT EXISTS {table} (
     run_id STRING, rid STRING, test_id STRING, kind STRING, name STRING, state STRING, detail STRING, ts TIMESTAMP)"""
 PROBE_KINDS = {"model-services": "ms", "model-provider-services": "provider", "connections": "conn",
-               "mcp-services": "mcp", "serving-endpoints": None}
+               "mcp-services": "mcp", "serving-endpoints": None, "models": "model"}
 
 
 # Tests that probe a kind another test already uses get their own suffix (B-04b: second MCP service per run).
-PROBE_TEST_SUFFIX = {("B-04b", "mcp-services"): "mcpb"}
+PROBE_TEST_SUFFIX = {("B-04b", "mcp-services"): "mcpb", ("B-17", "model-services"): "msl"}
+# Probes in the lab schema itself (where nobody holds CREATE MODEL or CREATE SERVICE), not in the tools schema.
+LAB_SCHEMA_PROBES = {("B-13", "models"), ("B-17", "model-services")}
 
 
 def expected_probe_name(kind: str, persona: str, rid: str, tools_schema: str, test_id: str | None = None,
-                        probe_prefix: str = "glab-probe") -> str | None:
+                        probe_prefix: str = "glab-probe", lab_schema: str | None = None) -> str | None:
     """The only name a persona's probe of `kind` (for `test_id`) may have in run `rid` (None if the inputs are invalid).
-    probe_prefix: lab_names(resource_prefix)['probe_endpoint'] (serving endpoints are workspace-wide)."""
+    probe_prefix: lab_names(resource_prefix)['probe_endpoint'] (serving endpoints are workspace-wide).
+    lab_schema: '<catalog>.<schema>' for the probes of LAB_SCHEMA_PROBES (None: those have no valid name)."""
     if kind not in PROBE_KINDS or persona not in PERSONAS + ("facilitator",) or not re.fullmatch(r"[0-9a-f]{8}", rid or ""):
         return None
     if kind == "serving-endpoints":
@@ -730,6 +734,10 @@ def expected_probe_name(kind: str, persona: str, rid: str, tools_schema: str, te
             return None
         return f"{probe_prefix}-{persona.replace('_', '-')}-{rid}"
     suffix = PROBE_TEST_SUFFIX.get((test_id, kind), PROBE_KINDS[kind])
+    if (test_id, kind) in LAB_SCHEMA_PROBES:
+        return f"{lab_schema}.probe_{persona}_{rid}_{suffix}" if lab_schema else None
+    if kind == "models":
+        return None                                  # a probe model is only ever created in the lab schema (B-13)
     return f"{tools_schema}.probe_{persona}_{rid}_{suffix}"
 
 
@@ -757,7 +765,8 @@ def prefix_ok(value: str, what: str = "resource_prefix") -> str:
 def lab_names(prefix: str = DEFAULT_PREFIX) -> dict:
     """Every configurable lab object name for one resource_prefix. prefix 'lab' = the historical names."""
     p = prefix_ok(prefix)
-    n = {"chat": f"{p}_chat", "chat_inference_prefix": f"{p}_chat", "mcp_conn": f"{p}_mcp_conn",
+    n = {"chat": f"{p}_chat", "chat_inference_prefix": f"{p}_chat", "model": f"{p}_risk_model",
+         "model_endpoint": f"{p}-risk-model", "mcp_conn": f"{p}_mcp_conn",
          "mcp_conn_builders": f"{p}_mcp_conn_builders", "abac_policy": f"{p}_mask_tagged_pii",
          "sg_policy": f"{p}_mask_sg_identifiers",
          "jobs": {k: p + k[len("lab"):] for k in JOB_KEYS}}
@@ -1078,12 +1087,12 @@ def genie_space_owned(detail, title: str | None, description: str | None) -> boo
     return is_lab_genie_space(title, description, d.get("created_title"))
 
 
-UC_ID_KINDS = ("table", "function", "policy")         # manifest kinds dropped only on an exact live UC ID match
+UC_ID_KINDS = ("table", "function", "policy", "registered_model")         # manifest kinds dropped only on an exact live UC ID match
 
 
 def uc_object_id(w, kind: str, object_id: str) -> str | None:
-    """The live, immutable Unity Catalog ID of a lab object: a table's table_id, a function's function_id, an ABAC
-    policy's id (object_id '<catalog>.<schema>:<policy>'). None only for a structured not-found; anything else raises
+    """The live, immutable Unity Catalog ID of a lab object: a table's table_id, a function's function_id, a registered
+    model's id, an ABAC policy's id (object_id '<catalog>.<schema>:<policy>'). None only for a structured not-found; anything else raises
     (state can't be proven)."""
     try:
         if kind == "table":
@@ -1093,6 +1102,8 @@ def uc_object_id(w, kind: str, object_id: str) -> str | None:
         elif kind == "policy":
             sch, _, pol = str(object_id).partition(":")
             v = w.policies.get_policy("SCHEMA", sch, pol).id
+        elif kind == "registered_model":       # the REST response carries the model's id (the SDK type doesn't)
+            v = (w.api_client.do("GET", f"/api/2.1/unity-catalog/models/{object_id}") or {}).get("id")
         else:
             raise ValueError(f"no Unity Catalog ID for manifest kind {kind!r}")
     except Exception as e:  # noqa: BLE001
