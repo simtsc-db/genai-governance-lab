@@ -47,7 +47,7 @@ from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("vs_endpoint", ""), ("agent_endpoint", ""),
              ("warehouse_id", ""), ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
-             ("pii_readers_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab")]:
+             ("pii_readers_group", ""), ("all_facilities_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab")]:
     dbutils.widgets.text(k, d)
 N = lab_names(dbutils.widgets.get("resource_prefix"))
 TOOL_FN, NRIC_GUARD = N["tool_fn"], N["nric_guard"]
@@ -407,6 +407,7 @@ def attach_fixture():
     # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
     import uuid
     suffix = uuid.uuid4().hex[:8]
+    man.add("attach_intent", f"{C}.{S}_tools.attach_{suffix}_conn", {"operation": "create connection"})
     connection, owned = lab_connection(f"attach_{suffix}_conn", "Governance lab disposable A-09 connection")
     if not owned:
         raise ValueError("attach connection lacks creation proof")
@@ -423,7 +424,8 @@ def attach_fixture():
                     lambda entries: w.permissions.update("genie", sid, access_control_list=[
                         AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
     grant_execute(w, man, service, G_CLIN)
-    return json.dumps({"space_id": sid, "service": service})
+    return json.dumps({"space_id": sid, "service": service,
+                       "pii_groups": [G_PII, principal(dbutils.widgets.get("all_facilities_group"))]})
 
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 

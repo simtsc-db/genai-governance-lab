@@ -25,9 +25,9 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 PRIMITIVE = ()
 CALL_SITES = {
     "update_attach": ("disposable agent MCP sources", "only MCP list differs; persona GET etag", ("if expected != proposed or not etag:",)),
-    "restore_attach": ("disposable agent baseline", "fresh GET etag; current equals this probe's proposed config", ("if expected != proposed or names != wanted:",)),
-    "create_service": ("disposable MCP service", "exact-name GET 404, proven connection", ("if not is_not_found(e):", 'man.proven("connection", connection)')),
-    "create_agent": ("disposable agent", "new server-assigned ID; creation recorded immediately", ()),
+    "restore_attach": ("disposable agent baseline", "fresh GET etag; only this attempt's service + unique guidance marker removed", ('if not any(c.get("guidance")',)),
+    "create_service": ("disposable MCP service", "exact-name GET 404, proven connection", ("if not is_not_found(e):", 'man.proven("connection", connection)', 'man.add("attach_intent", full')),
+    "create_agent": ("disposable agent", "validated inputs; intent before create; server-assigned ID", ("if not warehouse", 'man.add("attach_intent", title')),
     "grant_execute": ("MCP EXECUTE entry", "creation-proof service; absent before, read back and receipted", ('man.proven("attach_mcp", service)', "if held():")),
     "delete_fixture": ("disposable agent / MCP / EXECUTE receipt", "creation proof; MCP still on recorded connection", {
         "trash_space": ('if not has_proof(item.get("detail")):',),
@@ -177,7 +177,7 @@ def _function_source(path: str, qual: str) -> tuple:
     """(first line, source lines) of Class.method in path."""
     cls, meth = qual.split(".") if "." in qual else ("", qual)
     tree = ast.parse(open(os.path.join(REPO, path)).read())
-    for node in ast.walk(tree):
+    for node in tree.body:
         if not cls and isinstance(node, ast.FunctionDef) and node.name == meth:
             lines = open(os.path.join(REPO, path)).read().splitlines()
             return node.lineno, lines[node.lineno - 1:node.end_lineno]
@@ -733,3 +733,13 @@ def notebook_site_table() -> list:
             key = next(k for k in NOTEBOOK_SITES if k[0] == nb and k[1] in lines[line - 1])
             rows.append((f"src/notebooks/{nb}:{line}", call, NOTEBOOK_SITES[key][0]))
     return rows
+
+
+def test_g_function_source_chooses_top_level_over_nested_name():
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "fixture.py")
+        with open(path, "w") as out:
+            out.write("def outer():\n    def target():\n        return 'nested'\ndef target():\n    return 'top'\n")
+        line, source = _function_source(path, "target")
+        assert line == 4 and "return 'top'" in "\n".join(source)

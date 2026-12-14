@@ -231,6 +231,7 @@ for p in PERSONAS:
         except Exception as e:
             manual.append(f"{kind} {nm} (couldn't check: {first_line(e, 100)})")
 
+recorded_attach_services = {it["object_id"] for it in by.get("attach_mcp", [])}
 # Report (don't delete) anything probe-like left in the tools schema that isn't recorded.
 for kind in ("model-services", "model-provider-services", "mcp-services"):
     try:
@@ -239,7 +240,7 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
         listed = []; print("could not list", kind, "-", first_line(e, 150))
     for x in listed:
         n = x.get("full_name") or x.get("name", "")
-        if (kind, n) not in probes:
+        if (kind, n) not in probes and not (kind == "mcp-services" and n in recorded_attach_services):
             print(f"NOT deleted (not recorded by the lab): {kind} {n}")
 
 # COMMAND ----------
@@ -305,10 +306,31 @@ for item in by.get("attach_agent", []):
 # COMMAND ----------
 # A-09 objects are separate from the shared lab agent. Its receipted ACL entries and agent were removed
 # above. Services go before their source connections.
+blocked_attach_connections = {json.loads(it.get("detail") or "{}").get("connection")
+                              for it in by.get("attach_mcp", [])}
+def remove_attach(item, kind):
+    delete_fixture(w, item, kind)
+    if kind == "attach_mcp":
+        blocked_attach_connections.discard(json.loads(item["detail"])["connection"])
+
+# Intents make a crash between create and proof visible, but never authorize deletion by title/name alone.
+resolved_intents = {it["object_id"] for k in ("connection", "attach_mcp") for it in by.get(k, [])
+                    if has_proof(it.get("detail"))}
+resolved_intents.update(json.loads(it.get("detail") or "{}").get("intent")
+                        for it in by.get("attach_agent", []) if has_proof(it.get("detail")))
+for item in by.get("attach_intent", []):
+    if item["object_id"] not in resolved_intents:
+        manual.append(f"unfinished A-09 creation intent {item['object_id']}: inspect for leaked fixture; no deletion proof")
+        failures.append({"step": f"resolve A-09 creation intent {item['object_id']}",
+                         "error": "creation proof missing; preserve manifest for manual recovery"})
+        detail = json.loads(item.get("detail") or "{}")
+        if detail.get("connection"):
+            blocked_attach_connections.add(detail["connection"])
+
 for attach_kind in ("attach_grant", "attach_mcp"):
     for item in by.get(attach_kind, []):
         step(f"remove {attach_kind} {item['object_id']} (creation proof)",
-             lambda it=item, k=attach_kind: delete_fixture(w, it, k))
+             lambda it=item, k=attach_kind: remove_attach(it, k))
 
 # COMMAND ----------
 # MAGIC %md ## Connections and the grants the lab added on them
@@ -355,6 +377,9 @@ for it in by.get("connection", []):
         if not is_not_found(e):
             manual.append(f"connection {it['object_id']}: couldn't read grants ({first_line(e, 100)})")
 for it in by.get("connection", []):
+    if it["object_id"] in blocked_attach_connections:
+        manual.append(f"connection {it['object_id']}: MCP absence not verified; kept")
+        continue
     [name(x) for x in it["object_id"].split(".")]
     if not proven(it):
         manual.append(f"connection {it['object_id']} (recorded without creation proof; not dropped)")
