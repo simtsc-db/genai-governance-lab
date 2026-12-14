@@ -441,9 +441,13 @@ for it in by.get("policy", []):
 for it in by.get("function", []):
     c, s, f = it["object_id"].split(".")
     drop_owned("function", it, lambda c=c, s=s, f=f: spark.sql(f"DROP FUNCTION {q(c)}.{q(s)}.{q(f)}"))
-for it in by.get("registered_model", []):           # deletes the model with all its versions
+for it in by.get("registered_model", []):
+    # UC refuses to delete a model that still has versions: its versions first, then the model, all only while the
+    # model's live UC ID is the recorded one (drop_owned)
     [name(x) for x in it["object_id"].split(".")]
-    drop_owned("registered_model", it, lambda m=it["object_id"]: w.registered_models.delete(m))
+    drop_owned("registered_model", it, lambda m=it["object_id"]: (
+        [w.model_versions.delete(m, int(v.version)) for v in list(w.model_versions.list(m))],
+        w.registered_models.delete(m)))
 if dbutils.widgets.get("delete_governed_tag") == "true":
     for it in by.get("governed_tag", []):
         if not has_proof(it.get("detail")):      # adopted (lab_setup_status) or an older setup: never deleted
