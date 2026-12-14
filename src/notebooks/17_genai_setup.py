@@ -401,7 +401,8 @@ step("chat_rate_limit", chat_rate_limit)
 # MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
 
 # COMMAND ----------
-from genie_attach import create_service, create_agent, grant_execute, snapshot, outsider_get, resolve_failed_intent, table_baseline
+from genie_attach import (create_service, create_agent, execute_holders, grant_execute, snapshot, outsider_get,
+                          resolve_failed_intent, table_baseline)
 
 def attach_fixture():
     # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
@@ -428,11 +429,13 @@ def attach_fixture():
                     lambda entries: w.permissions.update("genie", sid, access_control_list=[
                         AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
     grant_execute(w, man, service, G_CLIN)
+    service_id, holders = execute_holders(w.api_client.do, service)  # pii_reader can't read its own grants
     plain = outsider_get(w, sid)  # the outsider's unchanged-state fields must be readable (update_time)
     baseline, baseline_etag = snapshot(w.api_client.do, sid)  # builder etag: a content hash of the definition
     if outsider_get(w, sid) != plain:
         raise ValueError("agent changed while recording facilitator baseline")
-    return json.dumps({"space_id": sid, "service": service, "pii_groups": [G_PII, G_ALL],
+    return json.dumps({"space_id": sid, "service": service, "service_id": service_id, "execute_holders": holders,
+                       "pii_groups": [G_PII, G_ALL],
                        "baseline_serialized_space": json.dumps(table_baseline(baseline)), "baseline_etag": baseline_etag})
 
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs

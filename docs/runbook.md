@@ -167,6 +167,8 @@ For UI checks, use signed-in test users rather than the automated service princi
    the service; the existing lab grants provide USE CATALOG/SCHEMA. PII readers' effective service grants
    are checked immediately before attempting attachment for the SP, both persona groups and `account users`,
    including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
+   A persona without any privilege on the service is refused READ METADATA on it (seen live); only then the
+   facilitator's setup record of every effective EXECUTE holder (complete, inherited, plus the owner) is used.
    Setup records a table-identifier-only baseline `serialized_space` and its builder etag in the fixture
    (only `include_serialized_space`, which needs CAN EDIT, returns an etag; it is a content hash of the definition);
    the persona-readable setup status never includes table descriptions, column context or instructions.
@@ -177,7 +179,8 @@ For UI checks, use signed-in test users rather than the automated service princi
    The outsider (CAN RUN, so no etag of its own) PATCHes the facilitator baseline plus its own MCP entry with
    the setup etag, which is current again after prior personas' verified exact restores (else a conflict: SKIP).
    A conflict before the markerless retry causes SKIP without restore or cleanup_pending because no write succeeded.
-   An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent and unchanged
+   An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent (or, for this
+   single-target PATCH, a structured 403 `You need "Can Edit" permission to perform this action`, seen live) and unchanged
    plain-GET readback (`update_time`, title, description, warehouse; every save changes `update_time`). A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
    followed by cleanup of its own entry; inaccessible cleanup is recorded as pending.
    An outsider save in this FAIL case replaces the definition with the identifier-only baseline, so `restore_success` may be false.

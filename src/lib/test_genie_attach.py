@@ -764,10 +764,113 @@ def test_attach_status_baseline_contains_only_table_identifiers():
         lab_connection=lambda *a: ("cat.lab_tools.conn", True), create_service=lambda *a: None,
         create_agent=lambda *a: "a1b2", add_acl_entries=lambda *a: None, grant_execute=lambda *a: None,
         dbutils=NS(widgets=NS(get=lambda key: "wh")), w=NS(),
-        snapshot=lambda *a: (definition, "1"), outsider_get=lambda *a: "1", table_baseline=table_baseline)
+        snapshot=lambda *a: (definition, "1"), outsider_get=lambda *a: {"update_time": "t"},
+        execute_holders=lambda *a: ("svc-uuid", ["clinicians"]), table_baseline=table_baseline)
     namespace["w"].api_client = NS(do=lambda *a: None)
     exec(compile(ast.Module(body=[function], type_ignores=[]), "17_genai_setup:fixture", "exec"), namespace)
     fixture = json.loads(namespace["attach_fixture"]())
     published = json.loads(fixture["baseline_serialized_space"])
     assert published == {"version": 2, "data_sources": {"tables": [{"identifier": "cat.lab.visits"}]}}
     assert "private" not in fixture["baseline_serialized_space"]
+    assert fixture["service_id"] == "svc-uuid" and fixture["execute_holders"] == ["clinicians"]
+
+
+def _permission_denied(message):
+    from databricks.sdk.errors import PermissionDenied
+    return PermissionDenied(message)
+
+
+def test_outsider_structured_can_edit_denial_without_object_name_passes():
+    live = 'You need "Can Edit" permission to perform this action. Config: host=https://h, auth_type=runtime'
+    for error, expected in [(_permission_denied(live), "PASS"),
+                            (_permission_denied('You need "Can Manage" permission to perform this action.'), "PASS"),
+                            (ValueError(live), "SKIP"),  # text alone, no structured 403
+                            (_permission_denied('You need "Can View" permission to perform this action.'), "SKIP"),
+                            (_permission_denied("Permission denied."), "SKIP")]:
+        api = Api()
+        original = api.do
+        def call(method, path, _error=error, **kwargs):
+            if method == "PATCH":
+                api.writes.append(kwargs["body"])
+                raise _error
+            return original(method, path, **kwargs)
+        api.client.api_client.do = call
+        status, _, ev = api.probe("outsider")
+        assert status == expected, (error, status, ev)
+        assert ev["unchanged"] and api.state == BASE and ev["error_info"]["message"]
+
+
+def test_outsider_structured_can_edit_denial_with_changed_state_is_skip():
+    api = Api()
+    original = api.do
+    def call(method, path, **kwargs):
+        if method == "PATCH":
+            api.saves += 1
+            raise _permission_denied('You need "Can Edit" permission to perform this action.')
+        return original(method, path, **kwargs)
+    api.client.api_client.do = call
+    assert api.probe("outsider")[0] == "SKIP"
+
+
+def _pii_api(attach_error, effective):
+    api = Api(attach_error)
+    original = api.do
+    def call(method, path, **kwargs):
+        if "effective-permissions" in path:
+            return effective()
+        return original(method, path, **kwargs)
+    api.client.api_client.do = call
+    return api
+
+
+def _probe_with(api, persona, **extra):
+    fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": content_etag(BASE), **extra}
+    return probe_attach(api.client, persona, "persona-app", fixture, lambda *e: api.events.append(e))
+
+
+def _read_metadata_denied(target="svc-uuid"):
+    raise _permission_denied(f"Principal 'lab-pii-reader' does not have READ METADATA on MCP Service '{target}'.")
+
+
+def test_pii_reader_effective_grants_fall_back_to_setup_record_only_on_read_metadata_denial():
+    denial = "User does not have EXECUTE on MCP_SERVICE cat.tools.attach_mcp"
+    api = _pii_api(denial, _read_metadata_denied)
+    status, _, ev = _probe_with(api, "pii_reader", service_id="svc-uuid", execute_holders=["clin-group", "admin"])
+    assert status == "PASS" and ev["effective_execute"] is False and ev["effective_execute_source"] == "setup"
+    # the setup record shows a pii principal with EXECUTE: SKIP before any write
+    for holder in ("persona-app", "pii-group", "all-facilities", "account users"):
+        api = _pii_api(denial, _read_metadata_denied)
+        status, _, ev = _probe_with(api, "pii_reader", service_id="svc-uuid", execute_holders=[holder])
+        assert status == "SKIP" and ev["effective_execute"] and not api.writes, holder
+    # another service's id, no setup record, or another error: inconclusive, no write
+    for extra, fn in [({"service_id": "svc-uuid", "execute_holders": []}, lambda: _read_metadata_denied("other")),
+                      ({"service_id": "svc-uuid"}, _read_metadata_denied),
+                      ({"service_id": "svc-uuid", "execute_holders": []},
+                       lambda: (_ for _ in ()).throw(_permission_denied("Permission denied.")))]:
+        api = _pii_api(denial, fn)
+        assert _probe_with(api, "pii_reader", **extra)[0] == "SKIP" and not api.writes
+
+
+def test_pii_reader_attach_refusal_may_name_the_service_id():
+    api = _pii_api("User does not have EXECUTE on MCP Service 'svc-uuid'", _read_metadata_denied)
+    assert _probe_with(api, "pii_reader", service_id="svc-uuid", execute_holders=[])[0] == "PASS"
+    api = _pii_api("Principal 'x' does not have READ METADATA on MCP Service 'svc-uuid'", _read_metadata_denied)
+    assert _probe_with(api, "pii_reader", service_id="svc-uuid", execute_holders=[])[0] == "SKIP"
+
+
+def test_setup_execute_holders_need_complete_grants_and_service_id():
+    from genie_attach import execute_holders
+    def api(effective, service):
+        return lambda method, path, **k: effective if "effective-permissions" in path else service
+    sid, holders = execute_holders(api({"privilege_assignments": [
+        {"principal": "clin", "privileges": [{"privilege": "EXECUTE"}]},
+        {"principal": "reader", "privileges": [{"privilege": "BROWSE"}]}]},
+        {"id": "u1", "effective_owner": "admin"}), "c.s.m")
+    assert sid == "u1" and holders == ["admin", "clin"]
+    for effective, service in [({}, {"id": "u1"}), ({"privilege_assignments": [], "next_page_token": "n"}, {"id": "u1"}),
+                               ({"privilege_assignments": []}, {})]:
+        try:
+            execute_holders(api(effective, service), "c.s.m")
+        except ValueError:
+            continue
+        raise AssertionError("incomplete grants or missing id must not establish absence")

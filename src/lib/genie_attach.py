@@ -4,7 +4,7 @@ import json
 import re
 import uuid
 
-from checks import classify, denial_clause, first_line, has_proof, is_not_found
+from checks import classify, denial_clause, error_info, first_line, has_proof, is_not_found
 
 UC = "/api/2.1/unity-catalog"
 GENIE = "/api/2.0/genie/spaces"
@@ -92,6 +92,60 @@ def effective_execute(api, service, principal, groups):
     return False
 
 
+EXECUTE_HELD = ("EXECUTE", "ALL_PRIVILEGES", "OWN")
+
+
+def execute_holders(api, service):
+    """Facilitator, at setup: every principal with effective EXECUTE on the service (inherited grants included),
+    plus its effective owner. A persona without any privilege on the service can't read this itself."""
+    raw = api("GET", f"{UC}/mcp-services/{service}")
+    result = api("GET", f"{UC}/effective-permissions/mcp_service/{service}")
+    if "privilege_assignments" not in result or result.get("next_page_token") or not raw.get("id"):
+        raise ValueError("effective grants or service id incomplete; cannot establish negative EXECUTE")
+    holders = {a.get("principal") for a in result["privilege_assignments"] or []
+               if any(p.get("privilege", "").upper() in EXECUTE_HELD for p in a.get("privileges", []) or [])}
+    return raw["id"], sorted(h for h in holders | {raw.get("effective_owner")} if h)
+
+
+def read_metadata_denied(error, targets):
+    """Seen live for a principal without privileges: "Principal 'x' does not have READ METADATA on MCP Service
+    '<service id>'"."""
+    m = re.search(r"does not have READ[ _]METADATA on MCP[ _]Service '([^']+)'", str(error), re.I)
+    return bool(m) and m.group(1).lower() in {t.lower() for t in targets if t}
+
+
+def pii_effective_execute(api, fixture, principal, groups):
+    """The persona's own effective grants, immediately before the attach; only if the server refuses to show
+    them (READ METADATA on this exact service), the facilitator's setup record for the same principals."""
+    try:
+        return effective_execute(api, fixture["service"], principal, groups), "persona"
+    except Exception as e:  # noqa: BLE001
+        if not (read_metadata_denied(e, [fixture["service"], fixture.get("service_id")])
+                and isinstance(fixture.get("execute_holders"), list)):
+            raise
+    if not groups:
+        raise ValueError("persona groups missing; effective EXECUTE ambiguous")
+    held = set(fixture["execute_holders"])
+    return any(who in held for who in (principal, *groups, "account users")), "setup"
+
+
+# Seen live for PATCH /genie/spaces/<id> by a CAN RUN caller: 'You need "Can Edit" permission to perform this
+# action'. It names the builder permission but no object, so it counts only for that single-target request.
+EDIT_DENIAL = re.compile(r'^you need "?(can edit|can manage)"? permission to perform this action\b', re.I)
+
+
+def structured_denial(error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return type(error).__name__ == "PermissionDenied" or getattr(error, "error_code", None) == "PERMISSION_DENIED" \
+        or status == 403
+
+
+def outsider_refusal(error, sid):
+    if refusal(error, [sid], ["CAN EDIT", "CAN MANAGE"]):
+        return True
+    return structured_denial(error) and bool(EDIT_DENIAL.match(first_line(error)))
+
+
 def refusal(error, targets, privileges):
     kind = classify(error, targets=targets, privileges=privileges)
     msg = str(error).lower().replace("_", " ")
@@ -123,7 +177,8 @@ def probe_attach(w, persona, principal, fixture, log):
         if persona not in ("clinician", "pii_reader", "outsider"):
             raise ValueError("requires a persona service principal")
         if persona == "pii_reader":
-            ev["effective_execute"] = effective_execute(w.api_client.do, svc, principal, fixture.get("pii_groups"))
+            ev["effective_execute"], ev["effective_execute_source"] = pii_effective_execute(
+                w.api_client.do, fixture, principal, fixture.get("pii_groups"))
             if ev["effective_execute"]:
                 return "SKIP", "pii_reader effectively has EXECUTE (including group/inherited grants)", ev
         if persona == "outsider":
@@ -171,12 +226,13 @@ def probe_attach(w, persona, principal, fixture, log):
                     error = retry_error
             if error is not None:
                 ev["error"] = first_line(error)
+                ev["error_info"] = error_info(error)
         if ev["update_succeeded"]:
             log("attached", svc)
         if persona == "outsider" and not ev["update_succeeded"]:
             ev["unchanged"] = outsider_get(w, sid) == plain
             ev["refusal_stage"] = "UPDATE"
-            if ev["unchanged"] and refusal(error, [sid], ["CAN EDIT", "CAN MANAGE"]):
+            if ev["unchanged"] and outsider_refusal(error, sid):
                 return "PASS", "UPDATE refused for CAN EDIT/CAN MANAGE; update_time unchanged", ev
             return "SKIP", "outsider UPDATE refusal or unchanged state inconclusive: " + first_line(error), ev
         after, _ = snapshot(w.api_client.do, sid)
@@ -219,7 +275,7 @@ def probe_attach(w, persona, principal, fixture, log):
                 return "SKIP", "state changed concurrently; update refusal inconclusive", ev
             return "FAIL", "refused update persisted this attempt's attachment", ev
         privileges = ["EXECUTE"] if persona == "pii_reader" else ["CAN EDIT", "CAN MANAGE"]
-        targets = [svc] if persona == "pii_reader" else [sid]
+        targets = [svc, fixture.get("service_id")] if persona == "pii_reader" else [sid]
         if persona != "clinician" and refusal(error, targets, privileges):
             return "PASS", "attachment refused for " + "/".join(privileges) + "; readback unchanged", ev
         return "SKIP", f"inconclusive attach refusal: {first_line(error)}", ev
