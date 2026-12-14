@@ -187,16 +187,23 @@ def test_rm_run_audit_notebook_guards():
 # ---------------------------------------------------------------------------------------------- dashboard
 def test_rm_dashboard_has_exactly_two_global_filters():
     pages = {p["name"]: p for p in DASH["pages"]}
-    assert set(pages) == {"overview", "history", "results", "compare", "filters"}
+    assert set(pages) == {"overview", "history", "results", "compare", "inventory", "filters"}
     filt = pages["filters"]
     assert filt["pageType"] == "PAGE_TYPE_GLOBAL_FILTERS"
     widgets = [l["widget"] for l in filt["layout"]]
     assert [w["spec"]["frame"]["title"] for w in widgets] == ["MODE", "RUN"]
     assert all(w["spec"]["widgetType"] == "filter-single-select" for w in widgets)
-    for p in DASH["pages"]:                                 # no other filter anywhere
+    for p in DASH["pages"]:            # no other global filter; one page filter: the Inventory page's Category
         if p["name"] != "filters":
-            assert not any(str(l["widget"].get("spec", {}).get("widgetType", "")).startswith(("filter", "range"))
-                           for l in p["layout"]), p["name"]
+            page_filters = [l["widget"] for l in p["layout"]
+                            if str(l["widget"].get("spec", {}).get("widgetType", "")).startswith(("filter", "range"))]
+            if p["name"] == "inventory":
+                assert [w["spec"]["frame"]["title"] for w in page_filters] == ["Category"]
+                assert all("parameters" not in q["query"] for w in page_filters for q in w["queries"])
+                assert {q["query"]["datasetName"] for q in page_filters[0]["queries"]} == {"inventory_summary",
+                                                                                         "inventory_detail"}
+            else:
+                assert not page_filters, p["name"]
     mode_w, run_w = widgets
     for w, kw, opts in ((mode_w, "mode", "mode_options"), (run_w, "run", "run_options")):
         enc = w["spec"]["encodings"]["fields"]

@@ -13,7 +13,7 @@
 | Facilitator | |
 | Security reviewer | |
 
-Attach: `evidence/results-<date>.csv` (from `./lab results` or the RUN notebook export, latest suite run only), `evidence/account_checks.json`, screenshots for manual steps.
+Attach: `evidence/results-<date>.csv` (from `./lab results` or the RUN notebook export, latest suite run only), `evidence/account_checks.json`, screenshots for manual steps. The CSV also holds the inventory detail rows (row_kind inventory_detail).
 
 Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO / note** column for INFO results (recorded, no verdict), SKIP reasons and findings such as B-05.
 
@@ -71,6 +71,38 @@ Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO /
 | 7 Audit | O-01 | Genie events of the persona runs are in system.access.audit (lab_evidence, next day) | admin: genieStartConversationMessage succeeded on the lab agent for clinician and PII reader, not for the outsider | | | | | |
 | 7 Audit | O-02 | Gateway calls are in system.ai_gateway.usage (lab_evidence, next day) | admin: usage rows on lab_chat for clinician and PII reader in the suite window | | | | | |
 | 7 Audit | O-03 | Denied Genie access is visible in the audit log (lab_evidence, next day) | admin: the outsider's genieStartConversationMessage on the lab agent recorded with HTTP 403/404 | | | | | |
+
+## Configuration inventory
+
+INFO only: what is configured, with no expected value and no verdict. Records: `test_results_detail` and the Inventory dashboard page. Account items need `./lab run --account-profile <profile>` (an account admin's own login); otherwise they are recorded as not_collected.
+
+| Layer | Check | Area | Collected by | Records / collection states | Reviewed (note) | Owner |
+|---|---|---|---|---|---|---|
+| 1 Platform | P-09 | Workspace settings and previews (inventory) | audit job | | | |
+| 1 Platform | P-10 | Account settings and previews (inventory) | shell, --account-profile | | | |
+| 1 Platform | P-11 | OAuth app connections (inventory) | shell, --account-profile | | | |
+| 1 Platform | P-12 | Personal access tokens and token policy (inventory) | audit job | | | |
+| 1 Platform | P-13 | Workspace IP access lists and security profile (inventory) | audit job | | | |
+| 1 Platform | P-14 | Account IP access lists (inventory) | shell, --account-profile | | | |
+| 1 Platform | P-15 | Network policies and workspace attachment (inventory) | shell, --account-profile | | | |
+| 1 Platform | P-16 | Metastore and region (inventory) | audit job | | | |
+| 3 Models & Gateway | G-05 | Unity Gateway model and provider services (inventory) | audit job | | | |
+| 3 Models & Gateway | B-10 | Builder privileges and ownership (inventory) | audit job | | | |
+| 3 Models & Gateway | B-11 | Privileges of all account users (inventory) | audit job | | | |
+| 3 Models & Gateway | B-12 | Governed tags (inventory) | audit job | | | |
+| 4 Genie | A-06 | Genie One and Genie settings (inventory) | audit job | | | |
+| 4 Genie | A-07 | Genie Agents (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | V-03 | AI Search endpoints and indexes (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | T-03 | MCP settings (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | T-04 | MCP services (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | T-05 | Connections (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | T-06 | Agent skills (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | S-02 | Serving endpoints (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | S-03 | Databricks Apps (inventory) | audit job | | | |
+| 5 Agents, MCP & Search | R-02 | Knowledge Assistants and supervisor agents (inventory) | audit job | | | |
+| 6 Cost | C-03 | SQL warehouse timeouts (inventory) | audit job | | | |
+| 6 Cost | C-04 | Budgets and budget policies (inventory) | shell, --account-profile | | | |
+| 7 Audit | O-04 | System table availability (inventory) | audit job | | | |
 
 ## Manual steps ([manual-steps.md](manual-steps.md))
 

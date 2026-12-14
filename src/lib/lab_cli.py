@@ -13,6 +13,10 @@
                              Runs the install's own mode: LAB on a lab install, AUDIT on an audit install.
   ./lab run --audit          lab install: an AUDIT run (only the read-only workspace checks, no personas) into the same
                              tables and dashboard (--audit also for preflight and results)
+  ./lab run --account-profile P
+                             also collect the read-only account inventory (P-10, P-11, P-14, P-15, C-04) with an
+                             account CLI profile (your own account-admin login, never a service principal); without
+                             it those items are recorded as not_collected. Also for preflight.
   ./lab results              latest suite, MISSING / PENDING / MANUAL; writes evidence/results-<target>-<suite>.csv
   ./lab evidence             lab target: run the evidence job now for the latest finished suite
   ./lab uninstall [--plan]   plan, confirm, then remove everything the lab created (--plan: only the plan)
@@ -37,7 +41,7 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 from checks import lab_names  # noqa: E402
 from runner import (OVERLAY_FILE, TARGETS, WAREHOUSE_CHOICES, WORKFLOW_CONFLICT, ConfigError,  # noqa: E402
                     NotConfirmed, Runner, Stop, bundle_root, dashboard_title, lab_warehouse_check, lab_warehouse_name,
-                    parse_config, render_table, rows_csv, tracked_warehouse_choices, warehouse_label)
+                    export_rows, parse_config, render_table, rows_csv, tracked_warehouse_choices, warehouse_label)
 
 STATE_DIR = os.path.join(".databricks", "lab")          # gitignored (.databricks/)
 _PROFILE_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
@@ -63,6 +67,9 @@ def parse_args(argv: list) -> argparse.Namespace:
     p.add_argument("--plan", action="store_true", help="uninstall: show the plan only")
     p.add_argument("--audit", action="store_true",
                    help="run / preflight / results: AUDIT mode (on a lab install: the read-only checks, no personas)")
+    p.add_argument("--account-profile", dest="account_profile", default=None,
+                   help="run / preflight: an account CLI profile (your own account-admin login, never a service "
+                        "principal) for the read-only account inventory")
     p.add_argument("--yes", "-y", action="store_true", help="confirm without asking")
     a = p.parse_args(argv)
     if a.command == "evidence" and (a.target or a.target_opt) == "audit":
@@ -73,6 +80,10 @@ def parse_args(argv: list) -> argparse.Namespace:
         p.error("--create-warehouse is an install option")
     if a.audit and a.command not in ("run", "preflight", "results"):
         p.error("--audit is an option of run, preflight and results")
+    if a.account_profile is not None and a.command not in ("run", "preflight"):
+        p.error("--account-profile is an option of run and preflight")
+    if a.account_profile is not None and (not a.account_profile or set(a.account_profile) - _PROFILE_OK):
+        p.error("invalid account profile name")
     if a.target and a.target_opt and a.target != a.target_opt:
         p.error("two different targets given")
     a.target = a.target or a.target_opt
@@ -221,6 +232,17 @@ def confirmer(args):
 def workspace_client(profile: str | None):
     from databricks.sdk import WorkspaceClient
     return WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+
+
+def account_client(profile: str | None):
+    """The AccountClient of --account-profile (None without it). Its login is checked by the preflight."""
+    if not profile:
+        return None
+    from databricks.sdk import AccountClient
+    try:
+        return AccountClient(profile=profile)
+    except Exception as e:  # noqa: BLE001
+        raise Stop(f"--account-profile {profile}: {str(e).splitlines()[0][:200]}")
 
 
 def export_local(root: str, target: str, rows: list) -> str | None:
@@ -372,7 +394,7 @@ def main(argv: list, root: str = ROOT) -> int:
                          target, s, run_mode="AUDIT" if args.audit else "")
         # bound to the root ./lab install recorded (settings of an earlier version: this user's default bundle root)
         r = Runner(workspace_client(s.get("profile") or None), None, cfg, confirm=confirmer(args),
-                   bound_root=s.get("root") or None)
+                   bound_root=s.get("root") or None, account=account_client(args.account_profile))
         if args.command == "preflight":
             r.preflight()
         elif args.command == "run":
@@ -380,7 +402,8 @@ def main(argv: list, root: str = ROOT) -> int:
         elif args.command == "evidence":
             r.evidence()
         elif args.command == "results":
-            out = export_local(root, target, r.results()["rows"])
+            res = r.results()
+            out = export_local(root, target, export_rows(res["rows"], res.get("detail_rows") or []))
             if out:
                 print(f"exported to {out}")
         elif args.command == "uninstall" and args.plan:

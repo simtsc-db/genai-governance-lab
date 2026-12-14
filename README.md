@@ -10,6 +10,16 @@ accompanies the companion deck on governing GenAI and Genie. Controls it can't t
   token lifetime, CSP, warehouse timeout, who may build AI services, *Enforce Unity Gateway*, the legacy AI endpoint
   inventory and Singapore identifier tags vs ABAC masks. Installs only a results schema and one job; the run adds
   the results dashboard. No personas, no sandbox data, no grants.
+  It also records a neutral **configuration inventory** (INFO rows, no expected values, no verdict), titled
+  *&lt;area&gt; (inventory)* in the existing categories: workspace and account settings and previews, OAuth app
+  connections, tokens, IP access lists, network policies, metastore and region (P-09 … P-16), Genie settings and
+  Genie Agents (A-06, A-07), Unity Gateway services (G-05), MCP settings, MCP services, connections and skills
+  (T-03 … T-06), builder privileges, privileges of all account users and governed tags (B-10 … B-12), serving
+  endpoints and Apps (S-02, S-03), AI Search (V-03), Knowledge Assistants and supervisor agents (R-02), warehouse
+  timeouts and budgets (C-03, C-04) and system table availability (O-04). Workspace items are read with the caller's
+  credentials; account items need an account login and are collected only from the shell
+  (`./lab run --account-profile <profile>`; otherwise they are recorded as `not_collected`). Every read is a GET or a
+  SELECT, and users are recorded only as their type. Records: `test_results_detail` and the dashboard's Inventory page.
 * **`lab`**: a sandbox with synthetic patient data, Unity Catalog masks, a row filter and ABAC policies, plus every
   test, including the audit checks. Three persona service principals exercise each GenAI surface:
 

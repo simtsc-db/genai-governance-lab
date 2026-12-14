@@ -2014,6 +2014,41 @@ def test_si_git_folder_notebooks_are_classified_through_the_workspace_api():
     # the runner picks the Workspace API for a source in the workspace, the file system for a local checkout
     r, *_ = make()
     assert r.source_kind_of("/Workspace/Users/someone/repo") is not None and r.source_kind_of("/home/x/repo") is None
+
+
+def test_si_macos_local_checkout_under_users_is_read_from_the_file_system():
+    """Owner's bug: on macOS a checkout at /Users/<me>/... was sent to the Workspace API ('source isn't available')."""
+    import tempfile
+    from unittest import mock
+    r, *_ = make()
+    with tempfile.TemporaryDirectory() as tmp:
+        src = "/Users/someone/Documents/tmp/genai-governance-lab"
+        local = os.path.join(tmp, "checkout")
+        os.makedirs(os.path.join(local, "src", "lib"))
+        open(os.path.join(local, "databricks.yml"), "w").close()
+        open(os.path.join(local, "src", "lib", "checks.py"), "w").close()
+        real_isfile, real_isdir, real_open = os.path.isfile, os.path.isdir, open
+        fake = lambda p: p.replace(src, local, 1) if p.startswith(src) else p          # noqa: E731
+        with mock.patch.dict(os.environ, {}, clear=False) as env, \
+                mock.patch("os.path.isfile", lambda p: real_isfile(fake(p))), \
+                mock.patch("os.path.isdir", lambda p: real_isdir(fake(p))), \
+                mock.patch("os.path.exists", lambda p: os.path.lexists(fake(p))), \
+                mock.patch("builtins.open", lambda p, *a, **k: real_open(fake(str(p)), *a, **k)):
+            env.pop("DATABRICKS_RUNTIME_VERSION", None)
+            assert r.source_kind_of(src) is None                                          # the file system
+            assert R.source_mismatches({"files/src/lib/checks.py": "FILE"}, src) == []
+            assert r.source_kind_of(src + "-missing") is None
+            assert "isn't available" in R.source_mismatches({}, src + "-missing")[0]
+
+
+def test_si_git_folder_inside_databricks_uses_the_workspace_api():
+    from unittest import mock
+    r, *_ = make()
+    with mock.patch.dict(os.environ, {"DATABRICKS_RUNTIME_VERSION": "17.3"}):
+        assert r.source_kind_of("/Workspace/Users/someone/genai-governance-lab") is not None
+        assert r.source_kind_of("/Users/someone/genai-governance-lab") is not None
+    with mock.patch.dict(os.environ, {}, clear=True):
+        assert r.source_kind_of("/Workspace/Users/someone/genai-governance-lab") is not None
     # a DASHBOARD that isn't a .lvdash.json, or any other object type, is no counterpart
     w3, src3 = _git_folder({"databricks.yml": "FILE", "x": "DASHBOARD", "y": "DIRECTORY"})
     assert R.workspace_kind(w3, src3, "x") is None and R.workspace_kind(w3, src3, "y") is None

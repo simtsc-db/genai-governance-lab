@@ -82,6 +82,7 @@ for p in PERSONAS:
     spark.sql(RESULTS_DDL.format(table=f"{T}.test_results_{p}"))
     spark.sql(PROBE_LOG_DDL.format(table=f"{T}.probe_log_{p}"))   # B-probe intent/creation log, per persona
 for t in ("patient_visits", "clinical_notes_raw", "test_results", "suite_runs", "test_catalogue", "lab_manifest",
+          "test_results_detail",
           *(f"test_results_{p}" for p in PERSONAS), *(f"probe_log_{p}" for p in PERSONAS)):
     # with its UC table ID: teardown drops a table only while it still has this ID. The two CREATE OR REPLACE
     # tables above were (re)created by this run; the others (IF NOT EXISTS) keep the ID first recorded

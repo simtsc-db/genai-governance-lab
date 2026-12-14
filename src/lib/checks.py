@@ -53,7 +53,8 @@ SUITE_RUNS_COLS = ("run_id STRING, mode STRING, started_at TIMESTAMP, finished_a
 RUN_MODES = {"LAB": "demo", "AUDIT": "audit"}       # run mode -> the controls.yml suite it runs
 CATALOGUE_COLS = "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING"
 SETUP_STATUS_COLS = "key STRING, value STRING"
-SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status"))
+SEALED_TABLES = frozenset(("suite_runs", "test_catalogue", "test_results", "lab_setup_status",
+                           "test_results_detail"))     # the last: inventory detail rows (src/lib/inventory.py)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EXPECT = os.path.join(_HERE, "..", "..", "expectations", "controls.yml")
@@ -451,8 +452,8 @@ class Recorder:
         row = dict(
             run_id=str(self.run_id), test_id=test_id, layer=int(meta.get("layer", 0)),
             title=meta.get("title", test_id), persona=self.persona, status=status,
-            expected=self.expected(test_id), observed=str(observed)[:2000],
-            evidence=json.dumps(ev, default=str)[:8000],
+            expected=self.expected(test_id), observed=redact(str(observed))[:2000],
+            evidence=json.dumps(redact(json.loads(json.dumps(ev, default=str))), default=str)[:8000],
             doc_url=meta.get("doc", ""), ts=_dt.datetime.now(_dt.timezone.utc),
         )
         self.rows.append(row)
@@ -631,6 +632,32 @@ def classify(err, targets=(), privileges=(), status_code: int | None = None) -> 
 
 def first_line(e, n: int = 300) -> str:
     return (str(e).strip().splitlines() or [""])[0][:n]
+
+
+# --------------------------------------------------------------------------------------------
+# Backstop for free text: e-mail addresses and /Users/<x>/ path segments are masked in stored string values
+# --------------------------------------------------------------------------------------------
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+USER_PATH_RE = re.compile(r"/Users/[^/\s\"']+")
+
+
+def redact(v):
+    """The value with e-mail addresses -> '<email>' and /Users/<x> -> '/Users/<user>'. Dicts (values only, never
+    keys) and lists recursively; everything else unchanged."""
+    if isinstance(v, str):
+        return USER_PATH_RE.sub("/Users/<user>", EMAIL_RE.sub("<email>", v))
+    if isinstance(v, dict):
+        return {k: redact(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [redact(x) for x in v]
+    return v
+
+
+def error_info(e) -> dict:
+    """What is stored about a read error: its class, its code or HTTP status, and its sanitized first line."""
+    code = getattr(e, "error_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+    return {"class": type(e).__name__, "code": None if code is None else str(code),
+            "message": redact(first_line(e, 200))}
 
 
 # --------------------------------------------------------------------------------------------

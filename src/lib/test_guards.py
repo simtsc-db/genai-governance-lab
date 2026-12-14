@@ -28,6 +28,7 @@ CALL_SITES = {
     "WarehouseSql.run": ("SQL statement (transport)", "only the statements of the callers below", PRIMITIVE),
     "Tables.create": ("table (primitive)", "callers below", PRIMITIVE),
     "Tables.insert": ("table rows (primitive)", "callers below", PRIMITIVE),
+    "Tables.insert_many": ("table rows, one statement (primitive)", "callers below", PRIMITIVE),
     "Tables.update": ("table rows (primitive)", "callers below", PRIMITIVE),
     "Tables.drop": ("table (primitive)", "callers below", PRIMITIVE),
     "Tables.add_columns": ("table columns (primitive, additive only)", "callers below", PRIMITIVE),
@@ -50,10 +51,12 @@ CALL_SITES = {
     "Runner.run_job": ("job run (cancel on timeout)", "the run this call started through job_write",
                        ('started = self.job_write("run_now"',)),
     # protected results tables
-    "Runner.create_and_seal_results_tables": ("results tables", "recorded absence before the first writer; IDs sealed "
-                                              "after creation", ("absence proof",)),
+    "Runner._create_and_seal": ("results tables (all of a new generation, or the ones added later)", "recorded "
+                                "absence before the first writer; IDs sealed after creation", ("if bad:",)),
     "Runner.guarded_results_insert": ("results table rows", "sealed table ID verified right before the write",
                                       ("verify_sealed_table_id(",)),
+    "Runner.guarded_results_insert_many": ("results table rows (inventory detail)", "sealed table ID verified "
+                                           "right before the write", ("verify_sealed_table_id(",)),
     "Runner.guarded_results_update": ("results table rows (the run register)", "sealed table ID verified right "
                                       "before the write", ("verify_sealed_table_id(",)),
     "Runner.evolve_register": ("suite_runs columns (added, never removed or retyped)", "sealed table ID verified "
@@ -118,7 +121,7 @@ SCANNED = ("src/lib/runner.py", "src/lib/notebook_steps.py", "src/lib/lab_cli.py
 WRITE_ATTRS = {"delete", "trash", "create", "patch", "update", "set", "put", "run_now", "submit", "reset", "upload",
                "mkdirs", "update_rule_set", "drop", "insert", "cancel_run", "import_", "update_permissions",
                "set_permissions", "start", "stop", "edit", "update_rule_set", "rmtree", "remove", "unlink",
-               "add_columns"}
+               "add_columns", "insert_many"}
 RECV = re.compile(r"^(self\.)?(r\.)?(w|tables|acp|shutil|os)(\.|$)")
 SQL_W = re.compile(r"^\s*(DROP|CREATE|INSERT|UPDATE|DELETE|MERGE|GRANT|REVOKE|ALTER|TRUNCATE)\b", re.I)
 
@@ -210,7 +213,8 @@ def test_g_every_change_is_guarded():
         text = open(os.path.join(REPO, path)).read()
         if path != "src/lib/runner.py":
             continue
-        for prim in ("tables.create(", "tables.insert(", "tables.update(", "tables.drop(", "tables.add_columns("):
+        for prim in ("tables.create(", "tables.insert(", "tables.update(", "tables.drop(", "tables.add_columns(",
+                     "tables.insert_many("):
             for m in re.finditer(re.escape(prim), text):
                 line = text.count("\n", 0, m.start()) + 1
                 qual = next((q for ln, q, _ in scan(path) if ln == line), None)

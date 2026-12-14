@@ -80,7 +80,7 @@ for it in items:
     by.setdefault(it["kind"], []).append(it)
 print(f"manifest: {len(items)} item(s):", {k: len(v) for k, v in by.items()})
 
-RESULT_TABLES = ("test_results", "suite_runs", "test_catalogue", "lab_setup_status")
+RESULT_TABLES = ("test_results", "suite_runs", "test_catalogue", "lab_setup_status", "test_results_detail")
 protected_t = [it["object_id"] for it in by.get("table", [])
                if it["object_id"].split(".")[-1] in RESULT_TABLES]
 
