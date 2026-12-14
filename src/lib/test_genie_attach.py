@@ -201,6 +201,7 @@ def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
             ("User does not have CAN EDIT on space a1b2", True, "SKIP"),
             ("403 permission denied", False, "SKIP")]:
         api = Api(message)
+        api.etag = 8  # prior personas restored the baseline, but changed its etag
         original = api.do
         def call(method, path, **kwargs):
             if kwargs.get("query", {}).get("include_serialized_space"):
@@ -216,7 +217,8 @@ def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
         api.client.api_client.do = call
         status, _, evidence = api.probe("outsider")
         assert status == expected, (message, evidence)
-        assert len(api.writes) == 1 and api.writes[0]["etag"] == "1"
+        assert len(api.writes) == 1 and api.writes[0]["etag"] == "8"
+        assert evidence["baseline_etag_matches"] is False
         proposed = json.loads(api.writes[0]["serialized_space"])
         assert proposed["config"] == BASE["config"]
         assert proposed["data_sources"]["mcp_connections"][0]["guidance"].startswith("A-09 outsider ")
@@ -601,13 +603,16 @@ def test_attach_all_facilities_group_validated_before_fixture_creation():
 
 
 def test_attach_agent_structured_client_rejection_resolves_title_intent():
-    from databricks.sdk.errors import BadRequest, PermissionDenied, InternalError
+    from databricks.sdk.errors import BadRequest, PermissionDenied, InternalError, ResourceConflict, Cancelled
     from genie_attach import create_agent
-    http_error = RuntimeError("rejected")
-    http_error.response = NS(status_code=422)
-    for error, resolved in ((BadRequest("invalid"), True), (PermissionDenied("denied"), True),
-                            (http_error, True), (InternalError("failure"), False),
-                            (ValueError("400 Bad Request"), False)):
+    cases = [(BadRequest("invalid"), True), (PermissionDenied("denied"), True),
+             (InternalError("failure"), False), (ResourceConflict("conflict"), False),
+             (Cancelled("cancelled"), False), (ValueError("400 Bad Request"), False)]
+    for status in (400, 401, 403, 404, 422, 429, 408, 409, 499, 402, 405, 500):
+        error = BadRequest("HTTP rejection")  # explicit HTTP status overrides even the SDK class
+        error.response = NS(status_code=status)
+        cases.append((error, status in (400, 401, 403, 404, 422, 429)))
+    for error, resolved in cases:
         man = IntentManifest()
         def create(**kwargs):
             raise error
@@ -652,12 +657,27 @@ def test_attach_connection_intent_matches_normalized_full_name():
     assert not gate["failures"] and not gate["manual"]
 
 
-def test_attach_outsider_stale_fixture_etag_skips_before_patch():
+def test_attach_outsider_denied_after_clinician_restore_uses_fresh_etag():
     api = Api()
-    api.etag = 2
+    assert api.probe("clinician")[0] == "PASS" and api.state == BASE
+    fresh_etag = str(api.etag)
+    assert fresh_etag != "1"
+    previous_writes = len(api.writes)
+    api.error = "User does not have CAN EDIT on space a1b2"
+    status, _, ev = api.probe("outsider")
+    assert status == "PASS" and ev["unchanged"] and ev["baseline_etag_matches"] is False
+    assert len(api.writes) == previous_writes + 1 and api.writes[-1]["etag"] == fresh_etag
+
+
+def test_attach_outsider_success_after_clinician_restore_is_failure():
+    api = Api()
+    assert api.probe("clinician")[0] == "PASS" and api.state == BASE
+    fresh_etag = str(api.etag)
+    previous_writes = len(api.writes)
     status, observation, ev = api.probe("outsider")
-    assert status == "SKIP" and "baseline etag changed" in observation
-    assert not api.writes and not api.events
+    assert status == "FAIL" and observation == "CAN RUN caller could edit the agent"
+    assert ev["baseline_etag_matches"] is False and ev["update_succeeded"] and ev["restore_success"]
+    assert api.writes[previous_writes]["etag"] == fresh_etag and api.state == BASE
 
 
 def test_attach_outsider_markerless_retry_conflict_does_not_restore():

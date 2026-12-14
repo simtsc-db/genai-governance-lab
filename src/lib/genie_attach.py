@@ -126,8 +126,7 @@ def probe_attach(w, persona, principal, fixture, log):
             baseline = json.loads(fixture["baseline_serialized_space"])
             ev["facilitator_baseline_etag"] = fixture["baseline_etag"]
             etag = outsider_get(w, sid)
-            if etag != fixture["baseline_etag"]:
-                return "SKIP", "facilitator baseline etag changed; outsider did not PATCH", ev
+            ev["baseline_etag_matches"] = etag == fixture["baseline_etag"]
         else:
             baseline, etag = snapshot(w.api_client.do, sid)
         if baseline.get("data_sources", {}).get("mcp_connections"):
@@ -308,11 +307,11 @@ def create_service(w, man, full, connection):
 
 
 def structured_client_rejection(error):
-    from databricks.sdk.errors import (BadRequest, Unauthenticated, PermissionDenied, NotFound,
-                                       ResourceConflict, TooManyRequests, Cancelled)
+    from databricks.sdk.errors import BadRequest, Unauthenticated, PermissionDenied, NotFound, TooManyRequests
     status = getattr(getattr(error, "response", None), "status_code", None)
-    return (isinstance(status, int) and 400 <= status < 500) or isinstance(error, (
-        BadRequest, Unauthenticated, PermissionDenied, NotFound, ResourceConflict, TooManyRequests, Cancelled))
+    if status is not None:
+        return status in (400, 401, 403, 404, 422, 429)
+    return isinstance(error, (BadRequest, Unauthenticated, PermissionDenied, NotFound, TooManyRequests))
 
 
 def create_agent(w, man, serialized, warehouse):
@@ -328,7 +327,7 @@ def create_agent(w, man, serialized, warehouse):
         return created.space_id
     except Exception as error:
         if created is None and structured_client_rejection(error):
-            man.add("attach_intent_absent", title, {"state": "resolved_absent", "reason": "create_space rejected (4xx)"})
+            man.add("attach_intent_absent", title, {"state": "resolved_absent", "reason": "create_space rejected (400/401/403/404/422/429)"})
         elif created is not None:
             resolve_failed_intent(w, man, title, {"operation": "create agent", "space_id": created.space_id})
         raise

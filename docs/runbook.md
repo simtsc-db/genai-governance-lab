@@ -173,13 +173,14 @@ For UI checks, use signed-in test users rather than the automated service princi
    A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
    persisted MCP is FAIL, **attach not enforced at save time**, followed by cleanup. An accepted update that
    strips the MCP is SKIP (**update accepted but MCP attachment not persisted**) for clinician/PII-reader legs.
-   The outsider compares the current plain-GET etag with the fixture's baseline etag and SKIPs before PATCH
-   if it changed. Otherwise it PATCHes the facilitator baseline plus its own MCP entry with that etag.
+   The outsider PATCHes the facilitator baseline plus its own MCP entry using a fresh plain-GET etag;
+   `baseline_etag_matches` records whether it matches setup, without blocking updates after prior personas restore.
    A conflict before the markerless retry causes SKIP without restore or cleanup_pending because no write succeeded.
    An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent and unchanged
    plain-GET etag readback. A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
-   followed by cleanup of its own entry; inaccessible cleanup is recorded as pending. Generic errors, stale etags,
-   preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the
+   followed by cleanup of its own entry; inaccessible cleanup is recorded as pending.
+   An outsider save in this FAIL case replaces the definition with the identifier-only baseline, so `restore_success` may be false.
+   Generic errors, stale etags, preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the
    example server must be reachable. Each proposed entry carries a unique per-attempt guidance marker;
    cleanup removes only that entry with a fresh etag and preserves concurrent changes. If the server rejects
    the guidance field, retry once without it after confirming the baseline/etag is unchanged. If the marker
@@ -194,8 +195,9 @@ For UI checks, use signed-in test users rather than the automated service princi
    creation-proven fixtures and receipted ACL entries. A-08 remains manual because invocation is a separate
    control requiring signed-in users and a real tool, neither established by saving a source.
    Creation intents are recorded before creating the A-09 fixtures. After a failed create, an exact-name
-   structured GET→404 records a resolved-absent receipt. A structured 4xx rejection from `create_space`
-   also resolves its title-only intent. Teardown resolves pending named intents on exact GET→404, and a
+   structured GET→404 records a resolved-absent receipt. Only structured 400/401/403/404/422/429 rejections
+   from `create_space` resolve its title-only intent; timeouts, conflicts, cancellation and other errors remain
+   ambiguous. Teardown resolves pending named intents on exact GET→404, and a
    UUID-unique title-only agent intent only after listing every page with no exact title match. Listing
    errors or incomplete pagination stay manual. Existing resources or ambiguous lookups keep the intent
    and manifest for manual recovery; an intent never authorizes deletion by name/title alone. Teardown removes receipted ACL
