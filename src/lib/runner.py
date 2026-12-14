@@ -4766,6 +4766,8 @@ class Runner:
             try:
                 why = self.acl_owner_check(rec)          # before anything is read as "the lab's entry"
                 if why:
+                    if self._group_entry_gone_with_group(rec, otype, oid):
+                        return "gone", "group deleted (structured 404 by ID) and no direct entry under its name"
                     return "unresolved", f"{why}: manual review"
                 return acl_teardown_action(rec, self.principal_levels(otype, oid, *acl_principal(rec)))
             except Exception as e:  # noqa: BLE001
@@ -4883,6 +4885,16 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             return None if is_not_found(e) else {"error": first_line(e, 120)}
 
+    def _group_entry_gone_with_group(self, rec, otype, oid) -> bool:
+        """A group's ACL entries go with the group. True only if the recorded group ID is a structured not-found AND
+        nobody holds a direct entry under its name now (a new group with that name and an entry: manual review)."""
+        ptype, who = acl_principal(rec)
+        gid = _proof(rec).get("principal_id") or rec.get("scim_id")
+        if ptype != "group" or not gid or not receipt_proof_ok(rec) or self._group_by_id(gid) is not None:
+            return False
+        levels = self.principal_levels(otype, oid, ptype, who)
+        return levels is None or not levels
+
     def acl_owner_check(self, rec) -> str | None:
         """Group ACL receipts: None only if the group the ACL entry names is still exactly the group recorded at grant
         time (same ID, same name, the only group with that name). Service principal receipts key on the immutable
@@ -4924,10 +4936,19 @@ class Runner:
                     str(getattr(p.permission_level, "value", p.permission_level) or ""))
         keep = entries(acl)
         others = sorted(key(a, p) for a, p in keep)
-        self.w.permissions.set(otype, oid, access_control_list=[
-            AccessControlRequest(user_name=a.user_name, group_name=a.group_name,
-                                 service_principal_name=a.service_principal_name, permission_level=p.permission_level)
-            for a, p in keep])
+        try:
+            self.w.permissions.set(otype, oid, access_control_list=[
+                AccessControlRequest(user_name=a.user_name, group_name=a.group_name,
+                                     service_principal_name=a.service_principal_name, permission_level=p.permission_level)
+                for a, p in keep])
+        except Exception as e:  # noqa: BLE001
+            # Seen live on a Serverless Starter Warehouse (no IS_OWNER entry): "PUT requests for warehouse <id> with
+            # no existing owner must provide a new owner". The lab never assigns an owner; the entry goes with the
+            # lab's group, and the next uninstall verifies that (_group_entry_gone_with_group).
+            if "no existing owner must provide a new owner" not in str(e):
+                raise
+            return False, (f"{otype} {oid} has no owner, so its ACL can't be rewritten without assigning one (the lab "
+                           "never does); the entry goes when its group is deleted: run uninstall again to verify")
         acl2 = self.w.permissions.get(otype, oid).access_control_list or []
         left = direct_levels(acl2, ptype, who)
         if left:
