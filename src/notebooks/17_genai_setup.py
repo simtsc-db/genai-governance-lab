@@ -418,7 +418,14 @@ def lab_model():
     if len(set(int(p) for p in pred)) < 2:
         raise RuntimeError("the registered model predicts one class only: exact predictions would prove little")
     status["model_expected"] = json.dumps({int(i): int(p) for i, p in zip(pdf["id"], pred)})
-    spark.sql(f"GRANT EXECUTE ON MODEL {T}.{q(N['model'])} TO {qp(G_CLIN)}")
+    # a registered model is a UC function securable (GRANT ... ON MODEL doesn't parse on every SQL version)
+    spark.sql(f"GRANT EXECUTE ON FUNCTION {T}.{q(N['model'])} TO {qp(G_CLIN)}")
+    grants = w.api_client.do("GET", f"{UCAPI}/permissions/function/{MODEL}") or {}
+    held = {(a.get("principal"), p) for a in grants.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
+    if (G_CLIN, "EXECUTE") not in held:
+        raise RuntimeError(f"EXECUTE for {G_CLIN} not visible on {MODEL} after the grant")
+    if any(g in (G_PII, G_OUT) for g, _ in held):
+        raise RuntimeError(f"PII readers or outsiders hold privileges on {MODEL}; B-15 would be wrong (not changed)")
     return MODEL
 
 if step("model_features", model_features):
@@ -438,7 +445,7 @@ def model_endpoint():
     except Exception as e:  # noqa: BLE001
         if not is_not_found(e):
             raise
-        w.serving_endpoints.create(name=MODEL_EP, config=EndpointCoreConfigInput(served_entities=[ServedEntityInput(
+        w.serving_endpoints.create(name=MODEL_EP, config=EndpointCoreConfigInput(name=MODEL_EP, served_entities=[ServedEntityInput(
             entity_name=MODEL, entity_version=status["model_version"], workload_size="Small",
             scale_to_zero_enabled=True)]))
         ep = w.serving_endpoints.get(MODEL_EP)

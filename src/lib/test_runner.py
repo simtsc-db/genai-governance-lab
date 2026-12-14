@@ -394,6 +394,26 @@ def test_r4_acl_removed_only_if_still_exactly_the_recorded_entry():
     assert r._receipt_decision(rec)[0] == "unresolved" and not sets
     assert R.acl_teardown_action(rec, None)[0] == "gone" and R.acl_teardown_action(rec, [])[0] == "gone"
     assert R.acl_teardown_action({**rec, "proof": "{}"}, ["CAN_READ"])[0] == "unresolved"
+    # the API refuses the PUT (an object with no owner, e.g. a Serverless Starter Warehouse): unresolved, no crash
+    state["acl"] = _acl([(None, None, "app-o", "CAN_READ", False)])
+
+    def refuse(t, i, access_control_list):
+        raise RuntimeError("PUT requests for warehouse w with no existing owner must provide a new owner.")
+    w.permissions = NS(get=lambda t, i: state["acl"], set=refuse)
+    ok, why = r._remove_acl_entry(rec)
+    assert not ok and "refused" in why and "no existing owner" in why
+
+def test_r4_group_acl_receipt_with_no_live_entry_is_gone_without_a_group_lookup():
+    rec = receipt("acl", "warehouses|w1|clinicians", "g-1", "g-1", app=None,
+                  proof={"confirmed_absent_before": True, "before": [], "after": ["CAN_USE"], "level": "CAN_USE", "principal_id": "g-1",
+                         "principal_type": "group", "principal": "lab_clinicians"})
+    r, w, *_ = make()
+    lookups = []
+    r.acl_owner_check = lambda rec_: lookups.append(rec_) or "group g-1 no longer exists"
+    w.permissions = NS(get=lambda t, i: _acl([(None, "admins", None, "CAN_MANAGE", True)]))
+    assert r._receipt_decision(rec)[0] == "gone" and not lookups       # its group was deleted: entry gone with it
+    w.permissions = NS(get=lambda t, i: _acl([(None, "lab_clinicians", None, "CAN_USE", False)]))
+    assert r._receipt_decision(rec)[0] == "unresolved" and lookups     # an entry by that name: identity check first
 
 
 # ---------------------------------------------------------------------------------------------- 5. run / resume

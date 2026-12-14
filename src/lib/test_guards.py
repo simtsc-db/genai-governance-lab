@@ -771,6 +771,14 @@ def test_g_model_denials_name_the_privilege_and_securable():
                     ["CREATE_MODEL_VERSION"]) == "denied"
     assert classify("PERMISSION_DENIED: User does not have CREATE MODEL on Schema 'c.other'.", [sch],
                     ["CREATE_MODEL"]) == "unrelated"
+    # exactly as seen live (persona service principals, ai-lab workspace)
+    assert classify(f"PermissionDenied: Principal 'p-clinician' does not have CREATE MODEL VERSION on Routine or Model "
+                    f"'{model}'. Config: host=https://h, auth_type=runtime", [model], ["CREATE_MODEL_VERSION", "MANAGE"]) \
+        == "denied"
+    assert classify(f"RestException: PERMISSION_DENIED: Principal 'p-outsider' does not have EXECUTE on Routine or Model "
+                    f"'{model}'. Config: host=https://h", [model], ["EXECUTE"]) == "denied"
+    assert classify(f"PERMISSION_DENIED: Principal 'p' does not have EXECUTE on Routine or Model 'c.s.other'.", [model],
+                    ["EXECUTE"]) == "unrelated"
     assert classify(f"RESOURCE_DOES_NOT_EXIST: Registered model '{model}' does not exist.", [model], ["EXECUTE"]) \
         == "denied"
     assert classify("PERMISSION_DENIED: forbidden", [model], ["EXECUTE"]) == "unrelated"
