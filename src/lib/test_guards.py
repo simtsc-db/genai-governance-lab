@@ -24,6 +24,15 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # proof checks themselves; PRIMITIVE = a low-level helper only the listed functions call (scanned as their callers).
 PRIMITIVE = ()
 CALL_SITES = {
+    "update_attach": ("disposable agent MCP sources", "only MCP list differs; persona GET etag", ("if expected != proposed or not etag:",)),
+    "restore_attach": ("disposable agent baseline", "fresh GET etag; current equals this probe's proposed config", ("if expected != proposed or names != wanted:",)),
+    "create_service": ("disposable MCP service", "exact-name GET 404, proven connection", ("if not is_not_found(e):", 'man.proven("connection", connection)')),
+    "create_agent": ("disposable agent", "new server-assigned ID; creation recorded immediately", ()),
+    "grant_execute": ("MCP EXECUTE entry", "creation-proof service; absent before, read back and receipted", ('man.proven("attach_mcp", service)', "if held():")),
+    "delete_fixture": ("disposable agent / MCP / EXECUTE receipt", "creation proof; MCP still on recorded connection", {
+        "trash_space": ('if not has_proof(item.get("detail")):',),
+        "do(DELETE)": ('if not has_proof(item.get("detail")):', 'detail["connection"]'),
+        "do(PATCH)": ('if not has_proof(item.get("detail")):', 'elif kind == "attach_grant":')}),
     # SQL transport and the table primitives: each caller below is listed with its own proof
     "WarehouseSql.run": ("SQL statement (transport)", "only the statements of the callers below", PRIMITIVE),
     "Tables.create": ("table (primitive)", "callers below", PRIMITIVE),
@@ -117,9 +126,9 @@ CALL_SITES = {
                                       ("same_root(rid, self.bound_root())", "self.folder_inventory(rid, cp)")),
 }
 SCANNED = ("src/lib/runner.py", "src/lib/notebook_steps.py", "src/lib/lab_cli.py", "RUN.py", "RUN_AUDIT.py", "UNINSTALL.py",
-           "EVIDENCE.py")
+           "EVIDENCE.py", "src/lib/genie_attach.py")
 WRITE_ATTRS = {"delete", "trash", "create", "patch", "update", "set", "put", "run_now", "submit", "reset", "upload",
-               "mkdirs", "update_rule_set", "drop", "insert", "cancel_run", "import_", "update_permissions",
+               "mkdirs", "create_space", "trash_space", "update_rule_set", "drop", "insert", "cancel_run", "import_", "update_permissions",
                "set_permissions", "start", "stop", "edit", "update_rule_set", "rmtree", "remove", "unlink",
                "add_columns", "insert_many"}
 RECV = re.compile(r"^(self\.)?(r\.)?(w|tables|acp|shutil|os)(\.|$)")
@@ -169,6 +178,9 @@ def _function_source(path: str, qual: str) -> tuple:
     cls, meth = qual.split(".") if "." in qual else ("", qual)
     tree = ast.parse(open(os.path.join(REPO, path)).read())
     for node in ast.walk(tree):
+        if not cls and isinstance(node, ast.FunctionDef) and node.name == meth:
+            lines = open(os.path.join(REPO, path)).read().splitlines()
+            return node.lineno, lines[node.lineno - 1:node.end_lineno]
         if isinstance(node, ast.ClassDef) and node.name == cls:
             for f in node.body:
                 if isinstance(f, ast.FunctionDef) and f.name == meth:
@@ -220,7 +232,9 @@ def test_g_every_change_is_guarded():
                 qual = next((q for ln, q, _ in scan(path) if ln == line), None)
                 assert qual in CALL_SITES, f"{path}:{line}: {prim} outside a documented call site"
     # the Git-folder notebooks, notebook_steps and lab_cli make no API change themselves
-    for path in SCANNED[1:]:
+    for path in SCANNED:
+        if path in ("src/lib/runner.py", "src/lib/genie_attach.py"):
+            continue
         assert not [s for s in scan(path) if not s[2].startswith(("shutil.", "os."))], (path, scan(path))
     # lab_cli's only side effects: the confirmed `bundle validate/deploy` and its own local files
     cli = scan("src/lib/lab_cli.py")
@@ -605,6 +619,8 @@ NOTEBOOK_SITES = {
         "its own manifest: only adopted (unproven) claims", ("adopted_from",)),
     ("17_genai_setup.py", "ALTER TABLE {T}.clinical_notes_masked SET TBLPROPERTIES"): (
         "the lab's validated masked table (UC ID in the manifest)", ("clinical_notes_masked",)),
+    ("17_genai_setup.py", 'lambda entries: w.permissions.update("genie", sid'): (
+        "new disposable agent; ACL entries absent before and recorded after", ('man.proven("attach_agent", sid)', 'add_acl_entries("genie", sid')),
     ("17_genai_setup.py", 'w.permissions.update("vector-search-endpoints"'): (
         "only entries absent before, each recorded with before/after proof (add_acl_entries)", ("add_acl_entries(",)),
     ("99_teardown.py", "w.genie.trash_space"): ("creation-proof row + lab title/description (genie_space_owned)",

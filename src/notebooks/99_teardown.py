@@ -243,6 +243,74 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
             print(f"NOT deleted (not recorded by the lab): {kind} {n}")
 
 # COMMAND ----------
+# Remove receipted ACL entries before trashing the dedicated agent.
+from genie_attach import delete_fixture
+
+def proven(it):
+    """Only rows with the proof marker (absent before, present after; not marked unproven) are acted on."""
+    return has_proof(it.get("detail"))
+
+def remove_acl_entries(obj_type, obj_id, entries):
+    """Remove exactly the recorded (group, level) entries; every other direct entry stays as it is now."""
+    from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
+    perms = w.permissions.get(obj_type, obj_id)
+    keep = []
+    for a in perms.access_control_list or []:
+        for p in a.all_permissions or []:
+            if p.inherited:
+                continue
+            lvl = p.permission_level.value if p.permission_level else None
+            if a.group_name and (a.group_name, lvl) in entries:
+                continue
+            keep.append(AccessControlRequest(user_name=a.user_name, group_name=a.group_name,
+                                             service_principal_name=a.service_principal_name,
+                                             permission_level=p.permission_level))
+    w.permissions.set(obj_type, obj_id, access_control_list=keep)
+
+def group_by_id(gid):
+    """(id, displayName) of the live group; None after a structured not-found; {'error': ...} otherwise."""
+    try:
+        g = w.groups.get(str(gid))
+        return str(g.id), g.display_name
+    except Exception as e:
+        return None if is_not_found(e) else {"error": first_line(e, 120)}
+
+acl = {}
+for it in by.get("acl_entry", []):
+    obj_type, obj_id, ptype, who, lvl = it["object_id"].split("|")
+    if not proven(it):
+        manual.append(f"{obj_type} {obj_id}: {who} {lvl} (recorded without before/after proof; not revoked)")
+        continue
+    # Before any ACL change: the group the entry names must still be the group recorded when it was added.
+    try:
+        gid = (json.loads(it.get("detail") or "{}") or {}).get("group_id")
+    except (TypeError, ValueError):
+        gid = None
+    try:
+        why = group_identity_verdict(gid, who, groups_named(w, who), group_by_id(gid) if gid else None)
+    except Exception as e:
+        why = f"couldn't look up group {who}: {first_line(e, 100)}"
+    if why:
+        manual.append(f"{obj_type} {obj_id}: {who} {lvl} not revoked ({why})")
+        continue
+    acl.setdefault((obj_type, obj_id), set()).add((who, lvl))
+for (obj_type, obj_id), entries in acl.items():
+    step(f"remove lab ACL entries {sorted(entries)} from {obj_type} {obj_id}",
+         lambda t=obj_type, i=obj_id, e=entries: remove_acl_entries(t, i, e))
+
+for item in by.get("attach_agent", []):
+    step(f"trash disposable attach agent {item['object_id']} (creation proof)",
+         lambda it=item: delete_fixture(w, it, "attach_agent"))
+
+# COMMAND ----------
+# A-09 objects are separate from the shared lab agent. Its receipted ACL entries and agent were removed
+# above. Services go before their source connections.
+for attach_kind in ("attach_grant", "attach_mcp"):
+    for item in by.get(attach_kind, []):
+        step(f"remove {attach_kind} {item['object_id']} (creation proof)",
+             lambda it=item, k=attach_kind: delete_fixture(w, it, k))
+
+# COMMAND ----------
 # MAGIC %md ## Connections and the grants the lab added on them
 # MAGIC After the probe objects, so no lab MCP service still depends on a connection.
 
@@ -251,10 +319,6 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
 # connections the lab proved it created (verified: GET -> 404). Unproven connection rows (e.g. adopted by an
 # earlier lab version) are listed for manual review and never dropped. Lab-group grants on lab connections that the manifest doesn't
 # own are listed for manual review.
-def proven(it):
-    """Only rows with the proof marker (absent before, present after; not marked unproven) are acted on."""
-    return has_proof(it.get("detail"))
-
 def conn_privs(full):
     r = api("GET", f"{UC}/permissions/connection/{full}") or {}
     return {(a.get("principal"), p) for a in r.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
@@ -308,54 +372,6 @@ for it in by.get("connection", []):
 # MAGIC %md ## ACL entries and grants the lab added
 
 # COMMAND ----------
-def remove_acl_entries(obj_type, obj_id, entries):
-    """Remove exactly the recorded (group, level) entries; every other direct entry stays as it is now."""
-    from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
-    perms = w.permissions.get(obj_type, obj_id)
-    keep = []
-    for a in perms.access_control_list or []:
-        for p in a.all_permissions or []:
-            if p.inherited:
-                continue
-            lvl = p.permission_level.value if p.permission_level else None
-            if a.group_name and (a.group_name, lvl) in entries:
-                continue
-            keep.append(AccessControlRequest(user_name=a.user_name, group_name=a.group_name,
-                                             service_principal_name=a.service_principal_name,
-                                             permission_level=p.permission_level))
-    w.permissions.set(obj_type, obj_id, access_control_list=keep)
-
-def group_by_id(gid):
-    """(id, displayName) of the live group; None after a structured not-found; {'error': ...} otherwise."""
-    try:
-        g = w.groups.get(str(gid))
-        return str(g.id), g.display_name
-    except Exception as e:
-        return None if is_not_found(e) else {"error": first_line(e, 120)}
-
-acl = {}
-for it in by.get("acl_entry", []):
-    obj_type, obj_id, ptype, who, lvl = it["object_id"].split("|")
-    if not proven(it):
-        manual.append(f"{obj_type} {obj_id}: {who} {lvl} (recorded without before/after proof; not revoked)")
-        continue
-    # Before any ACL change: the group the entry names must still be the group recorded when it was added.
-    try:
-        gid = (json.loads(it.get("detail") or "{}") or {}).get("group_id")
-    except (TypeError, ValueError):
-        gid = None
-    try:
-        why = group_identity_verdict(gid, who, groups_named(w, who), group_by_id(gid) if gid else None)
-    except Exception as e:
-        why = f"couldn't look up group {who}: {first_line(e, 100)}"
-    if why:
-        manual.append(f"{obj_type} {obj_id}: {who} {lvl} not revoked ({why})")
-        continue
-    acl.setdefault((obj_type, obj_id), set()).add((who, lvl))
-for (obj_type, obj_id), entries in acl.items():
-    step(f"remove lab ACL entries {sorted(entries)} from {obj_type} {obj_id}",
-         lambda t=obj_type, i=obj_id, e=entries: remove_acl_entries(t, i, e))
-
 # Lab-group entries on endpoints the setup used but that the manifest doesn't own: list for manual review.
 status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}

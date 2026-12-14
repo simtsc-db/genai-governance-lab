@@ -46,7 +46,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("vs_endpoint", ""), ("agent_endpoint", ""),
-             ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
+             ("warehouse_id", ""), ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
              ("pii_readers_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab")]:
     dbutils.widgets.text(k, d)
 N = lab_names(dbutils.widgets.get("resource_prefix"))
@@ -396,6 +396,36 @@ def chat_rate_limit():
 
 step("chat_grants", chat_grants)
 step("chat_rate_limit", chat_rate_limit)
+
+# COMMAND ----------
+# MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
+
+# COMMAND ----------
+from genie_attach import create_service, create_agent, grant_execute
+
+def attach_fixture():
+    # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
+    import uuid
+    suffix = uuid.uuid4().hex[:8]
+    connection, owned = lab_connection(f"attach_{suffix}_conn", "Governance lab disposable A-09 connection")
+    if not owned:
+        raise ValueError("attach connection lacks creation proof")
+    service = f"{C}.{S}_tools.attach_{suffix}_mcp"
+    create_service(w, man, service, connection)
+    sources = ([{"identifier": f"{C}.{S}.clinical_notes_masked"}]
+               if legacy.get("notes_masking_check") == "ok" else []) + [{"identifier": f"{C}.{S}.patient_visits"}]
+    serialized = json.dumps({"version": 2, "data_sources": {"tables": sources}})
+    sid = create_agent(w, man, serialized, dbutils.widgets.get("warehouse_id"))
+    if not man.proven("attach_agent", sid):
+        raise ValueError("attach agent lacks creation proof")
+    add_acl_entries("genie", sid, [(G_CLIN, "CAN_EDIT"), (G_PII, "CAN_EDIT"), (G_OUT, "CAN_RUN")],
+                    lambda: w.permissions.get("genie", sid),
+                    lambda entries: w.permissions.update("genie", sid, access_control_list=[
+                        AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
+    grant_execute(w, man, service, G_CLIN)
+    return json.dumps({"space_id": sid, "service": service})
+
+step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 
 # COMMAND ----------
 merged = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
