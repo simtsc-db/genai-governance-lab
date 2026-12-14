@@ -401,7 +401,7 @@ step("chat_rate_limit", chat_rate_limit)
 # MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
 
 # COMMAND ----------
-from genie_attach import create_service, create_agent, grant_execute, snapshot, outsider_get, resolve_failed_intent
+from genie_attach import create_service, create_agent, grant_execute, snapshot, outsider_get, resolve_failed_intent, table_baseline
 
 def attach_fixture():
     # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
@@ -433,7 +433,7 @@ def attach_fixture():
     if baseline_etag != plain_etag:
         raise ValueError("agent changed while recording facilitator baseline")
     return json.dumps({"space_id": sid, "service": service, "pii_groups": [G_PII, G_ALL],
-                       "baseline_serialized_space": json.dumps(baseline), "baseline_etag": plain_etag})
+                       "baseline_serialized_space": json.dumps(table_baseline(baseline)), "baseline_etag": plain_etag})
 
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 

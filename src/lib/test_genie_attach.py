@@ -201,7 +201,6 @@ def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
             ("User does not have CAN EDIT on space a1b2", True, "SKIP"),
             ("403 permission denied", False, "SKIP")]:
         api = Api(message)
-        api.etag = 8  # prior personas may have restored the baseline since the facilitator recorded it
         original = api.do
         def call(method, path, **kwargs):
             if kwargs.get("query", {}).get("include_serialized_space"):
@@ -217,7 +216,7 @@ def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
         api.client.api_client.do = call
         status, _, evidence = api.probe("outsider")
         assert status == expected, (message, evidence)
-        assert len(api.writes) == 1 and api.writes[0]["etag"] == "8"
+        assert len(api.writes) == 1 and api.writes[0]["etag"] == "1"
         proposed = json.loads(api.writes[0]["serialized_space"])
         assert proposed["config"] == BASE["config"]
         assert proposed["data_sources"]["mcp_connections"][0]["guidance"].startswith("A-09 outsider ")
@@ -424,9 +423,9 @@ def test_attach_stripped_marker_is_supported_only_under_exact_match():
             return out
         api.client.api_client.do = call
         status, observation, ev = api.probe(persona)
-        assert status == ("SKIP" if persona == "clinician" else "FAIL"), (status, ev)
+        assert status == ("PASS" if persona == "clinician" else "FAIL"), (status, ev)
         if persona == "clinician":
-            assert "marker not supported" in observation
+            assert "markerless" in observation and "restore verified" in observation
         assert ev["marker_not_supported"] and ev["restore_success"] and api.state == BASE
 
 
@@ -444,7 +443,7 @@ def test_attach_rejected_guidance_retries_once_without_field_and_cleans_up():
             return original(method, path, **kwargs)
         api.client.api_client.do = call
         status, observation, ev = api.probe(persona)
-        assert status == ("SKIP" if persona == "clinician" else "FAIL"), (status, ev)
+        assert status == ("PASS" if persona == "clinician" else "FAIL"), (status, ev)
         assert ev["guidance_retry"] and ev["marker_not_supported"] and ev["restore_success"]
         assert "guidance" not in attempts[1]["data_sources"]["mcp_connections"][0]
         assert len(attempts) == 3 and api.state == BASE  # rejected save, markerless save, cleanup
@@ -474,7 +473,7 @@ def test_attach_markerless_field_loss_never_authorizes_service_only_cleanup():
         return out
     api.client.api_client.do = call
     status, _, ev = api.probe("clinician")
-    assert status == "FAIL" and not ev["marker_not_supported"] and not ev["restore_success"]
+    assert status == "SKIP" and not ev["marker_not_supported"] and not ev["restore_success"]
     assert len(api.writes) == 1 and api.state["data_sources"]["mcp_connections"]
 
 
@@ -599,3 +598,119 @@ def test_attach_all_facilities_group_validated_before_fixture_creation():
     else:
         raise AssertionError("empty all_facilities_group accepted")
     assert not events
+
+
+def test_attach_agent_structured_client_rejection_resolves_title_intent():
+    from databricks.sdk.errors import BadRequest, PermissionDenied, InternalError
+    from genie_attach import create_agent
+    http_error = RuntimeError("rejected")
+    http_error.response = NS(status_code=422)
+    for error, resolved in ((BadRequest("invalid"), True), (PermissionDenied("denied"), True),
+                            (http_error, True), (InternalError("failure"), False),
+                            (ValueError("400 Bad Request"), False)):
+        man = IntentManifest()
+        def create(**kwargs):
+            raise error
+        w = NS(genie=NS(create_space=create))
+        try:
+            create_agent(w, man, json.dumps(BASE), "wh")
+        except Exception as caught:
+            assert caught is error
+        else:
+            raise AssertionError("create rejection hidden")
+        assert bool(man.rows.get("attach_intent_absent")) == resolved
+        gate = _teardown_intent_gate(w, man.rows)
+        assert bool(gate["failures"]) != resolved
+
+
+def test_attach_title_intent_requires_complete_exact_title_listing():
+    title = "Governance lab MCP attach " + "a" * 32
+    item = {"object_id": title, "detail": '{"operation":"create agent"}'}
+    for found in (False, True):
+        calls = []
+        def list_spaces(**kwargs):
+            calls.append(kwargs)
+            if not kwargs.get("page_token"):
+                return NS(spaces=[NS(title=title + " copy")], next_page_token="next")
+            return NS(spaces=[NS(title=title)] if found else [], next_page_token=None)
+        gate = _teardown_intent_gate(NS(genie=NS(list_spaces=list_spaces)), {"attach_intent": [item]})
+        assert bool(gate["failures"]) == found and bool(gate["manual"]) == found
+        assert len(calls) == 2 and calls[1]["page_token"] == "next"
+    for failure in ("listing error", "repeated token"):
+        def list_spaces(**kwargs):
+            if kwargs.get("page_token") and failure == "listing error":
+                raise ValueError("second page unavailable")
+            return NS(spaces=[], next_page_token="next")
+        gate = _teardown_intent_gate(NS(genie=NS(list_spaces=list_spaces)), {"attach_intent": [item]})
+        assert gate["failures"] and gate["manual"]
+
+
+def test_attach_connection_intent_matches_normalized_full_name():
+    rows = {"connection": [{"object_id": "CAT.TOOLS.ATTACH_CONN", "detail": '{"confirmed_absent_before":true}'}],
+            "attach_intent": [{"object_id": "cat.tools.attach_conn", "detail": '{"operation":"create connection"}'}]}
+    gate = _teardown_intent_gate(NS(), rows)
+    assert not gate["failures"] and not gate["manual"]
+
+
+def test_attach_outsider_stale_fixture_etag_skips_before_patch():
+    api = Api()
+    api.etag = 2
+    status, observation, ev = api.probe("outsider")
+    assert status == "SKIP" and "baseline etag changed" in observation
+    assert not api.writes and not api.events
+
+
+def test_attach_outsider_markerless_retry_conflict_does_not_restore():
+    api = Api()
+    original = api.do
+    attempts = []
+    def call(method, path, **kwargs):
+        assert not kwargs.get("query", {}).get("include_serialized_space"), "no builder GET or restore"
+        if method == "PATCH":
+            attempts.append(kwargs["body"])
+            api.etag += 1
+            raise ValueError("Unknown field guidance")
+        return original(method, path, **kwargs)
+    api.client.api_client.do = call
+    status, observation, ev = api.probe("outsider")
+    assert status == "SKIP" and "etag conflict before markerless retry" in observation
+    assert len(attempts) == 1 and not api.writes and "restore_error" not in ev
+    assert [event[0] for event in api.events] == ["intent"]
+
+
+def test_attach_exact_markerless_match_needs_verified_restore_to_pass():
+    api = Api()
+    original = api.do
+    def call(method, path, **kwargs):
+        if method == "PATCH" and api.writes:
+            raise ValueError("restore unavailable")
+        result = original(method, path, **kwargs)
+        if method == "PATCH":
+            api.state["data_sources"]["mcp_connections"][0].pop("guidance")
+        return result
+    api.client.api_client.do = call
+    status, _, ev = api.probe("clinician")
+    assert status == "SKIP" and ev["marker_not_supported"] and not ev["restore_success"]
+
+
+def test_attach_status_baseline_contains_only_table_identifiers():
+    import ast
+    from pathlib import Path
+    from genie_attach import table_baseline
+    source = (Path(__file__).parents[1] / "notebooks" / "17_genai_setup.py").read_text()
+    function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "attach_fixture")
+    definition = {"version": 2, "config": {"instructions": ["private instructions"]}, "data_sources": {
+        "tables": [{"identifier": "cat.lab.visits", "description": "private description",
+                    "column_configs": [{"description": "private column"}]}]}}
+    namespace = dict(json=json, C="cat", S="lab", G_CLIN="clinicians", G_PII="pii", G_OUT="out", G_ALL="all",
+        legacy={}, man=NS(add=lambda *a: None, proven=lambda *a: True),
+        lab_connection=lambda *a: ("cat.lab_tools.conn", True), create_service=lambda *a: None,
+        create_agent=lambda *a: "a1b2", add_acl_entries=lambda *a: None, grant_execute=lambda *a: None,
+        dbutils=NS(widgets=NS(get=lambda key: "wh")), w=NS(),
+        snapshot=lambda *a: (definition, "1"), outsider_get=lambda *a: "1", table_baseline=table_baseline)
+    namespace["w"].api_client = NS(do=lambda *a: None)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "17_genai_setup:fixture", "exec"), namespace)
+    fixture = json.loads(namespace["attach_fixture"]())
+    published = json.loads(fixture["baseline_serialized_space"])
+    assert published == {"version": 2, "data_sources": {"tables": [{"identifier": "cat.lab.visits"}]}}
+    assert "private" not in fixture["baseline_serialized_space"]

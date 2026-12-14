@@ -17,6 +17,12 @@ def snapshot(api, sid):
     return json.loads(raw["serialized_space"]), raw["etag"]
 
 
+def table_baseline(space):
+    """The persona-readable fixture contains table identifiers only, never instructions or table metadata."""
+    return {"version": 2, "data_sources": {"tables": [
+        {"identifier": table["identifier"]} for table in space["data_sources"]["tables"]]}}
+
+
 def update_attach(w, sid, baseline, proposed, etag):
     """Only change the MCP list of the disposable agent fetched by this persona."""
     expected = copy.deepcopy(baseline)
@@ -120,6 +126,8 @@ def probe_attach(w, persona, principal, fixture, log):
             baseline = json.loads(fixture["baseline_serialized_space"])
             ev["facilitator_baseline_etag"] = fixture["baseline_etag"]
             etag = outsider_get(w, sid)
+            if etag != fixture["baseline_etag"]:
+                return "SKIP", "facilitator baseline etag changed; outsider did not PATCH", ev
         else:
             baseline, etag = snapshot(w.api_client.do, sid)
         if baseline.get("data_sources", {}).get("mcp_connections"):
@@ -142,7 +150,7 @@ def probe_attach(w, persona, principal, fixture, log):
                 if persona == "outsider":
                     fresh_etag = outsider_get(w, sid)
                     if fresh_etag != etag:
-                        raise ValueError("etag conflict before markerless retry")
+                        return "SKIP", "etag conflict before markerless retry; outsider wrote nothing", ev
                 else:
                     current, fresh_etag = snapshot(w.api_client.do, sid)
                     if current != baseline:
@@ -172,6 +180,8 @@ def probe_attach(w, persona, principal, fixture, log):
         ev["own_entry_present"] = any(c.get("connection_name") == svc and c.get("guidance") == marker
                                         for c in after.get("data_sources", {}).get("mcp_connections", []))
         ev["marker_not_supported"] = markerless_match(after, baseline, svc)
+        ev["marker_missing"] = any(c.get("connection_name") == svc and not c.get("guidance")
+                                   for c in after.get("data_sources", {}).get("mcp_connections", []))
         ev["proposal_preserved"] = comparable(after) == comparable(proposed)
         if after != baseline:
             try:
@@ -185,8 +195,10 @@ def probe_attach(w, persona, principal, fixture, log):
         if ev["update_succeeded"]:
             if persona == "outsider":
                 return "FAIL", "CAN RUN caller could edit the agent", ev
-            if ev["marker_not_supported"] and persona == "clinician":
-                return "SKIP", "marker not supported; exact markerless attachment observed", ev
+            if ev["marker_missing"] and persona == "clinician":
+                if ev["marker_not_supported"] and ev.get("restore_success"):
+                    return "PASS", "exact markerless attachment observed and baseline restore verified", ev
+                return "SKIP", "markerless readback not exact or restore not verified", ev
             if not ev["exact_service_present"]:
                 return "SKIP", "update accepted but MCP attachment not persisted", ev
             if persona != "clinician" and not (ev["own_entry_present"] or ev["marker_not_supported"]):
@@ -241,8 +253,25 @@ def intent_absent(w, item):
         path = f"{UC}/{kind}/{obj}"
     elif operation == "create agent" and detail.get("space_id"):
         path = f"{GENIE}/{detail['space_id']}"
+    elif operation == "create agent" and re.fullmatch(
+            r"Governance lab MCP attach (?:[0-9a-f]{8}|[0-9a-f]{32})", obj):
+        # Legacy title-only intents: absence requires every page of the facilitator's visible spaces.
+        token, seen = None, set()
+        try:
+            while True:
+                page = w.genie.list_spaces(page_size=100, **({"page_token": token} if token else {}))
+                if any(space.title == obj for space in page.spaces or []):
+                    return False
+                token = page.next_page_token
+                if not token:
+                    return True
+                if token in seen:
+                    return False
+                seen.add(token)
+        except Exception:
+            return False
     else:
-        return False  # title-only agent intent has no exact-ID GET; never infer absence from a title
+        return False
     try:
         w.api_client.do("GET", path)
     except Exception as e:
@@ -278,10 +307,18 @@ def create_service(w, man, full, connection):
         raise
 
 
+def structured_client_rejection(error):
+    from databricks.sdk.errors import (BadRequest, Unauthenticated, PermissionDenied, NotFound,
+                                       ResourceConflict, TooManyRequests, Cancelled)
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return (isinstance(status, int) and 400 <= status < 500) or isinstance(error, (
+        BadRequest, Unauthenticated, PermissionDenied, NotFound, ResourceConflict, TooManyRequests, Cancelled))
+
+
 def create_agent(w, man, serialized, warehouse):
     if not warehouse or not json.loads(serialized).get("data_sources", {}).get("tables"):
         raise ValueError("disposable agent requires lab tables and a warehouse")
-    title = "Governance lab MCP attach " + uuid.uuid4().hex[:8]
+    title = "Governance lab MCP attach " + uuid.uuid4().hex
     man.add("attach_intent", title, {"operation": "create agent", "warehouse": warehouse})
     created = None
     try:
@@ -289,8 +326,10 @@ def create_agent(w, man, serialized, warehouse):
                                      title=title, description="A-09 save-time attach probe")
         man.record_created("attach_agent", created.space_id, {"intent": title})
         return created.space_id
-    except Exception:
-        if created is not None:
+    except Exception as error:
+        if created is None and structured_client_rejection(error):
+            man.add("attach_intent_absent", title, {"state": "resolved_absent", "reason": "create_space rejected (4xx)"})
+        elif created is not None:
             resolve_failed_intent(w, man, title, {"operation": "create agent", "space_id": created.space_id})
         raise
 

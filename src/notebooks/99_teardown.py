@@ -321,8 +321,13 @@ resolved_intents.update(json.loads(it.get("detail") or "{}").get("intent")
 resolved_intents.update(it["object_id"] for it in by.get("attach_intent_absent", [])
                         if json.loads(it.get("detail") or "{}").get("state") == "resolved_absent")
 for item in by.get("attach_intent", []):
+    detail = json.loads(item.get("detail") or "{}")
+    if detail.get("operation") == "create connection" and any(
+            it["object_id"].casefold() == item["object_id"].casefold() and has_proof(it.get("detail"))
+            for it in by.get("connection", [])):
+        resolved_intents.add(item["object_id"])  # UC normalizes connection full_name casing
     if item["object_id"] not in resolved_intents and intent_absent(w, item):
-        resolved_intents.add(item["object_id"])  # exact GET 404: resolve without deleting anything
+        resolved_intents.add(item["object_id"])  # exact GET 404 or complete title listing: delete nothing
     if item["object_id"] not in resolved_intents:
         manual.append(f"unfinished A-09 creation intent {item['object_id']}: inspect for leaked fixture; no deletion proof")
         failures.append({"step": f"resolve A-09 creation intent {item['object_id']}",
