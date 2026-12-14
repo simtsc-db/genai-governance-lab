@@ -1603,6 +1603,59 @@ def dep_mode_demo(cp: dict) -> bool:
     return "lab_setup" in (d.get("jobs") or {}) or bool(d.get("model_services"))
 
 
+def epoch_ms(v) -> int | None:
+    """Epoch milliseconds from an epoch-ms number or a zoned ISO 8601 / RFC 3339 timestamp; None if unreadable."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)) or str(v).strip().isdigit():
+        return int(v)
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", str(v).strip())
+    if not m:
+        return None                               # no zone (ambiguous) or not a timestamp
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    d = _dt.datetime.fromisoformat(f"{m.group(1)}.{(m.group(2) or '0')[:6].ljust(6, '0')}{zone}")
+    return int(d.timestamp() * 1000)
+
+
+def inference_ownership_decision(table: str, sealed_service: str, sealed_schema: str, deployer: str | None,
+                                 service: dict | None, info, generation_start=None) -> tuple[str, str]:
+    """Pure: ('drop', proof) if the model service's inference table provably belongs to the lab's service although no
+    table ID was recorded (the platform creates it when Deploy creates the service, before the first run), else
+    ('manual', why). service: the live model service (GET), info: the live Unity Catalog table info, both read right
+    before the drop. ALL must hold: (a) the live service ID equals the sealed one; (b) the table is exactly the one
+    the service's own inference-table configuration names; (c) it is in the sealed lab schema; (d) its owner is the
+    deployer (who created the sealed generation record); (e) it was created no earlier than the service (its
+    create_time; only if the service exposes none, the generation start). Anything missing or different: 'manual'."""
+    svc = service or {}
+    live_id = str(svc.get("full_name") or "") or str(svc.get("name") or "").removeprefix("model-services/")
+    if not sealed_service or live_id != str(sealed_service):
+        return "manual", f"the live model service {live_id or '(no ID)'} is not the sealed {sealed_service}"
+    conf = (svc.get("config") or {}).get("inference_table") or {}
+    configured = str(conf.get("table") or "").removeprefix("tables/")
+    if conf.get("is_deleted") or configured != table:
+        return "manual", f"the service's inference-table configuration names {configured or 'no table'}, not {table}"
+    live_full = str(getattr(info, "full_name", None) or table)
+    in_schema = ".".join(str(getattr(info, k, None) or "") for k in ("catalog_name", "schema_name"))
+    if live_full != table or not getattr(info, "table_id", None):
+        return "manual", f"the live table is {live_full} (table ID {getattr(info, 'table_id', None)}), not {table}"
+    if table.rsplit(".", 1)[0] != sealed_schema or in_schema not in (".", sealed_schema):
+        return "manual", f"{table} is not in the sealed lab schema {sealed_schema}"
+    owner = getattr(info, "owner", None)
+    if not deployer or str(owner or "") != str(deployer):
+        return "manual", f"its owner {owner or '(unknown)'} is not the deployer {deployer or '(not recorded)'}"
+    created = epoch_ms(getattr(info, "created_at", None))
+    since = epoch_ms(svc.get("create_time"))
+    basis = "the model service's create_time"
+    if since is None:
+        since, basis = epoch_ms(generation_start), "the generation start (the service exposes no create_time)"
+    if created is None or since is None:
+        return "manual", f"creation time unreadable (table {getattr(info, 'created_at', None)}, {basis} {since})"
+    if created < since:
+        return "manual", f"the table was created ({created}) before {basis} ({since})"
+    return "drop", (f"ownership: named by the sealed service {live_id}'s own inference-table configuration, in the "
+                    f"sealed schema, owned by the deployer {deployer}, created no earlier than {basis}")
+
+
 def without_unproven(resources: list, left: list, dep) -> list:
     """Pure: the uninstall's [(kind, ID)] without the resources a previous-version seal leaves unproven (`left`), and
     then without the deployment folder too: its bundle state is the record of what is left."""
@@ -4564,12 +4617,15 @@ class Runner:
                     "receipts": [], "bundle_resources": without_unproven(self.bundle_resources(dep, gen_rec), left, dep),
                     "bundle_inventory": gen_rec.get("bundle_inventory"),
                     "inference_table": gen_rec.get("inference_table"),
+                    "generation_origin": {"by": gen_rec.get("created_by"), "at": gen_rec.get("created_at")},
                     "left_for_manual_review": [list(x) for x in left]}
         if "inference_table" not in cp:            # a checkpoint of an earlier version: no recorded ID, manual review
             cp["inference_table"] = None
         if not (cp.get("inference_table") or {}).get("table_id") and (gen_rec.get("inference_table") or {}).get(
                 "table_id"):
             cp["inference_table"] = gen_rec["inference_table"]     # recorded since this uninstall first started
+        if not (cp.get("generation_origin") or {}).get("by") and gen_rec.get("created_by"):   # an earlier version's
+            cp["generation_origin"] = {"by": gen_rec.get("created_by"), "at": gen_rec.get("created_at")}
         if "results_tables" not in cp:
             cp["results_tables"] = (self.generation_record(dep) or {}).get("results_tables") or {}
         if resumed_cp and cp.get("left_for_manual_review") and self.recheck_manual_review(cp):
@@ -4690,8 +4746,10 @@ class Runner:
                 "\nAsk an account admin to delete them (Account console > User management > Service principals), then "
                 "run uninstall again: it verifies each is gone (structured 404) and completes. The receipts are kept "
                 "in the sealed uninstall checkpoint in your home folder.")
-        self.log("UNINSTALL DONE:\n" + json.dumps({"export": cp["export"], "phases": phases}, indent=1, default=str))
+        self.log("UNINSTALL DONE:\n" + json.dumps({"export": cp["export"], "phases": phases, "inference_table_proof":
+                                                    cp.get("inference_table_proof")}, indent=1, default=str))
         return {"export": cp["export"], "phases": phases, "lab_teardown": cp.get("lab_teardown"),
+                "inference_table_proof": cp.get("inference_table_proof"),
                 "identities_unresolved": cp.get("identities_unresolved", [])}
 
     def uninstall(self, shown: dict | None = None) -> dict:
@@ -5011,8 +5069,17 @@ class Runner:
             if not is_not_found(e):
                 raise
             return
-        # its inference table is NOT taken from the live configuration: _destroy_runner_tables drops only the table
-        # whose ID the generation record holds (recorded absent before the first run, ID when it appeared)
+        # its inference table, while the service still exists: with a recorded table ID, _destroy_runner_tables drops
+        # it (preferred proof); without one, only the live ownership proof (_inference_table_decision with the
+        # service) drops it here, right after the check. Not proven: kept, left for manual review by runner_tables.
+        if dep_mode_demo(cp) and not (cp.get("inference_table") or {}).get("table_id"):
+            try:
+                decision = self._inference_table_decision(cp, service=rid)
+            except Stop as e:
+                decision = None
+                self.log(f"NOTE: {e}")
+            self.save_checkpoint(cp, self.bound_dep())  # the proof path (or why not) first, then the drop
+            self._drop_inference_table(cp, decision)
         self._delete(lambda: self.api("DELETE", f"{UC}/model-services/{rid}"),
                      lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
         self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
@@ -5157,24 +5224,51 @@ class Runner:
         cp.setdefault("left_reasons", {})[str(rid)] = first_line(why, 300)
         self.log(f"left for manual review: {kind} {rid} ({first_line(why, 200)})")
 
-    def _inference_table_decision(self, cp: dict) -> str | None:
-        """'drop' if the model service's inference table may be dropped (the generation recorded it absent before
-        the first run and recorded its UC table ID when it appeared, and the live table still has exactly that ID),
-        None if it is already gone. Anything else: kept, manual review (Stop; uninstall resumes once resolved)."""
+    def _inference_table_decision(self, cp: dict, service: str | None = None) -> str | None:
+        """'drop' if the model service's inference table may be dropped, None if it is already gone; anything else:
+        kept, manual review (Stop; uninstall resumes once resolved). Two proofs, recorded in cp["inference_table_proof"]:
+        - recorded_id (preferred, used whenever a table ID was recorded): the generation recorded it absent before the
+          first run and its UC table ID when it appeared, and the live table still has exactly that ID;
+        - ownership (only with no recorded ID, and only from the model service step: service = the sealed service ID,
+          which must still exist): inference_ownership_decision on the live service and table, read right now."""
         full = self.inference_table_full()
         proof = cp.get("inference_table") or {}
-        ok = proof.get("absent_before") is True and bool(proof.get("table_id")) and proof.get("table") == full
-        action, why = sealed_table_drop_decision(full, proof.get("table_id") if ok else None, self.w)
-        if action == "gone":
-            return None
-        if action != "drop" or not ok:
-            raise Stop(f"inference table {full} is kept for manual review ("
-                       + (why if ok else "no table ID recorded when it appeared, or it existed before the first run")
-                       + "): drop it by hand if it is the lab's, then uninstall again")
+        if proof.get("table_id") or not service:
+            ok = proof.get("absent_before") is True and bool(proof.get("table_id")) and proof.get("table") == full
+            action, why = sealed_table_drop_decision(full, proof.get("table_id") if ok else None, self.w)
+            if action == "gone":
+                return None
+            if action != "drop" or not ok:
+                earlier = (cp.get("inference_table_proof") or {}).get("kept")
+                raise Stop(f"inference table {full} is kept for manual review ("
+                           + (why if ok else "no table ID recorded when it appeared, or it existed before the first run")
+                           + (f"; ownership not proven: {earlier}" if earlier else "")
+                           + "): drop it by hand if it is the lab's, then uninstall again")
+            cp["inference_table_proof"] = {"path": "recorded_id", "proof": why, "at": str(now())}
+            return "drop"
+        try:
+            self.require_sealed("schemas", self.cfg.full_schema, cp)
+            info = self.w.tables.get(full)
+            svc = self.api("GET", f"{UC}/model-services/{service}")
+        except Exception as e:  # noqa: BLE001 - unreadable: never dropped (a structured not-found of the table: gone)
+            if self._absent(lambda: self.w.tables.get(full)):
+                return None
+            action, why = "manual", f"unreadable ({first_line(e, 150)})"
+        else:
+            origin = cp.get("generation_origin") or {}
+            action, why = inference_ownership_decision(full, service, self.cfg.full_schema, origin.get("by"), svc,
+                                                       info, origin.get("at"))
+        if action != "drop":
+            cp["inference_table_proof"] = {"path": None, "kept": first_line(why, 300), "at": str(now())}
+            raise Stop(f"inference table {full} is kept for manual review (no table ID recorded; ownership not "
+                       f"proven: {why}): drop it by hand if it is the lab's, then uninstall again")
+        cp["inference_table_proof"] = {"path": "ownership", "proof": why, "table_id": str(info.table_id),
+                                       "at": str(now())}
         return "drop"
 
     def _drop_inference_table(self, cp: dict, decision: str | None = "check"):
-        """Drop the inference table after _inference_table_decision (decision 'check': decide now)."""
+        """Drop the inference table after _inference_table_decision (decision 'check': decide now, recorded ID only).
+        DROP TABLE, never CASCADE."""
         full = self.inference_table_full()
         if decision == "check":
             decision = self._inference_table_decision(cp)
@@ -5182,6 +5276,7 @@ class Runner:
             return
         self.tables.drop(full)
         self._gone(lambda: self.w.tables.get(full), f"table {full}")
+        self.log(f"inference table {full} dropped ({(cp.get('inference_table_proof') or {}).get('path')} proof)")
 
     def _destroy_schema(self, rid, cp: dict, st: IdentityStore | None):
         """A sealed lab schema, only when empty (never CASCADE)."""

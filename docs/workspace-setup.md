@@ -498,12 +498,20 @@ the declaring YAML file exists proves nothing about the IDs). So they are never 
 ### What else is checked by ID
 * The model service's **inference table** (`<prefix>_chat_payload`): `run` records whether it was absent before the
   first request and, the first time the runner sees it (after each step, at the end of `run`, after `evidence`, at
-  the start of uninstall), its Unity Catalog table ID (sealed generation record). Uninstall drops it only while it
-  still has exactly that ID. A table that existed before the first run, has no recorded ID or was replaced is **left
-  for manual review**: never dropped, listed at the end, and with it the lab schema that holds it and the deployment
-  folder (its records); everything else is still removed, and uninstall resumes once you resolve them. Seen live: the
-  platform can create the table when Deploy creates the service, before the first run, so it can't be proven; then
-  drop the table by hand if it is the lab's, and run uninstall again.
+  the start of uninstall), its Unity Catalog table ID (sealed generation record). With a recorded ID, uninstall drops
+  it only while it still has exactly that ID (proof `recorded_id`, always preferred). Seen live: the platform creates
+  the table when Deploy creates the service, before the first run, so no ID can be recorded. Then the uninstall's
+  model service step, while the service still exists, drops it only if all of these hold, read live right before the
+  drop (proof `ownership`): the service is the sealed lab service with the sealed ID; the table is exactly the one
+  named in that service's own inference-table configuration; it is in the sealed lab schema; its owner is the
+  deployer (the identity that created the sealed generation record); and it was created no earlier than the service
+  (the service's `create_time`, or the generation start if the service doesn't expose one). `DROP TABLE`, never
+  `CASCADE`. The proof path used (or why none held) is recorded in the uninstall checkpoint
+  (`inference_table_proof`) and shown in the uninstall output. A table that fails or can't read any of these, or
+  whose recorded ID no longer matches, is **left for manual review**: never dropped, listed at the end with the
+  reason, and with it the lab schema that holds it and the deployment folder (its records); everything else is still
+  removed, and uninstall resumes once you resolve them. Only in that fallback: drop the table by hand if it is the
+  lab's, and run uninstall again.
 * The sandbox's **tables, functions and ABAC policies** (`lab_manifest`): the setup records each object's immutable
   Unity Catalog ID (table ID, function ID, policy ID) right after creating it; the teardown job drops an object only
   while its live ID matches. A replaced object, or a row from an older setup without an ID, is kept and listed for

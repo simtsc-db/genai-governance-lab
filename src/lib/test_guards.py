@@ -95,7 +95,8 @@ CALL_SITES = {
     "Runner._remove_acl_entry": ("ACL entry (remove)", "receipt; the live entry is still exactly the recorded one",
                                  ("self.acl_owner_check(rec)", "if mine != [want]:")),
     # bundle resources (uninstall)
-    "Runner._destroy_model_service": ("model service", "sealed inventory (its inference table is not read from it)",
+    "Runner._destroy_model_service": ("model service", "sealed inventory (with no recorded inference-table ID, its "
+                                      "inference table is first decided by the live ownership proof, while it exists)",
                                       ('self.require_sealed("model_services", rid, cp)',)),
     "Runner._destroy_dashboard": ("results dashboard (trash)", "sealed inventory + inside the deployment folder",
                                   ('self.require_sealed("dashboards", rid, cp)', "bundle_dashboard_check(")),
@@ -106,11 +107,15 @@ CALL_SITES = {
                                       "(IdentityStore.drop)",
                                       ('self.require_sealed("schemas", rid, cp)', "self._inference_table_decision(cp)",
                                        'get(KIND_PROP) != "steps"')),
-    "Runner._drop_inference_table": ("the model service's inference table", "recorded absent before the first run, "
-                                     "its UC table ID recorded when it appeared (sealed generation record, copied into "
-                                     "the checkpoint), live ID equal (_inference_table_decision, taken before any "
-                                     "drop of the step)", ("self._inference_table_decision(cp)",
-                                                           'if decision != "drop":')),
+    "Runner._drop_inference_table": ("the model service's inference table (DROP TABLE, never CASCADE)",
+                                     "_inference_table_decision, path recorded in the checkpoint: recorded_id "
+                                     "(preferred: recorded absent before the first run, its UC table ID recorded when "
+                                     "it appeared, live ID equal; decided before any drop of the runner_tables step) "
+                                     "or, with no recorded ID, ownership (inference_ownership_decision, read live "
+                                     "right before the drop in the model service step: sealed service with its live "
+                                     "ID, the table its own inference-table configuration names, in the sealed lab "
+                                     "schema, owned by the deployer, created no earlier than the service)",
+                                     ("self._inference_table_decision(cp)", 'if decision != "drop":')),
     "Runner._destroy_schema": ("lab schema (Unity Catalog API delete, never force)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
@@ -431,6 +436,150 @@ def test_g_inference_table_that_existed_before_or_has_no_record_is_kept():
     src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
     body = src.split("    def _destroy_model_service(", 1)[1].split("\n    def ", 1)[0]
     assert "inference_tables" not in body and "table_name_prefix" not in body
+
+
+OWN_SVC, OWN_INF, OWN_SCH = "cat.lab_s.labtest_chat", "cat.lab_s.labtest_chat_payload", "cat.lab_s"
+OWN_T0 = 1765000000000                                                           # the service's create_time (epoch ms)
+
+
+def _svc(**over):
+    svc = {"name": OWN_SVC, "create_time": "2025-12-06T05:46:40.000Z",
+           "config": {"inference_table": {"table": f"tables/{OWN_INF}", "table_name_prefix": "labtest_chat"}}}
+    svc.update(over)
+    return svc
+
+
+def _info(**over):
+    info = dict(full_name=OWN_INF, catalog_name="cat", schema_name="lab_s", table_id="inf-1", owner="someone",
+                created_at=OWN_T0 + 5)
+    info.update(over)
+    return NS(**info)
+
+
+def test_g_inference_ownership_decision_all_conditions():
+    dec = lambda svc=None, info=None, deployer="someone", start=None: R.inference_ownership_decision(  # noqa: E731
+        OWN_INF, OWN_SVC, OWN_SCH, deployer, _svc() if svc is None else svc, _info() if info is None else info, start)
+    action, why = dec()
+    assert action == "drop" and "create_time" in why and "someone" in why
+    assert dec(info=_info(created_at=OWN_T0))[0] == "drop"                                 # same millisecond: not earlier
+    assert dec(svc=_svc(name=f"model-services/{OWN_SVC}"))[0] == "drop"                   # resource-name form
+    failing = {
+        "(a) another service": dict(svc=_svc(name="cat.lab_s.someone_elses")),
+        "(a) no live ID": dict(svc=_svc(name=None)),
+        "(b) config names another table": dict(svc=_svc(config={"inference_table": {"table": "tables/cat.lab_s.x"}})),
+        "(b) inference table deleted": dict(svc=_svc(config={"inference_table": {"table": f"tables/{OWN_INF}",
+                                                                                   "is_deleted": True}})),
+        "(b) no inference-table config": dict(svc=_svc(config={})),
+        "(b) live table is another": dict(info=_info(full_name="cat.lab_s.other")),
+        "(c) other schema": dict(info=_info(schema_name="elsewhere")),
+        "(d) other owner": dict(info=_info(owner="another_admin")),
+        "(d) no deployer recorded": dict(deployer=None),
+        "(e) created before the service": dict(info=_info(created_at=OWN_T0 - 1)),
+        "(e) table time unreadable": dict(info=_info(created_at=None)),
+        "(e) no table ID": dict(info=_info(table_id=None)),
+    }
+    for case, kw in failing.items():
+        assert dec(**kw)[0] == "manual", case
+    # (c) the expected table outside the sealed schema
+    assert R.inference_ownership_decision(OWN_INF, OWN_SVC, "cat.other", "someone", _svc(), _info())[0] == "manual"
+    # the service exposes no create_time: the generation start instead (said in the proof); none: manual
+    nots = _svc(create_time=None)
+    action, why = dec(svc=nots, start="2025-12-06 05:46:40.000000+00:00")
+    assert action == "drop" and "generation start" in why
+    assert dec(svc=nots, start="2025-12-06 05:46:41+00:00")[0] == "manual"            # table older than the start
+    assert dec(svc=nots)[0] == "manual" and dec(svc=nots, start="2025-12-06 05:46:40")[0] == "manual"   # no zone
+    assert R.epoch_ms("2025-12-06T05:46:40.123456789Z") == OWN_T0 + 123 and R.epoch_ms(str(OWN_T0)) == OWN_T0
+
+
+def _ownership_lab(svc=None, info=None, recorded=None):
+    """The uninstall with fakes: the sealed lab, its live service (GET until deleted) and the live inference table."""
+    from test_runner import NotFound
+    r, w, tables, fs, calls = _sealed_lab()
+    tables.t[OWN_INF] = {"rows": [], "props": {}, "id": "inf-1", "owner": "someone"}
+    live = {"svc": True}
+    reads = {"svc": svc or _svc(), "info": info or _info()}
+
+    def get_table(full):
+        if full not in tables.t:
+            raise NotFound(full)
+        if callable(reads["info"]):
+            return reads["info"]()
+        return reads["info"] if full == OWN_INF else NS(table_id=tables.t[full]["id"], owner=tables.t[full]["owner"])
+
+    def api(method, path, query=None, body=None):
+        if path.endswith(f"/model-services/{OWN_SVC}"):
+            if method == "DELETE":
+                live["svc"] = False
+                return {}
+            if not live["svc"]:
+                raise NotFound(OWN_SVC)
+            return reads["svc"]() if callable(reads["svc"]) else reads["svc"]
+        return {}
+    w.tables.get, r.api = get_table, api
+    saved = []
+    r.save_checkpoint = lambda cp, dep, root_too=True: saved.append(json.loads(json.dumps(cp, default=str)))
+    gen = r.generation_record(r._dep)
+    cp = {"deployment": r._dep.as_dict(), "bundle_inventory": gen["bundle_inventory"],
+          "generation_origin": {"by": gen["created_by"], "at": gen["created_at"]},
+          "inference_table": recorded or {"table": OWN_INF, "absent_before": False, "table_id": None}}
+    tables.t["cat.lab_s.lab_runner_steps"] = {"rows": [], "props": {R.KIND_PROP: "steps"}, "id": "s", "owner": "x"}
+    st = NS(full={"receipts": "cat.lab_s.lab_identity_receipts"}, drop=lambda: None)
+    return r, tables, cp, saved, live, reads, st
+
+
+def test_g_uninstall_drops_the_inference_table_on_the_ownership_proof():
+    r, tables, cp, saved, live, _, st = _ownership_lab()
+    r._destroy("model_service", OWN_SVC, cp, st)
+    assert OWN_INF not in tables.t and ("drop", OWN_INF) in tables.ops and not live["svc"]   # table dropped, then the service
+    assert cp["inference_table_proof"]["path"] == "ownership" and cp["inference_table_proof"]["table_id"] == "inf-1"
+    assert saved and saved[-1]["inference_table_proof"]["path"] == "ownership"        # recorded before the drop
+    r._destroy("runner_tables", OWN_SCH, cp, st)                                          # already gone: nothing left
+    assert not cp.get("left_for_manual_review")
+
+
+def test_g_inference_table_kept_when_any_ownership_condition_fails_or_is_unreadable():
+    from test_runner import PermissionDenied
+    cases = {"(a)": dict(svc=_svc(name="cat.lab_s.other")),
+             "(b)": dict(svc=_svc(config={"inference_table": {"table": "tables/cat.lab_s.x"}})),
+             "(c)": dict(info=_info(schema_name="elsewhere")),
+             "(d)": dict(info=_info(owner="another_admin")),
+             "(e)": dict(info=_info(created_at=OWN_T0 - 1)),
+             "unreadable table": dict(info=lambda: (_ for _ in ()).throw(PermissionDenied("denied")))}
+    for case, kw in cases.items():
+        r, tables, cp, saved, live, _, st = _ownership_lab(**kw)
+        r._destroy("model_service", OWN_SVC, cp, st)
+        assert OWN_INF in tables.t and ("drop", OWN_INF) not in tables.ops, case              # kept
+        assert cp["inference_table_proof"]["path"] is None and cp["inference_table_proof"]["kept"], case
+        r._destroy("runner_tables", OWN_SCH, cp, st)                                     # left for manual review
+        assert cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]], case
+        assert "ownership not proven" in cp["left_reasons"][OWN_INF] and OWN_INF in tables.t, case
+    # the service unreadable right before the drop (its first read worked): kept too
+    r, tables, cp, saved, live, reads, st = _ownership_lab()
+    first = iter([_svc()])
+    reads["svc"] = lambda: next(first, None) or (_ for _ in ()).throw(PermissionDenied("denied"))
+    r._destroy("model_service", OWN_SVC, cp, st)
+    assert OWN_INF in tables.t and "unreadable" in cp["inference_table_proof"]["kept"]
+    # the service already gone (a resumed uninstall): no live proof, so only the recorded ID could drop it
+    r, tables, cp, saved, live, _, st = _ownership_lab()
+    live["svc"] = False
+    r._destroy("model_service", OWN_SVC, cp, st)
+    r._destroy("runner_tables", OWN_SCH, cp, st)
+    assert OWN_INF in tables.t and cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]]
+
+
+def test_g_recorded_inference_id_is_still_the_preferred_proof():
+    rec = {"table": OWN_INF, "absent_before": True, "table_id": "inf-1"}
+    r, tables, cp, saved, live, _, st = _ownership_lab(recorded=dict(rec))
+    r._destroy("model_service", OWN_SVC, cp, st)                    # recorded ID: the service step doesn't decide it
+    assert OWN_INF in tables.t and "inference_table_proof" not in cp and not live["svc"]
+    r._destroy("runner_tables", OWN_SCH, cp, st)
+    assert OWN_INF not in tables.t and cp["inference_table_proof"]["path"] == "recorded_id"
+    # a recorded ID that no longer matches is never overridden by the ownership proof (all its conditions hold)
+    r, tables, cp, saved, live, _, st = _ownership_lab(recorded=dict(rec, table_id="inf-old"))
+    r._destroy("model_service", OWN_SVC, cp, st)
+    r._destroy("runner_tables", OWN_SCH, cp, st)
+    assert OWN_INF in tables.t and cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]]
+    assert "differs from the sealed inf-old" in cp["left_reasons"][OWN_INF]
 
 
 # ---------------------------------------------------------------------------------------------- 2. manifest UC IDs
