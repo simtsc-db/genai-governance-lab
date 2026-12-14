@@ -1039,3 +1039,79 @@ def test_persona_reading_empty_grants_never_writes_the_final_fail():
     status, observation, _ = verify_pending(_facilitator_api(["clin-group"]), lambda app: [],
                                             {**fixture, "execute_holders": ["clin-group"]}, ev)
     assert status == "FAIL" and observation == "attach not enforced at save time"
+
+
+def test_refused_update_that_persisted_is_provisional_for_pii_reader():
+    """Reproduction: the PATCH raises, yet this attempt's marked entry persisted, and setup recorded the SP as an
+    EXECUTE holder. The persona records only the provisional SKIP; verify_pending finds the holder and SKIPs."""
+    from genie_attach import verify_pending
+    api = _pii_api(None, lambda: {})
+    original = api.do
+    def call(method, path, **kwargs):
+        out = original(method, path, **kwargs)
+        if method == "PATCH" and len(api.writes) == 1:
+            raise ValueError("internal error after save")
+        return out
+    api.client.api_client.do = call
+    fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": content_etag(BASE),
+               "service_id": "svc-uuid", "execute_holders": [PII_APP]}
+    status, observation, ev = probe_attach(api.client, "pii_reader", PII_APP, fixture, lambda *e: None)
+    assert status == "SKIP" and observation.startswith("pending facilitator verification"), observation
+    assert ev["update_succeeded"] is False and ev["own_entry_present"] and ev["persisted"] and api.state == BASE
+    status, _, out = verify_pending(_facilitator_api(["clin-group"]), lambda app: [], fixture, ev)
+    assert status == "SKIP" and out["execute_at_setup"]
+    # the clinician leg keeps its own FAIL for the same refused-but-persisted update
+    api = Api()
+    original_c = api.do
+    def call_c(method, path, **kwargs):
+        out = original_c(method, path, **kwargs)
+        if method == "PATCH" and len(api.writes) == 1:
+            raise ValueError("internal error after save")
+        return out
+    api.client.api_client.do = call_c
+    assert api.probe("clinician")[0] == "FAIL"
+
+
+def _excludes_pii_reader(test):
+    """True if an `if` test can only hold for a persona other than pii_reader (persona == outsider/clinician,
+    possibly inside an `and`)."""
+    import ast
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_excludes_pii_reader(v) for v in test.values)
+    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "persona"
+            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value in ("outsider", "clinician"))
+
+
+def test_no_a09_fail_for_pii_reader_outside_verify_pending():
+    """Every A-09 FAIL in genie_attach.py is in verify_pending or under an `if` that excludes pii_reader; the
+    notebooks' A-09 code writes no FAIL literal (status comes from probe_attach / verify_pending)."""
+    import ast
+    import os
+    import re
+    here = os.path.dirname(os.path.abspath(__file__))
+    tree = ast.parse(open(os.path.join(here, "genie_attach.py")).read())
+    found = []
+    def walk(node, func, guarded):
+        if isinstance(node, ast.FunctionDef):
+            func = node.name
+        if isinstance(node, ast.Constant) and node.value == "FAIL":
+            found.append(node.lineno)
+            assert func == "verify_pending" or guarded, f"genie_attach.py:{node.lineno} FAIL reachable for pii_reader"
+        if isinstance(node, ast.If):
+            walk(node.test, func, guarded)
+            for child in node.body:
+                walk(child, func, guarded or _excludes_pii_reader(node.test))
+            for child in node.orelse:
+                walk(child, func, guarded)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child, func, guarded)
+    walk(tree, None, False)
+    assert len(found) >= 5, found  # the scan actually saw the FAIL returns
+    nb = os.path.join(here, "..", "notebooks")
+    probe = open(os.path.join(nb, "30_persona_probe.py")).read()
+    block = probe[probe.index("# A-09 tests saving a source"):probe.index("\ndef attempt(")]
+    assert '"FAIL"' not in block and 'rec.record("A-09", result' in block
+    collect = open(os.path.join(nb, "40_collect.py")).read()
+    assert not re.search(r"['\"]FAIL['\"]", collect) and "verify_pending(" in collect

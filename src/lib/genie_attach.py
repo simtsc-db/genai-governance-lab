@@ -341,11 +341,15 @@ def probe_attach(w, persona, principal, fixture, log):
                 return pii_save_result(ev)
             if ev["proposal_preserved"] and ev.get("restore_success"):
                 return "PASS", "attached exact MCP service and restored baseline with fresh etag", ev
-            return "FAIL", "persisted attachment lost fields or baseline restore was not verified", ev
+            if persona == "clinician":
+                return "FAIL", "persisted attachment lost fields or baseline restore was not verified", ev
         if not ev["unchanged"]:
             if not ev["own_entry_present"]:
                 return "SKIP", "state changed concurrently; update refusal inconclusive", ev
-            return "FAIL", "refused update persisted this attempt's attachment", ev
+            if persona == "pii_reader":
+                return pii_save_result(ev)  # PATCH raised but this attempt's entry persisted: verify_pending decides
+            if persona == "clinician":
+                return "FAIL", "refused update persisted this attempt's attachment", ev
         privileges = ["EXECUTE"] if persona == "pii_reader" else ["CAN EDIT", "CAN MANAGE"]
         targets = [svc, fixture.get("service_id")] if persona == "pii_reader" else [sid]
         if persona != "clinician" and refusal(error, targets, privileges):
