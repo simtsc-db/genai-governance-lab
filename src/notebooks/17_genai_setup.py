@@ -401,6 +401,38 @@ def model_features():
 def model_id():
     return (w.api_client.do("GET", f"{UCAPI}/models/{MODEL}") or {}).get("id") or None
 
+def lab_versions_only(client, versions):
+    """True if every version of the model was logged from the lab's own experiment (an interrupted setup's), so setup
+    may resume initialising the model; False if any version came from elsewhere or can't be traced."""
+    import mlflow
+    exp = mlflow.get_experiment_by_name(f"/Users/{w.current_user.me().user_name}/{N['experiment']}")
+    if exp is None:
+        return not versions
+    for v in versions:
+        try:
+            if not v.run_id or client.get_run(v.run_id).info.experiment_id != exp.experiment_id:
+                return False
+        except Exception:  # noqa: BLE001 - an untraceable version isn't the lab's
+            return False
+    return True
+
+def init_model(client, live):
+    """Train the tree and register it as a new version of the lab's model (ID `live`), then alias it champion."""
+    import mlflow
+    from mlflow.models import infer_signature
+    from sklearn.tree import DecisionTreeClassifier
+    pdf = spark.table(FEATURES).orderBy("id").toPandas()
+    X, y = pdf[["x1", "x2"]], pdf["label"]
+    clf = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
+    mlflow.set_experiment(f"/Users/{w.current_user.me().user_name}/{N['experiment']}")
+    with mlflow.start_run(run_name=N["model"]):
+        info = mlflow.sklearn.log_model(clf, name="model", signature=infer_signature(X, clf.predict(X)),
+                                        registered_model_name=MODEL)
+    if model_id() != live:
+        raise RuntimeError(f"{MODEL} changed while a version was registered: not aliased or granted")
+    client.set_registered_model_alias(MODEL, "champion", info.registered_model_version)
+    return info.registered_model_version
+
 def lab_model():
     import mlflow
     from mlflow import MlflowClient
@@ -410,10 +442,18 @@ def lab_model():
     if act == "manual":
         return f"skip: manual review: {MODEL} {why}; not changed or granted"
     if act == "reuse":
-        version = client.get_model_version_by_alias(MODEL, "champion").version   # created by an earlier run
+        live = model_id()
+        try:
+            version = client.get_model_version_by_alias(MODEL, "champion").version   # created by an earlier run
+        except Exception as e:  # noqa: BLE001
+            if not is_not_found(e) and "alias" not in str(e).lower():
+                raise
+            # an earlier setup stopped between recording the empty model and setting the alias: resume, but only on
+            # the lab's own model (same ID) holding no versions or only versions from the lab's experiment
+            if not lab_versions_only(client, list(w.model_versions.list(MODEL))):
+                return f"skip: manual review: {MODEL} has no champion alias and versions the lab didn't log; not changed"
+            version = init_model(client, live)
     else:
-        from mlflow.models import infer_signature
-        from sklearn.tree import DecisionTreeClassifier
         # the empty model first (fails if the name appears meanwhile), recorded with its ID; then version 1 into it
         w.api_client.do("POST", f"{UCAPI}/models", body={"catalog_name": C, "schema_name": S, "name": N["model"],
                         "comment": "GenAI governance lab: synthetic classic model (B-13 … B-18). Safe to drop."})
@@ -421,17 +461,7 @@ def lab_model():
         if not live:
             raise RuntimeError(f"{MODEL} has no Unity Catalog ID right after it was created")
         man.record_created("registered_model", MODEL, {"uc_id": str(live)})      # 404 before, created by this run
-        pdf = spark.table(FEATURES).orderBy("id").toPandas()
-        X, y = pdf[["x1", "x2"]], pdf["label"]
-        clf = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
-        mlflow.set_experiment(f"/Users/{w.current_user.me().user_name}/{N['experiment']}")
-        with mlflow.start_run(run_name=N["model"]):
-            info = mlflow.sklearn.log_model(clf, name="model", signature=infer_signature(X, clf.predict(X)),
-                                            registered_model_name=MODEL)
-        if model_id() != live:
-            raise RuntimeError(f"{MODEL} changed while version 1 was registered: not granted")
-        version = info.registered_model_version
-        client.set_registered_model_alias(MODEL, "champion", version)
+        version = init_model(client, live)
     status["model_version"] = str(version)
     status["model_source"] = client.get_model_version(MODEL, str(version)).source
     # what the registry serves: the exact predictions of the registered version on every seeded row
@@ -440,8 +470,13 @@ def lab_model():
     if len({json.dumps(p) for p in pred}) < 2:
         raise RuntimeError("the registered model predicts one class only: exact predictions would prove little")
     status["model_expected"] = json.dumps({"ids": plain_values(pdf["id"]), "predictions": pred})
-    # only on the model the lab created (reuse_decision above). A registered model is a UC function securable
+    # Immediately before the grant, on both paths: the live model ID must still be the recorded one (a model replaced
+    # during the registry reads and loading above gets nothing). A registered model is a UC function securable
     # (GRANT ... ON MODEL doesn't parse on every SQL version).
+    act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))
+    if act != "reuse":
+        status.pop("model_expected", None)
+        return f"skip: manual review: {MODEL} {why}; not granted"
     spark.sql(f"GRANT EXECUTE ON FUNCTION {T}.{q(N['model'])} TO {qp(G_CLIN)}")
     grants = w.api_client.do("GET", f"{UCAPI}/permissions/function/{MODEL}") or {}
     held = {(a.get("principal"), p) for a in grants.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}

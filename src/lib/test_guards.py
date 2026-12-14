@@ -818,7 +818,9 @@ def _model_env(live_table=None, row=None, live_model=None, model_row=None):
     man = NS(items=lambda kind: [{"object_id": {"table": "c.s.model_features",
                                                 "registered_model": "c.s.p_risk_model"}[kind], "detail": rows[kind]}]
              if kind in rows else [],
-             record_created=lambda kind, obj, detail=None: recorded.append((kind, obj, detail)))
+             record_created=lambda kind, obj, detail=None: (
+                 recorded.append((kind, obj, detail)),
+                 rows.__setitem__(kind, json.dumps({**(detail or {}), "confirmed_absent_before": True}))))
     env = {"w": NS(api_client=NS(do=do)), "man": man, "spark": NS(sql=lambda q, **k: sqls.append(" ".join(q.split()))),
            "reuse_decision": C.reuse_decision, "is_not_found": C.is_not_found, "json": json,
            "uc_object_id": lambda w, kind, obj: live_table() if callable(live_table) else live_table,
@@ -970,3 +972,113 @@ def test_g_model_section_grants_and_endpoint_changes_are_inventoried_with_their_
         for tok in MODEL_SITES[hits[0]][1]:
             assert tok in window, f"17_genai_setup.py:{n}: proof {tok!r} not checked before it"
     assert used == set(MODEL_SITES), set(MODEL_SITES) - used
+
+
+class _Pdf:
+    """The feature frame the model functions read: pdf['id'] and pdf[['x1', 'x2']]."""
+    def __getitem__(self, k):
+        return [1, 2, 3] if k == "id" else "X"
+
+
+def _lab_model_run(ids, model_row, alias=True, versions=(), lab_only=True):
+    """Run 17_genai_setup's lab_model with fakes. ids: the live model IDs returned by successive GETs (None = 404)."""
+    import sys as _sys
+    import checks as C
+    from test_runner import NotFound
+    seq = iter(ids)
+    env, sqls, recorded, calls = _model_env(model_row=model_row)
+    inits = []
+
+    def do(method, path, **kw):
+        calls.append((method, path))
+        if method == "GET" and path.endswith("/models/c.s.p_risk_model"):
+            v = next(seq)
+            if v is None:
+                raise NotFound(path)
+            return {"id": v}
+        if method == "GET" and "/permissions/function/" in path:
+            return {"privilege_assignments": [{"principal": "g_c", "privileges": ["EXECUTE"]}]}
+        return {}
+
+    def by_alias(m, a):
+        if not alias:
+            raise NotFound("alias champion not found")
+        return NS(version="1")
+    client = NS(get_model_version_by_alias=by_alias, get_model_version=lambda m, v: NS(source="models:/m-x"))
+    fake = NS(set_tracking_uri=lambda *a: None, set_registry_uri=lambda *a: None, MlflowClient=lambda: client,
+              pyfunc=NS(load_model=lambda uri: NS(predict=lambda X: [1, 0, 1])))
+    env["w"] = NS(api_client=NS(do=do), model_versions=NS(list=lambda m: list(versions)))
+    env["spark"] = NS(sql=lambda q_, **k: sqls.append(" ".join(q_.split())),
+                      table=lambda t: NS(orderBy=lambda c: NS(toPandas=_Pdf)))
+    env["plain_values"] = C.plain_values
+    env["init_model"] = lambda client_, live: inits.append(live) or "1"
+    env["lab_versions_only"] = lambda client_, vs: lab_only
+    old = _sys.modules.get("mlflow")
+    _sys.modules["mlflow"] = fake
+    try:
+        out = env["lab_model"]()
+    finally:
+        if old is None:
+            _sys.modules.pop("mlflow", None)
+        else:
+            _sys.modules["mlflow"] = old
+    return out, env, sqls, recorded, inits
+
+
+def test_g_lab_model_rechecks_the_live_id_immediately_before_the_grant():
+    proof = json.dumps({"confirmed_absent_before": True, "uc_id": "m-1"})
+    # the reviewer's reproduction: m-1 at the decision, replaced by m-2 during the registry reads and loading
+    out, env, sqls, _, _ = _lab_model_run(["m-1", "m-1", "m-2"], proof)
+    assert out.startswith("skip: manual review") and "m-2" in out and not sqls, out
+    assert "model_expected" not in env["status"]
+    # the same on the create path: created and recorded as m-1, replaced by m-2 before the grant
+    out, env, sqls, recorded, inits = _lab_model_run([None, "m-1", "m-2"], None)
+    assert recorded == [("registered_model", "c.s.p_risk_model", {"uc_id": "m-1"})] and inits == ["m-1"]
+    assert out.startswith("skip: manual review") and "m-2" in out and not sqls, out
+    out, env, sqls, recorded, inits = _lab_model_run([None, "m-1", "m-1"], None)        # unchanged: granted
+    assert out == "c.s.p_risk_model" and len(sqls) == 1 and inits == ["m-1"]
+    # unchanged: granted, exactly once, as the last change
+    out, env, sqls, _, _ = _lab_model_run(["m-1", "m-1", "m-1"], proof)
+    assert out == "c.s.p_risk_model" and sqls == ["GRANT EXECUTE ON FUNCTION `c`.`s`.`p_risk_model` TO `g_c`"]
+    # source: the recheck is the statement right before the GRANT
+    src = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read()
+    body = src[src.index("def lab_model():"):src.index('if step("model_features", model_features)')]
+    before = body[:body.index('spark.sql(f"GRANT EXECUTE ON FUNCTION')].rstrip().splitlines()[-4:]
+    assert 'act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))' in before[0]
+    assert before[1].strip() == 'if act != "reuse":'
+
+
+def test_g_lab_model_resumes_an_owned_model_left_without_its_alias():
+    proof = json.dumps({"confirmed_absent_before": True, "uc_id": "m-1"})
+    # the lab's model (same ID), no champion alias, no or only lab versions: version + alias added, then granted
+    out, env, sqls, recorded, inits = _lab_model_run(["m-1", "m-1", "m-1"], proof, alias=False)
+    assert out == "c.s.p_risk_model" and inits == ["m-1"] and not recorded and len(sqls) == 1
+    # a version the lab didn't log: nothing added, nothing granted
+    out, env, sqls, recorded, inits = _lab_model_run(["m-1", "m-1"], proof, alias=False, versions=[NS(run_id="r9")],
+                                                     lab_only=False)
+    assert out.startswith("skip: manual review") and not inits and not sqls
+    # a replaced model never gets that far
+    out, _, sqls, _, inits = _lab_model_run(["m-2"], proof, alias=False)
+    assert out.startswith("skip: manual review") and not inits and not sqls
+
+
+def test_g_lab_versions_only_traces_every_version_to_the_lab_experiment():
+    import sys as _sys
+    old = _sys.modules.get("mlflow")
+    exp = {"v": NS(experiment_id="e1")}
+    _sys.modules["mlflow"] = NS(get_experiment_by_name=lambda path: exp["v"])
+    try:
+        env = {"w": NS(current_user=NS(me=lambda: NS(user_name="u"))), "N": {"experiment": "p_traces"}}
+        fn = _notebook_function("17_genai_setup.py", "lab_versions_only", env)
+        runs = {"r1": "e1", "r2": "e9"}
+        client = NS(get_run=lambda r: NS(info=NS(experiment_id=runs[r])))
+        assert fn(client, []) and fn(client, [NS(run_id="r1")])
+        assert not fn(client, [NS(run_id="r1"), NS(run_id="r2")])        # one from another experiment
+        assert not fn(client, [NS(run_id=None)]) and not fn(client, [NS(run_id="gone")])   # untraceable
+        exp["v"] = None
+        assert fn(client, []) and not fn(client, [NS(run_id="r1")])       # no lab experiment: only an empty model
+    finally:
+        if old is None:
+            _sys.modules.pop("mlflow", None)
+        else:
+            _sys.modules["mlflow"] = old
