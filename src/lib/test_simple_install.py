@@ -1377,13 +1377,19 @@ def test_si_genie_mcp_tool_test_is_manual_and_never_automated():
     import yaml
     cat = yaml.safe_load(open(os.path.join(REPO, "expectations", "controls.yml")))
     a8 = cat["A-08"]
-    assert a8["layer"] == 4 and "MANUAL" in a8["title"] and set(a8["expected"]) == {"clinician", "pii_reader", "outsider"}
-    assert "40" in a8["expected"]["clinician"] and "EXECUTE" in a8["expected"]["pii_reader"]
+    assert a8["layer"] == 4 and "MANUAL" in a8["title"] and "_tools.<prefix>_a08_mcp" in a8["title"]
+    assert set(a8["expected"]) == {"clinician", "pii_reader", "outsider"}
+    assert "A-08 MCP and EXECUTE" in a8["expected"]["pii_reader"] and "inconclusive" in a8["expected"]["pii_reader"]
+    assert "CAN RUN" in a8["expected"]["outsider"] and "inconclusive" in a8["expected"]["outsider"]
     src = open(os.path.join(REPO, "src", "notebooks", "30_persona_probe.py")).read()
-    calls = [ln for ln in src.splitlines() if '"A-08"' in ln]
-    assert calls == ['rec.record("A-08", "MANUAL", "MCP tool in Agent mode: attach the tool and ask as a signed-in test '
-                     'user (docs/runbook.md, "']                             # one MANUAL record, never a verdict
-    assert "4.4 A-08" in open(os.path.join(REPO, "docs", "runbook.md")).read()
+    assert [ln for ln in src.splitlines() if '"A-08"' in ln] == [
+        'rec.record("A-08", "MANUAL", f"MCP tool in Agent mode: register the A-08 MCP {A08_MCP}, grant EXECUTE to '
+        'clinicians "']                                                       # one MANUAL record, never a verdict
+    assert 'A08_MCP = f"{C}.{S}_tools.{dbutils.widgets.get(\'resource_prefix\')}_a08_mcp"' in src
+    assert '"mcp_service": A08_MCP' in src
+    rb = open(os.path.join(REPO, "docs", "runbook.md")).read()
+    for step in ("4.4 A-08", "**+ MCP**", "**EXECUTE**", "**Sources** > **Add**", "**Delete**", "| A-08 ", "inconclusive"):
+        assert step in rb, step
     for nb in ("16_genie_agent.py", "17_genai_setup.py", "99_teardown.py"):   # nothing attached or removed by the lab
         assert "A-08" not in open(os.path.join(REPO, "src", "notebooks", nb)).read()
 

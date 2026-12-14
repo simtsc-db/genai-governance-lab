@@ -23,8 +23,8 @@ Agent mode enables multi-step analysis and can use attached tools, in contrast t
 A-05 is a MANUAL UI test. In a test workspace where Agent mode is available, a signed-in test
 user repeats the data access checks and records the results. Where Agent mode is off or
 unavailable, the manual evidence records that state and the reason if shown. A-01 through A-04
-use Chat and do not test Agent mode. A-08 (MANUAL) checks that an MCP tool attached to the agent runs only
-for a user with `EXECUTE` on it; service principals can't use MCP tools in a Genie Agent, so a test user runs it.
+use Chat and do not test Agent mode. A-08 (MANUAL) checks that a registered MCP service attached to the agent runs
+only for a user with `EXECUTE` on it; service principals can't use MCP tools in a Genie Agent, so a test user runs it.
 [Genie Agent mode](https://docs.databricks.com/aws/en/genie-agents/concepts#agent-mode) ·
 [Partner-powered AI](https://docs.databricks.com/aws/en/databricks-ai/partner-powered)
 
