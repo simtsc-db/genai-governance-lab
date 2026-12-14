@@ -10,29 +10,42 @@ BASE = {"version": 2, "data_sources": {"tables": [{"identifier": "cat.lab.visits
         "config": {"instructions": ["preserve me"]}}
 
 
+def content_etag(state):
+    return "h" + json.dumps(state, sort_keys=True)
+
+
 class Api:
+    """Live behaviour: the etag is a content hash of the definition and only the builder GET
+    (include_serialized_space, CAN EDIT) returns it; the plain GET returns update_time, which every save bumps."""
     def __init__(self, error=None, execute=False):
         self.state = copy.deepcopy(BASE)
         self.error, self.execute = error, execute
-        self.etag, self.writes, self.events = 1, [], []
+        self.saves, self.writes, self.events = 1, [], []
         self.client = NS(api_client=NS(do=self.do))
+
+    @property
+    def etag(self):
+        return content_etag(self.state)
 
     def do(self, method, path, **kwargs):
         if "effective-permissions" in path:
             return {"privilege_assignments": [{"privileges": [{"privilege": "EXECUTE"}]}] if self.execute else []}
         if method == "GET":
-            return {"serialized_space": json.dumps(self.state), "etag": str(self.etag)}
+            plain = {"space_id": "a1b2", "title": "t", "update_time": f"2026-01-01T00:00:{self.saves:02d}Z"}
+            if not kwargs.get("query", {}).get("include_serialized_space"):
+                return plain
+            return {**plain, "serialized_space": json.dumps(self.state), "etag": self.etag}
         body = kwargs["body"]
         assert path == GENIE + "/a1b2" and method == "PATCH"
-        assert body["etag"] == str(self.etag), "must use fresh etag, including restore"
+        assert body["etag"] == self.etag, "must use a current etag, including restore"
         self.writes.append(copy.deepcopy(body))
         if self.error:
             raise ValueError(self.error)
         self.state = json.loads(body["serialized_space"])
-        self.etag += 1
+        self.saves += 1
 
     def probe(self, persona):
-        fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": "1"}
+        fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": content_etag(BASE)}
         return probe_attach(self.client, persona, "persona-app", fixture, lambda *e: self.events.append(e))
 
 
@@ -194,35 +207,61 @@ def test_attach_error_readback_still_attempts_restore():
     assert status == "FAIL" and ev["restore_success"] and api.state == BASE
 
 
-def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
+def test_outsider_attempts_patch_with_facilitator_baseline_and_builder_etag():
+    """The outsider can't read an etag; it PATCHes with the facilitator's content-hash etag from setup and
+    compares the plain GET (update_time) before and after."""
     for message, change, expected in [
             ("User does not have CAN EDIT on space a1b2", False, "PASS"),
             ("User does not have CAN MANAGE on space a1b2", False, "PASS"),
             ("User does not have CAN EDIT on space a1b2", True, "SKIP"),
             ("403 permission denied", False, "SKIP")]:
         api = Api(message)
-        api.etag = 8  # prior personas restored the baseline, but changed its etag
+        api.saves = 8  # prior personas saved and restored the baseline: update_time moved, content etag did not
         original = api.do
         def call(method, path, **kwargs):
             if kwargs.get("query", {}).get("include_serialized_space"):
-                raise AssertionError("outsider denial must use plain GET, not builder GET")
+                raise AssertionError("outsider must use the plain GET, not the builder GET")
             try:
-                result = original(method, path, **kwargs)
+                return original(method, path, **kwargs)
             except ValueError:
                 if change:
-                    api.etag += 1
+                    api.saves += 1
                 raise
-            result.pop("serialized_space", None)
-            return result
         api.client.api_client.do = call
         status, _, evidence = api.probe("outsider")
         assert status == expected, (message, evidence)
-        assert len(api.writes) == 1 and api.writes[0]["etag"] == "8"
-        assert evidence["baseline_etag_matches"] is False
+        assert len(api.writes) == 1 and api.writes[0]["etag"] == content_etag(BASE)
+        assert evidence["facilitator_baseline_etag"] == content_etag(BASE)
+        assert evidence["plain_state"]["update_time"].endswith(":08Z")
         proposed = json.loads(api.writes[0]["serialized_space"])
         assert proposed["config"] == BASE["config"]
         assert proposed["data_sources"]["mcp_connections"][0]["guidance"].startswith("A-09 outsider ")
         assert evidence["refusal_stage"] == "UPDATE"
+
+
+def test_outsider_stale_facilitator_etag_is_skip():
+    api = Api()
+    api.state["config"]["instructions"] = ["changed by someone"]  # content etag no longer matches setup
+    original = api.do
+    def call(method, path, **kwargs):
+        if method == "PATCH" and kwargs["body"]["etag"] != api.etag:
+            api.writes.append(kwargs["body"])
+            raise ValueError("Space configuration has been modified since this export was taken. Re-export the "
+                             "space and merge your changes, or omit the etag to skip conflict detection.")
+        return original(method, path, **kwargs)
+    api.client.api_client.do = call
+    status, observation, ev = api.probe("outsider")
+    assert status == "SKIP" and ev["unchanged"] and len(api.writes) == 1, (status, observation)
+
+
+def test_outsider_plain_get_without_update_time_is_skip():
+    api = Api()
+    original = api.do
+    def call(method, path, **kwargs):
+        result = original(method, path, **kwargs)
+        return {k: v for k, v in result.items() if k != "update_time"} if method == "GET" else result
+    api.client.api_client.do = call
+    assert api.probe("outsider")[0] == "SKIP" and not api.writes
 
 
 def test_outsider_plain_get_refusal_alone_never_passes():
@@ -657,27 +696,25 @@ def test_attach_connection_intent_matches_normalized_full_name():
     assert not gate["failures"] and not gate["manual"]
 
 
-def test_attach_outsider_denied_after_clinician_restore_uses_fresh_etag():
+def test_attach_outsider_denied_after_clinician_restore_uses_content_etag():
     api = Api()
     assert api.probe("clinician")[0] == "PASS" and api.state == BASE
-    fresh_etag = str(api.etag)
-    assert fresh_etag != "1"
+    assert api.saves == 3 and api.etag == content_etag(BASE)  # two saves; the exact restore restores the etag
     previous_writes = len(api.writes)
     api.error = "User does not have CAN EDIT on space a1b2"
     status, _, ev = api.probe("outsider")
-    assert status == "PASS" and ev["unchanged"] and ev["baseline_etag_matches"] is False
-    assert len(api.writes) == previous_writes + 1 and api.writes[-1]["etag"] == fresh_etag
+    assert status == "PASS" and ev["unchanged"] and ev["plain_state"]["update_time"].endswith(":03Z")
+    assert len(api.writes) == previous_writes + 1 and api.writes[-1]["etag"] == content_etag(BASE)
 
 
 def test_attach_outsider_success_after_clinician_restore_is_failure():
     api = Api()
     assert api.probe("clinician")[0] == "PASS" and api.state == BASE
-    fresh_etag = str(api.etag)
     previous_writes = len(api.writes)
     status, observation, ev = api.probe("outsider")
     assert status == "FAIL" and observation == "CAN RUN caller could edit the agent"
-    assert ev["baseline_etag_matches"] is False and ev["update_succeeded"] and ev["restore_success"]
-    assert api.writes[previous_writes]["etag"] == fresh_etag and api.state == BASE
+    assert ev["update_succeeded"] and ev["restore_success"]
+    assert api.writes[previous_writes]["etag"] == content_etag(BASE) and api.state == BASE
 
 
 def test_attach_outsider_markerless_retry_conflict_does_not_restore():
@@ -688,12 +725,12 @@ def test_attach_outsider_markerless_retry_conflict_does_not_restore():
         assert not kwargs.get("query", {}).get("include_serialized_space"), "no builder GET or restore"
         if method == "PATCH":
             attempts.append(kwargs["body"])
-            api.etag += 1
+            api.saves += 1
             raise ValueError("Unknown field guidance")
         return original(method, path, **kwargs)
     api.client.api_client.do = call
     status, observation, ev = api.probe("outsider")
-    assert status == "SKIP" and "etag conflict before markerless retry" in observation
+    assert status == "SKIP" and "agent changed before markerless retry" in observation
     assert len(attempts) == 1 and not api.writes and "restore_error" not in ev
     assert [event[0] for event in api.events] == ["intent"]
 

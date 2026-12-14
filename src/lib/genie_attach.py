@@ -101,12 +101,16 @@ def refusal(error, targets, privileges):
     return kind == "denied" and clause is not None and clause[0] in privileges and not inconclusive
 
 
+PLAIN_FIELDS = ("update_time", "title", "description", "warehouse_id")
+
+
 def outsider_get(w, sid):
-    """CAN RUN can inspect the etag without requesting the builder-only serialized definition."""
+    """CAN RUN reads only the plain GET: no etag (that needs include_serialized_space, i.e. CAN EDIT), but
+    update_time changes on every save, so these fields establish an unchanged state."""
     raw = w.api_client.do("GET", f"{GENIE}/{sid}")
-    if not raw.get("etag"):
-        raise ValueError("outsider GET has no etag; unchanged state cannot be established")
-    return raw["etag"]
+    if not raw.get("update_time"):
+        raise ValueError("outsider GET has no update_time; unchanged state cannot be established")
+    return {k: raw.get(k) for k in PLAIN_FIELDS}
 
 
 def probe_attach(w, persona, principal, fixture, log):
@@ -124,9 +128,12 @@ def probe_attach(w, persona, principal, fixture, log):
                 return "SKIP", "pii_reader effectively has EXECUTE (including group/inherited grants)", ev
         if persona == "outsider":
             baseline = json.loads(fixture["baseline_serialized_space"])
-            ev["facilitator_baseline_etag"] = fixture["baseline_etag"]
-            etag = outsider_get(w, sid)
-            ev["baseline_etag_matches"] = etag == fixture["baseline_etag"]
+            # The etag is a content hash of the definition: after earlier personas' verified exact restores the
+            # facilitator's builder etag is current again; otherwise the server reports a conflict (SKIP).
+            etag = fixture["baseline_etag"]
+            ev["facilitator_baseline_etag"] = etag
+            plain = outsider_get(w, sid)
+            ev["plain_state"] = plain
         else:
             baseline, etag = snapshot(w.api_client.do, sid)
         if baseline.get("data_sources", {}).get("mcp_connections"):
@@ -147,9 +154,9 @@ def probe_attach(w, persona, principal, fixture, log):
             if guidance_rejected(e):
                 ev["guidance_retry"] = True
                 if persona == "outsider":
-                    fresh_etag = outsider_get(w, sid)
-                    if fresh_etag != etag:
-                        return "SKIP", "etag conflict before markerless retry; outsider wrote nothing", ev
+                    fresh_etag = etag
+                    if outsider_get(w, sid) != plain:
+                        return "SKIP", "agent changed before markerless retry; outsider wrote nothing", ev
                 else:
                     current, fresh_etag = snapshot(w.api_client.do, sid)
                     if current != baseline:
@@ -167,10 +174,10 @@ def probe_attach(w, persona, principal, fixture, log):
         if ev["update_succeeded"]:
             log("attached", svc)
         if persona == "outsider" and not ev["update_succeeded"]:
-            ev["unchanged"] = outsider_get(w, sid) == etag
+            ev["unchanged"] = outsider_get(w, sid) == plain
             ev["refusal_stage"] = "UPDATE"
             if ev["unchanged"] and refusal(error, [sid], ["CAN EDIT", "CAN MANAGE"]):
-                return "PASS", "UPDATE refused for CAN EDIT/CAN MANAGE; etag unchanged", ev
+                return "PASS", "UPDATE refused for CAN EDIT/CAN MANAGE; update_time unchanged", ev
             return "SKIP", "outsider UPDATE refusal or unchanged state inconclusive: " + first_line(error), ev
         after, _ = snapshot(w.api_client.do, sid)
         ev["unchanged"] = after == baseline

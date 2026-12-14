@@ -24,7 +24,7 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # proof checks themselves; PRIMITIVE = a low-level helper only the listed functions call (scanned as their callers).
 PRIMITIVE = ()
 CALL_SITES = {
-    "update_attach": ("disposable agent MCP sources", "only MCP list differs; persona GET etag", ("if expected != proposed or not etag:",)),
+    "update_attach": ("disposable agent MCP sources", "only MCP list differs; builder etag (persona GET, or setup content-hash etag for the outsider)", ("if expected != proposed or not etag:",)),
     "restore_attach": ("disposable agent baseline", "fresh GET etag; own marker or exact whole-definition markerless match", ("if not marked and not exact_markerless:",)),
     "create_service": ("disposable MCP service", "exact-name GET 404, proven connection", ("if not is_not_found(e):", 'man.proven("connection", connection)', 'man.add("attach_intent", full')),
     "create_agent": ("disposable agent", "validated inputs; intent before create; server-assigned ID", ("if not warehouse", 'man.add("attach_intent", title')),

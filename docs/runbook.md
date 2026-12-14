@@ -167,17 +167,18 @@ For UI checks, use signed-in test users rather than the automated service princi
    the service; the existing lab grants provide USE CATALOG/SCHEMA. PII readers' effective service grants
    are checked immediately before attempting attachment for the SP, both persona groups and `account users`,
    including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
-   Setup records a table-identifier-only baseline `serialized_space` and its plain-GET etag in the fixture;
+   Setup records a table-identifier-only baseline `serialized_space` and its builder etag in the fixture
+   (only `include_serialized_space`, which needs CAN EDIT, returns an etag; it is a content hash of the definition);
    the persona-readable setup status never includes table descriptions, column context or instructions.
    A clinician PASS requires successful save, exact service readback and baseline restoration with a fresh etag.
    A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
    persisted MCP is FAIL, **attach not enforced at save time**, followed by cleanup. An accepted update that
    strips the MCP is SKIP (**update accepted but MCP attachment not persisted**) for clinician/PII-reader legs.
-   The outsider PATCHes the facilitator baseline plus its own MCP entry using a fresh plain-GET etag;
-   `baseline_etag_matches` records whether it matches setup, without blocking updates after prior personas restore.
+   The outsider (CAN RUN, so no etag of its own) PATCHes the facilitator baseline plus its own MCP entry with
+   the setup etag, which is current again after prior personas' verified exact restores (else a conflict: SKIP).
    A conflict before the markerless retry causes SKIP without restore or cleanup_pending because no write succeeded.
    An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent and unchanged
-   plain-GET etag readback. A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
+   plain-GET readback (`update_time`, title, description, warehouse; every save changes `update_time`). A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
    followed by cleanup of its own entry; inaccessible cleanup is recorded as pending.
    An outsider save in this FAIL case replaces the definition with the identifier-only baseline, so `restore_success` may be false.
    Generic errors, stale etags, preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the

@@ -428,12 +428,12 @@ def attach_fixture():
                     lambda entries: w.permissions.update("genie", sid, access_control_list=[
                         AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
     grant_execute(w, man, service, G_CLIN)
-    baseline, baseline_etag = snapshot(w.api_client.do, sid)
-    plain_etag = outsider_get(w, sid)
-    if baseline_etag != plain_etag:
+    plain = outsider_get(w, sid)  # the outsider's unchanged-state fields must be readable (update_time)
+    baseline, baseline_etag = snapshot(w.api_client.do, sid)  # builder etag: a content hash of the definition
+    if outsider_get(w, sid) != plain:
         raise ValueError("agent changed while recording facilitator baseline")
     return json.dumps({"space_id": sid, "service": service, "pii_groups": [G_PII, G_ALL],
-                       "baseline_serialized_space": json.dumps(table_baseline(baseline)), "baseline_etag": plain_etag})
+                       "baseline_serialized_space": json.dumps(table_baseline(baseline)), "baseline_etag": baseline_etag})
 
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 
