@@ -107,7 +107,8 @@ RUN_COUNTS = """, rc_expected AS (
 LAYER = ("CASE layer WHEN 1 THEN '1 Platform' WHEN 2 THEN '2 Data' WHEN 3 THEN '3 Models & Gateway' "
          "WHEN 4 THEN '4 Genie' WHEN 5 THEN '5 Agents, MCP & Search' WHEN 6 THEN '6 Cost' WHEN 7 THEN '7 Audit' "
          "ELSE 'other' END")
-FEATURE = ("CASE WHEN test_id IN ('D-06','D-07') THEN 'AI Functions' ELSE CASE left(test_id, 1) "
+FEATURE = ("CASE WHEN test_id IN ('D-06','D-07') THEN 'AI Functions' "
+           "WHEN test_id IN ('B-13','B-14','B-15','B-16','B-17','B-18') THEN 'ML models' ELSE CASE left(test_id, 1) "
            "WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' "
            "WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' "
            "WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' "

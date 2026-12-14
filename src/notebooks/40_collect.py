@@ -57,7 +57,10 @@ for p in PERSONAS + ("facilitator",):
         for r in latest:
             if r.state in ("deleted_verified", "create_failed"):
                 continue      # verified gone, or never created
-            if r.name != expected_probe_name(r.kind, p, r.rid, TOOLS, r.test_id, N["probe_endpoint"]):
+            if r.kind == "model-versions" and r.name == f"{C}.{S}.{N['model']}/versions/new":
+                # B-14: a version left on the lab's own model goes with that model (teardown deletes it, all versions)
+                print("probe model version pending: removed with the lab model", r.name); continue
+            if r.name != expected_probe_name(r.kind, p, r.rid, TOOLS, r.test_id, N["probe_endpoint"], f"{C}.{S}"):
                 rejected += 1; print("REJECTED probe record (not this persona's per-run name):", p, r.kind, r.name)
                 continue
             man.add("probe_object", f"{r.kind}|{r.name}", {"source": f"probe_log_{p}", "state": r.state, "run_id": r.run_id})

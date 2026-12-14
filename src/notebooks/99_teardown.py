@@ -4,8 +4,8 @@
 # MAGIC Deletes **only what the lab recorded in `lab_manifest`**: the Genie Agent, vector index, experiment,
 # MAGIC connections it proved it created, functions, policies, tables, a governed tag the lab created, the `USE CATALOG` and
 # MAGIC `USE CONNECTION` grants it added, and the ACL entries it added to existing endpoints (only those entries; the
-# MAGIC rest of each ACL is kept as it is now). Probe objects from B-01 … B-05 and B-04b are deleted by their recorded,
-# MAGIC pattern-checked names.
+# MAGIC rest of each ACL is kept as it is now), the lab's registered model (with its versions) and its optional serving
+# MAGIC endpoint. Probe objects from B-01 … B-05, B-04b, B-13 and B-17 are deleted by their recorded, pattern-checked names.
 # MAGIC
 # MAGIC * `dry_run=true` (default; `uninstall-plan`) lists what would be deleted and changes nothing.
 # MAGIC * If any deletion fails the task **fails**, so uninstall stops before it removes anything else.
@@ -170,6 +170,27 @@ for it in by.get("vs_index", []):
     if why:
         manual.append(f"vector search index {it['object_id']}: {why}; not deleted"); continue
     step(f"delete vector search index {it['object_id']}", lambda i=it["object_id"]: w.vector_search_indexes.delete_index(i))
+def model_endpoint_owned(it):
+    """None if the serving endpoint may be deleted: a creation-proof row and the live endpoint (immutable ID) still the
+    one the setup created."""
+    d = json.loads(it.get("detail") or "{}")
+    if not has_proof(it.get("detail")) or not d.get("endpoint_id"):
+        return "recorded without creation proof"
+    try:
+        live = w.serving_endpoints.get(it["object_id"])
+    except Exception as e:  # noqa: BLE001
+        return "gone" if is_not_found(e) else f"couldn't read it ({first_line(e, 100)})"
+    if getattr(live, "id", None) != d["endpoint_id"]:
+        return f"replaced since the lab created it (ID {d['endpoint_id']}, now {getattr(live, 'id', None)})"
+    return None
+
+for it in by.get("serving_endpoint", []):           # before the model it serves
+    why = model_endpoint_owned(it)
+    if why == "gone":
+        continue
+    if why:
+        manual.append(f"serving endpoint {it['object_id']}: {why}; not deleted"); continue
+    step(f"delete serving endpoint {it['object_id']}", lambda n=name(it["object_id"]): w.serving_endpoints.delete(n))
 for it in by.get("experiment", []):
     why = experiment_owned(it)
     if why == "gone":
@@ -186,6 +207,7 @@ for it in by.get("experiment", []):
 
 # COMMAND ----------
 PROBE_RE = re.compile(rf"^({re.escape(TOOLS)}\.probe_(clinician|pii_reader|outsider|facilitator)_[0-9a-f]{{8}}_(ms|provider|conn|mcp|mcpb)"
+                      rf"|{re.escape(C)}\.{re.escape(S)}\.probe_(clinician|pii_reader|outsider|facilitator)_[0-9a-f]{{8}}_(model|msl)"
                       rf"|{re.escape(PROBE_EP)}-(clinician|pii-reader|outsider|facilitator)-[0-9a-f]{{8}})$")
 probes = set()
 for it in by.get("probe_object", []):
@@ -276,6 +298,8 @@ for it in by.get("connection_grant", []):
         continue
     owned_conn_grants.add((conn, who, priv))
     def revoke_conn_grant(c=conn, g=principal(who), pv=priv):
+        if not conn_exists(c):          # a resumed teardown: the grant went with the connection (structured 404)
+            return
         api("PATCH", f"{UC}/permissions/connection/{c}", body={"changes": [{"principal": g, "remove": [pv]}]})
         if (g, pv) in conn_privs(c):
             raise RuntimeError(f"{pv} for {g} still granted on {c} after REVOKE")
@@ -419,6 +443,13 @@ for it in by.get("policy", []):
 for it in by.get("function", []):
     c, s, f = it["object_id"].split(".")
     drop_owned("function", it, lambda c=c, s=s, f=f: spark.sql(f"DROP FUNCTION {q(c)}.{q(s)}.{q(f)}"))
+for it in by.get("registered_model", []):
+    # UC refuses to delete a model that still has versions: its versions first, then the model, all only while the
+    # model's live UC ID is the recorded one (drop_owned)
+    [name(x) for x in it["object_id"].split(".")]
+    drop_owned("registered_model", it, lambda m=it["object_id"]: (
+        [w.model_versions.delete(m, int(v.version)) for v in list(w.model_versions.list(m))],
+        w.registered_models.delete(m)))
 if dbutils.widgets.get("delete_governed_tag") == "true":
     for it in by.get("governed_tag", []):
         if not has_proof(it.get("detail")):      # adopted (lab_setup_status) or an older setup: never deleted

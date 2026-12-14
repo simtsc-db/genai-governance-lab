@@ -532,14 +532,15 @@ def error_kind(exc) -> str:
 
 
 _PRIVS = ("USE CATALOG", "USE SCHEMA", "USE CONNECTION", "SELECT", "MODIFY", "EXECUTE", "CREATE SERVICE",
-          "CREATE CONNECTION", "CREATE TABLE", "CREATE FUNCTION", "CREATE SCHEMA", "MANAGE", "ALL PRIVILEGES",
+          "CREATE MODEL", "CREATE MODEL VERSION", "CREATE CONNECTION", "CREATE TABLE", "CREATE FUNCTION", "CREATE SCHEMA", "MANAGE", "ALL PRIVILEGES",
           "CAN RUN", "CAN QUERY", "CAN USE", "CAN READ", "CAN VIEW", "CAN MANAGE")
 _PRIV_ALT = "|".join(p.replace(" ", r"[ _]") for p in sorted(_PRIVS, key=len, reverse=True))
 _NAME = r"[`'\"\[]?([A-Za-z0-9_`.-]*[A-Za-z0-9_`])[`'\"\]]?"
 # Denial clauses that name BOTH what is missing and on which securable. Each yields (privilege or None, name).
 _CLAUSES = [
     # "Principal 'x' does not have CREATE SERVICE on Schema 'a.b'", "User does not have SELECT on Table `a`.`b`.`c`"
-    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:\w+ )?{_NAME}(?=[\s.,;:)]|$)", re.I),
+    # models (seen live): "... does not have EXECUTE on Routine or Model 'a.b.m'"; also "on Registered Model 'a.b.m'"
+    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:(?:registered |routine or )?\w+ )?{_NAME}(?=[\s.,;:)]|$)", re.I),
     # Genie: "Unable to get space [<space id>]. Caused by User ... does not have read permission"
     re.compile(rf"unable to get space \[(?P<name>[0-9a-f]+)\]", re.I),
     # UC securable hidden: "'a.b.lab_chat' does not exist.", "Function 'a.b.f' not found"
@@ -712,17 +713,20 @@ def attempt(fn) -> tuple:
 PROBE_LOG_DDL = """CREATE TABLE IF NOT EXISTS {table} (
     run_id STRING, rid STRING, test_id STRING, kind STRING, name STRING, state STRING, detail STRING, ts TIMESTAMP)"""
 PROBE_KINDS = {"model-services": "ms", "model-provider-services": "provider", "connections": "conn",
-               "mcp-services": "mcp", "serving-endpoints": None}
+               "mcp-services": "mcp", "serving-endpoints": None, "models": "model"}
 
 
 # Tests that probe a kind another test already uses get their own suffix (B-04b: second MCP service per run).
-PROBE_TEST_SUFFIX = {("B-04b", "mcp-services"): "mcpb"}
+PROBE_TEST_SUFFIX = {("B-04b", "mcp-services"): "mcpb", ("B-17", "model-services"): "msl"}
+# Probes in the lab schema itself (where nobody holds CREATE MODEL or CREATE SERVICE), not in the tools schema.
+LAB_SCHEMA_PROBES = {("B-13", "models"), ("B-17", "model-services")}
 
 
 def expected_probe_name(kind: str, persona: str, rid: str, tools_schema: str, test_id: str | None = None,
-                        probe_prefix: str = "glab-probe") -> str | None:
+                        probe_prefix: str = "glab-probe", lab_schema: str | None = None) -> str | None:
     """The only name a persona's probe of `kind` (for `test_id`) may have in run `rid` (None if the inputs are invalid).
-    probe_prefix: lab_names(resource_prefix)['probe_endpoint'] (serving endpoints are workspace-wide)."""
+    probe_prefix: lab_names(resource_prefix)['probe_endpoint'] (serving endpoints are workspace-wide).
+    lab_schema: '<catalog>.<schema>' for the probes of LAB_SCHEMA_PROBES (None: those have no valid name)."""
     if kind not in PROBE_KINDS or persona not in PERSONAS + ("facilitator",) or not re.fullmatch(r"[0-9a-f]{8}", rid or ""):
         return None
     if kind == "serving-endpoints":
@@ -730,6 +734,10 @@ def expected_probe_name(kind: str, persona: str, rid: str, tools_schema: str, te
             return None
         return f"{probe_prefix}-{persona.replace('_', '-')}-{rid}"
     suffix = PROBE_TEST_SUFFIX.get((test_id, kind), PROBE_KINDS[kind])
+    if (test_id, kind) in LAB_SCHEMA_PROBES:
+        return f"{lab_schema}.probe_{persona}_{rid}_{suffix}" if lab_schema else None
+    if kind == "models":
+        return None                                  # a probe model is only ever created in the lab schema (B-13)
     return f"{tools_schema}.probe_{persona}_{rid}_{suffix}"
 
 
@@ -757,7 +765,8 @@ def prefix_ok(value: str, what: str = "resource_prefix") -> str:
 def lab_names(prefix: str = DEFAULT_PREFIX) -> dict:
     """Every configurable lab object name for one resource_prefix. prefix 'lab' = the historical names."""
     p = prefix_ok(prefix)
-    n = {"chat": f"{p}_chat", "chat_inference_prefix": f"{p}_chat", "mcp_conn": f"{p}_mcp_conn",
+    n = {"chat": f"{p}_chat", "chat_inference_prefix": f"{p}_chat", "model": f"{p}_risk_model",
+         "model_endpoint": f"{p}-risk-model", "mcp_conn": f"{p}_mcp_conn",
          "mcp_conn_builders": f"{p}_mcp_conn_builders", "abac_policy": f"{p}_mask_tagged_pii",
          "sg_policy": f"{p}_mask_sg_identifiers",
          "jobs": {k: p + k[len("lab"):] for k in JOB_KEYS}}
@@ -1078,12 +1087,12 @@ def genie_space_owned(detail, title: str | None, description: str | None) -> boo
     return is_lab_genie_space(title, description, d.get("created_title"))
 
 
-UC_ID_KINDS = ("table", "function", "policy")         # manifest kinds dropped only on an exact live UC ID match
+UC_ID_KINDS = ("table", "function", "policy", "registered_model")         # manifest kinds dropped only on an exact live UC ID match
 
 
 def uc_object_id(w, kind: str, object_id: str) -> str | None:
-    """The live, immutable Unity Catalog ID of a lab object: a table's table_id, a function's function_id, an ABAC
-    policy's id (object_id '<catalog>.<schema>:<policy>'). None only for a structured not-found; anything else raises
+    """The live, immutable Unity Catalog ID of a lab object: a table's table_id, a function's function_id, a registered
+    model's id, an ABAC policy's id (object_id '<catalog>.<schema>:<policy>'). None only for a structured not-found; anything else raises
     (state can't be proven)."""
     try:
         if kind == "table":
@@ -1093,6 +1102,8 @@ def uc_object_id(w, kind: str, object_id: str) -> str | None:
         elif kind == "policy":
             sch, _, pol = str(object_id).partition(":")
             v = w.policies.get_policy("SCHEMA", sch, pol).id
+        elif kind == "registered_model":       # the REST response carries the model's id (the SDK type doesn't)
+            v = (w.api_client.do("GET", f"/api/2.1/unity-catalog/models/{object_id}") or {}).get("id")
         else:
             raise ValueError(f"no Unity Catalog ID for manifest kind {kind!r}")
     except Exception as e:  # noqa: BLE001
@@ -1124,6 +1135,56 @@ def uc_drop_decision(detail, live_id: str | None) -> tuple:
     if str(live_id) != str(rec):
         return "manual", f"replaced since the lab recorded it (ID {rec}, now {live_id}): not dropped, manual review"
     return "drop", f"Unity Catalog ID {live_id} matches the manifest"
+
+
+def reuse_decision(detail, live_id, id_key: str = "uc_id") -> tuple:
+    """Pure: ('create' | 'reuse' | 'manual', why) before the setup creates, grants on or changes a lab object it may
+    have created in an earlier run (B-13 … B-18: the feature table, the registered model, the serving endpoint).
+    detail   the object's manifest row detail (None: no row); live_id its live immutable ID (None: structured 404)
+    create   absent: create it with a plain create (which fails if the name appears meanwhile), record its ID then
+    reuse    the lab's creation proof AND the recorded ID equal to the live one
+    manual   anything else (no row, adopted, no ID recorded, replaced since): no grant, no change, manual review"""
+    if live_id is None:
+        return "create", "absent (structured not-found)"
+    if detail is None:
+        return "manual", "exists, but the lab has no record of creating it"
+    if not has_proof(detail):
+        return "manual", "recorded without creation proof"
+    rec = manifest_detail(detail).get(id_key)
+    if not rec:
+        return "manual", f"recorded without its {id_key}"
+    if str(rec) != str(live_id):
+        return "manual", f"replaced since the lab created it ({id_key} {rec}, now {live_id})"
+    return "reuse", f"{id_key} {live_id} matches the manifest"
+
+
+def plain_values(values) -> list:
+    """Model output as plain Python values (ndarray / Series .tolist(); lists as they are), never coerced."""
+    return list(values.tolist() if hasattr(values, "tolist") else values)
+
+
+def prediction_verdict(expected, ids, predictions) -> tuple:
+    """Pure: ('allowed' | 'mismatch' | 'missing', why) for B-15 / B-18. expected: the setup's record
+    {"ids": [...], "predictions": [...]} (JSON-decoded), or None / {} when setup recorded none (-> missing: SKIP).
+    ids / predictions: the scored row IDs and what the model returned, as plain values (plain_values). Exact, with a
+    tolerance of 0: the same row IDs in the same order, the same length, and every value equal with the same JSON type
+    (1, 1.0 and True are three different answers). Anything else is a mismatch (FAIL)."""
+    exp = expected if isinstance(expected, dict) else {}
+    want_ids, want = exp.get("ids"), exp.get("predictions")
+    if not isinstance(want, list) or not want or not isinstance(want_ids, list) or len(want_ids) != len(want):
+        return "missing", "setup recorded no expected predictions"
+    try:
+        got_ids, got = json.loads(json.dumps(list(ids))), json.loads(json.dumps(list(predictions)))
+    except (TypeError, ValueError) as e:
+        return "mismatch", f"predictions aren't plain numeric values ({e})"
+    if got_ids != want_ids:
+        return "mismatch", "scored rows differ from the rows setup recorded"
+    if len(got) != len(want):
+        return "mismatch", f"{len(got)} predictions for {len(want)} rows"
+    bad = [i for i, a, b in zip(want_ids, got, want) if type(a) is not type(b) or a != b]
+    if bad:
+        return "mismatch", f"{len(bad)} of {len(want)} predictions differ (rows {bad[:5]})"
+    return "allowed", f"{len(want)} of {len(want)} predictions exactly as recorded"
 
 
 MANIFEST_DDL = """CREATE TABLE IF NOT EXISTS {table} (
