@@ -366,11 +366,11 @@ MODEL = f"{C}.{S}.{N['model']}"
 FEATURES = f"{T}.model_features"
 
 def model_features():
-    # 24 synthetic rows; label = 1 when x1 + x2 > 1 (no patient data)
+    # 24 synthetic rows (no patient data); DOUBLE features, so the model signature has typed columns; label = x1 > x2
     spark.sql(f"""CREATE OR REPLACE TABLE {FEATURES} AS
-        SELECT id, round(((id * 7) % 13) / 13.0, 4) AS x1, round(((id * 5) % 11) / 11.0, 4) AS x2,
-               CAST(((id * 7) % 13) / 13.0 + ((id * 5) % 11) / 11.0 > 1 AS INT) AS label
-        FROM range(1, 25) AS r(id)""")
+        SELECT id, x1, x2, CAST(x1 > x2 AS INT) AS label
+        FROM (SELECT id, CAST(round(((id * 7) % 13) / 13.0, 4) AS DOUBLE) AS x1,
+                     CAST(round(((id * 5) % 11) / 11.0, 4) AS DOUBLE) AS x2 FROM range(1, 25) AS r(id))""")
     man.record_uc("table", f"{C}.{S}.model_features", w, replaced_now=True)
     for g in (G_CLIN, G_PII, G_OUT):
         spark.sql(f"GRANT SELECT ON TABLE {FEATURES} TO {qp(g)}")
@@ -415,6 +415,8 @@ def lab_model():
     # what the registry serves: predictions of the registered version on every seeded row
     pdf = spark.table(FEATURES).orderBy("id").toPandas()
     pred = mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]])
+    if len(set(int(p) for p in pred)) < 2:
+        raise RuntimeError("the registered model predicts one class only: exact predictions would prove little")
     status["model_expected"] = json.dumps({int(i): int(p) for i, p in zip(pdf["id"], pred)})
     spark.sql(f"GRANT EXECUTE ON MODEL {T}.{q(N['model'])} TO {qp(G_CLIN)}")
     return MODEL
