@@ -1604,17 +1604,31 @@ def dep_mode_demo(cp: dict) -> bool:
 
 
 def epoch_ms(v) -> int | None:
-    """Epoch milliseconds from an epoch-ms number or a zoned ISO 8601 / RFC 3339 timestamp; None if unreadable."""
+    """Epoch milliseconds from an epoch-ms number or a zoned ISO 8601 / RFC 3339 timestamp; None if unreadable
+    (malformed, out of range, no zone): never an exception."""
     if v is None or isinstance(v, bool):
         return None
-    if isinstance(v, (int, float)) or str(v).strip().isdigit():
-        return int(v)
-    m = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", str(v).strip())
-    if not m:
-        return None                               # no zone (ambiguous) or not a timestamp
-    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
-    d = _dt.datetime.fromisoformat(f"{m.group(1)}.{(m.group(2) or '0')[:6].ljust(6, '0')}{zone}")
-    return int(d.timestamp() * 1000)
+    try:
+        if isinstance(v, (int, float)) or str(v).strip().isdigit():
+            return int(v)
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", str(v).strip())
+        if not m:
+            return None                           # no zone (ambiguous) or not a timestamp
+        zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+        d = _dt.datetime.fromisoformat(f"{m.group(1)}.{(m.group(2) or '0')[:6].ljust(6, '0')}{zone}")
+        return int(d.timestamp() * 1000)
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def uc_name(n) -> str:
+    """A Unity Catalog name for comparison: backticks stripped, lower-case (UC names are case-insensitive)."""
+    return str(n or "").replace("`", "").strip().lower()
+
+
+def same_principal(a, b) -> bool:
+    """Two principal names (user name, group, service principal application ID): equal ignoring case; empty never."""
+    return bool(a) and bool(b) and str(a).strip().casefold() == str(b).strip().casefold()
 
 
 def inference_ownership_decision(table: str, sealed_service: str, sealed_schema: str, deployer: str | None,
@@ -1622,38 +1636,59 @@ def inference_ownership_decision(table: str, sealed_service: str, sealed_schema:
     """Pure: ('drop', proof) if the model service's inference table provably belongs to the lab's service although no
     table ID was recorded (the platform creates it when Deploy creates the service, before the first run), else
     ('manual', why). service: the live model service (GET), info: the live Unity Catalog table info, both read right
-    before the drop. ALL must hold: (a) the live service ID equals the sealed one; (b) the table is exactly the one
+    before the decision. ALL must hold: (a) the live service ID equals the sealed one; (b) the table is exactly the one
     the service's own inference-table configuration names; (c) it is in the sealed lab schema; (d) its owner is the
     deployer (who created the sealed generation record); (e) it was created no earlier than the service (its
-    create_time; only if the service exposes none, the generation start). Anything missing or different: 'manual'."""
+    create_time; only if the service has NO create_time, the generation start; present but unreadable: manual).
+    Names compare per UC rules (no backticks, case-insensitive), owners case-insensitively. Anything missing or
+    different: 'manual'; never an exception. The drop itself rechecks the table (inference_drop_recheck)."""
     svc = service or {}
     live_id = str(svc.get("full_name") or "") or str(svc.get("name") or "").removeprefix("model-services/")
-    if not sealed_service or live_id != str(sealed_service):
+    if not sealed_service or uc_name(live_id) != uc_name(sealed_service):
         return "manual", f"the live model service {live_id or '(no ID)'} is not the sealed {sealed_service}"
     conf = (svc.get("config") or {}).get("inference_table") or {}
     configured = str(conf.get("table") or "").removeprefix("tables/")
-    if conf.get("is_deleted") or configured != table:
+    if conf.get("is_deleted") or uc_name(configured) != uc_name(table):
         return "manual", f"the service's inference-table configuration names {configured or 'no table'}, not {table}"
     live_full = str(getattr(info, "full_name", None) or table)
-    in_schema = ".".join(str(getattr(info, k, None) or "") for k in ("catalog_name", "schema_name"))
-    if live_full != table or not getattr(info, "table_id", None):
+    in_schema = ".".join(uc_name(getattr(info, k, None)) for k in ("catalog_name", "schema_name"))
+    if uc_name(live_full) != uc_name(table) or not getattr(info, "table_id", None):
         return "manual", f"the live table is {live_full} (table ID {getattr(info, 'table_id', None)}), not {table}"
-    if table.rsplit(".", 1)[0] != sealed_schema or in_schema not in (".", sealed_schema):
+    if uc_name(table).rsplit(".", 1)[0] != uc_name(sealed_schema) or in_schema not in (".", uc_name(sealed_schema)):
         return "manual", f"{table} is not in the sealed lab schema {sealed_schema}"
     owner = getattr(info, "owner", None)
-    if not deployer or str(owner or "") != str(deployer):
+    if not same_principal(owner, deployer):
         return "manual", f"its owner {owner or '(unknown)'} is not the deployer {deployer or '(not recorded)'}"
     created = epoch_ms(getattr(info, "created_at", None))
-    since = epoch_ms(svc.get("create_time"))
-    basis = "the model service's create_time"
-    if since is None:
-        since, basis = epoch_ms(generation_start), "the generation start (the service exposes no create_time)"
+    raw = svc.get("create_time")
+    if raw is None or raw == "":                  # missing only: the generation start instead (said in the proof)
+        basis, since = "the generation start (the service exposes no create_time)", epoch_ms(generation_start)
+    else:
+        basis, since = "the model service's create_time", epoch_ms(raw)
     if created is None or since is None:
-        return "manual", f"creation time unreadable (table {getattr(info, 'created_at', None)}, {basis} {since})"
+        return "manual", (f"creation time unreadable (table {getattr(info, 'created_at', None)}, {basis} "
+                          f"{raw if raw not in (None, '') else generation_start})")
     if created < since:
         return "manual", f"the table was created ({created}) before {basis} ({since})"
     return "drop", (f"ownership: named by the sealed service {live_id}'s own inference-table configuration, in the "
                     f"sealed schema, owned by the deployer {deployer}, created no earlier than {basis}")
+
+
+def inference_drop_recheck(table: str, sealed_schema: str, proof: dict, info) -> str | None:
+    """Pure: None if the live table read right before the DROP is still the one the decision proved (same UC table ID
+    and, when the decision recorded one, the same owner, still in the sealed lab schema), else why not."""
+    want_id, want_owner = (proof or {}).get("table_id"), (proof or {}).get("owner")
+    live_id, owner = getattr(info, "table_id", None), getattr(info, "owner", None)
+    if not want_id or not live_id or str(live_id) != str(want_id):
+        return f"table ID {live_id} right before the drop is not the decided {want_id} (replaced since)"
+    if want_owner and not same_principal(owner, want_owner):
+        return f"owner {owner or '(unknown)'} right before the drop is not the decided {want_owner}"
+    full = uc_name(getattr(info, "full_name", None) or table)
+    in_schema = ".".join(uc_name(getattr(info, k, None)) for k in ("catalog_name", "schema_name"))
+    if full != uc_name(table) or full.rsplit(".", 1)[0] != uc_name(sealed_schema) or \
+            in_schema not in (".", uc_name(sealed_schema)):
+        return f"the live table {full} is no longer {table} in the sealed lab schema {sealed_schema}"
+    return None
 
 
 def without_unproven(resources: list, left: list, dep) -> list:
@@ -5079,7 +5114,11 @@ class Runner:
                 decision = None
                 self.log(f"NOTE: {e}")
             self.save_checkpoint(cp, self.bound_dep())  # the proof path (or why not) first, then the drop
-            self._drop_inference_table(cp, decision)
+            try:
+                self._drop_inference_table(cp, decision)     # rechecks the decided table ID and owner first
+            except Stop as e:                             # kept: runner_tables leaves it for manual review
+                self.log(f"NOTE: {e}")
+                self.save_checkpoint(cp, self.bound_dep())
         self._delete(lambda: self.api("DELETE", f"{UC}/model-services/{rid}"),
                      lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
         self._gone(lambda: self.api("GET", f"{UC}/model-services/{rid}"), f"model service {rid}")
@@ -5169,7 +5208,10 @@ class Runner:
             cp["identity_store_dropped"] = {"tables": sorted(st.full.values()), "at": str(now())}
             self.save_checkpoint(cp, self.bound_dep())
         if inference:
-            self._drop_inference_table(cp, inference)
+            try:
+                self._drop_inference_table(cp, inference)    # rechecks the decided table ID first
+            except Stop as e:                             # never dropped: left for manual review, listed at the end
+                self.leave_for_manual_review(cp, "tables", "inference_table", self.inference_table_full(), str(e))
 
     def live_presence(self, kind: str, rid: str) -> str:
         """'gone' (structured not-found), 'present', or 'unknown' (unreadable, or a kind this can't read) for an
@@ -5244,7 +5286,8 @@ class Runner:
                            + (why if ok else "no table ID recorded when it appeared, or it existed before the first run")
                            + (f"; ownership not proven: {earlier}" if earlier else "")
                            + "): drop it by hand if it is the lab's, then uninstall again")
-            cp["inference_table_proof"] = {"path": "recorded_id", "proof": why, "at": str(now())}
+            cp["inference_table_proof"] = {"path": "recorded_id", "proof": why, "table_id": str(proof["table_id"]),
+                                           "at": str(now())}
             return "drop"
         try:
             self.require_sealed("schemas", self.cfg.full_schema, cp)
@@ -5263,7 +5306,7 @@ class Runner:
             raise Stop(f"inference table {full} is kept for manual review (no table ID recorded; ownership not "
                        f"proven: {why}): drop it by hand if it is the lab's, then uninstall again")
         cp["inference_table_proof"] = {"path": "ownership", "proof": why, "table_id": str(info.table_id),
-                                       "at": str(now())}
+                                       "owner": str(info.owner), "at": str(now())}
         return "drop"
 
     def _drop_inference_table(self, cp: dict, decision: str | None = "check"):
@@ -5274,6 +5317,20 @@ class Runner:
             decision = self._inference_table_decision(cp)
         if decision != "drop":
             return
+        # immediately before the DROP: the live table must still be the decided one (same UC table ID, same owner,
+        # in the sealed schema); replaced, changed or unreadable: not dropped, manual review
+        proof = cp.get("inference_table_proof") or {}
+        try:
+            why = inference_drop_recheck(full, self.cfg.full_schema, proof, self.w.tables.get(full))
+        except Exception as e:  # noqa: BLE001 - only a structured not-found proves it is gone
+            if is_not_found(e):
+                return
+            why = f"unreadable right before the drop ({first_line(e, 150)})"
+        if why:
+            cp["inference_table_proof"] = {"path": None, "kept": first_line(why, 300), "decided": proof,
+                                           "at": str(now())}
+            raise Stop(f"inference table {full} is kept for manual review ({why}): drop it by hand if it is the "
+                       "lab's, then uninstall again")
         self.tables.drop(full)
         self._gone(lambda: self.w.tables.get(full), f"table {full}")
         self.log(f"inference table {full} dropped ({(cp.get('inference_table_proof') or {}).get('path')} proof)")

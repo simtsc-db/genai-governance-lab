@@ -114,8 +114,13 @@ CALL_SITES = {
                                      "or, with no recorded ID, ownership (inference_ownership_decision, read live "
                                      "right before the drop in the model service step: sealed service with its live "
                                      "ID, the table its own inference-table configuration names, in the sealed lab "
-                                     "schema, owned by the deployer, created no earlier than the service)",
-                                     ("self._inference_table_decision(cp)", 'if decision != "drop":')),
+                                     "schema, owned by the deployer, created no earlier than the service); then, "
+                                     "immediately before the DROP, a fresh read must still have the decided UC table "
+                                     "ID and owner, in the sealed schema (inference_drop_recheck; else no drop, "
+                                     "manual review)",
+                                     ("self._inference_table_decision(cp)", 'if decision != "drop":',
+                                      "inference_drop_recheck(full, self.cfg.full_schema, proof, "
+                                      "self.w.tables.get(full))", "if why:")),
     "Runner._destroy_schema": ("lab schema (Unity Catalog API delete, never force)", "sealed inventory + empty",
                                ('self.require_sealed("schemas", rid, cp)', "schema_leftovers(")),
     "Runner._destroy_bundle_folder": ("deployment folder objects", "the bound root; the sealed folder inventory",
@@ -565,6 +570,71 @@ def test_g_inference_table_kept_when_any_ownership_condition_fails_or_is_unreada
     r._destroy("model_service", OWN_SVC, cp, st)
     r._destroy("runner_tables", OWN_SCH, cp, st)
     assert OWN_INF in tables.t and cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]]
+
+
+def test_g_inference_table_replaced_or_reowned_between_decision_and_drop_is_kept():
+    """The decision proves one table; the DROP re-reads it right before and requires the same table ID and owner."""
+    from test_runner import PermissionDenied
+    swaps = {"replaced": lambda i: _info(table_id="inf-2"), "owner changed": lambda i: _info(owner="another_admin"),
+             "moved schema": lambda i: _info(schema_name="elsewhere"),
+             "unreadable": lambda i: (_ for _ in ()).throw(PermissionDenied("denied"))}
+    for case, swap in swaps.items():
+        r, tables, cp, saved, live, reads, st = _ownership_lab()
+        n = {"reads": 0}
+
+        def info(swap=swap):                         # the decision's read, then the recheck's
+            n["reads"] += 1
+            return _info() if n["reads"] == 1 else swap(n)
+        reads["info"] = info
+        r._destroy("model_service", OWN_SVC, cp, st)
+        assert OWN_INF in tables.t and ("drop", OWN_INF) not in tables.ops, case
+        kept = cp["inference_table_proof"]
+        assert kept["path"] is None and kept["decided"]["table_id"] == "inf-1" and kept["decided"]["owner"], case
+        r._destroy("runner_tables", OWN_SCH, cp, st)
+        assert OWN_INF in tables.t and cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]], case
+    # the recorded-ID path: replaced between its decision and the drop -> kept, manual review
+    r, tables, cp, saved, live, reads, st = _ownership_lab(
+        recorded={"table": OWN_INF, "absent_before": True, "table_id": "inf-1"})
+    n = {"reads": 0}
+
+    def get(full, orig=r.w.tables.get):
+        if full == OWN_INF:
+            n["reads"] += 1
+            return NS(table_id="inf-1" if n["reads"] == 1 else "inf-2", owner="someone")
+        return orig(full)
+    r.w.tables.get = get
+    r._destroy("runner_tables", OWN_SCH, cp, st)
+    assert OWN_INF in tables.t and cp["left_for_manual_review"] == [["tables", "inference_table", OWN_INF]]
+    assert "not the decided inf-1" in cp["left_reasons"][OWN_INF]
+    assert R.inference_drop_recheck(OWN_INF, OWN_SCH, {"table_id": "inf-1", "owner": "Someone"}, _info()) is None
+    assert R.inference_drop_recheck(OWN_INF, OWN_SCH, {}, _info())                      # nothing decided: no drop
+
+
+def test_g_inference_ownership_names_owners_and_timestamps():
+    dec = lambda table=OWN_INF, svc=None, info=None, deployer="someone", start=None: (  # noqa: E731
+        R.inference_ownership_decision(table, OWN_SVC, OWN_SCH, deployer, _svc() if svc is None else svc,
+                                       _info() if info is None else info, start))
+    # backticked / case variants of the same UC names and owners: still the same table
+    assert dec(svc=_svc(config={"inference_table": {"table": "tables/`cat`.`LAB_S`.`LabTest_Chat_Payload`"}}))[0] == "drop"
+    assert dec(info=_info(full_name="CAT.lab_s.LABTEST_chat_payload", catalog_name="Cat", schema_name="LAB_S"))[0] == "drop"
+    assert dec(table="`cat`.`lab_s`.`labtest_chat_payload`")[0] == "drop"
+    assert dec(svc=_svc(name="CAT.LAB_S.labtest_chat"))[0] == "drop"
+    assert dec(info=_info(owner="SomeOne"))[0] == "drop" and dec(deployer="SOMEONE")[0] == "drop"
+    assert dec(info=_info(owner="someone_else"))[0] == "manual" and dec(info=_info(owner=""))[0] == "manual"
+    # malformed timestamps: manual review, never an exception
+    for bad in ("2025-13-45T00:00:00Z", "not a time", "2025-12-06T05:46:40", float("nan"), float("inf"), [1]):
+        assert R.epoch_ms(bad) is None, bad
+        assert dec(svc=_svc(create_time=bad))[0] == "manual", bad                    # present, unreadable: no fallback
+        assert dec(info=_info(created_at=bad))[0] == "manual", bad
+    # present but unreadable never falls back to the generation start; missing (absent / null / empty) does
+    assert dec(svc=_svc(create_time="garbage"), start="2025-12-06 05:46:40+00:00")[0] == "manual"
+    for missing in (None, ""):
+        action, why = dec(svc=_svc(create_time=missing), start="2025-12-06 05:46:40+00:00")
+        assert action == "drop" and "generation start" in why
+    nokey = _svc()
+    nokey.pop("create_time")
+    assert dec(svc=nokey, start="2025-12-06 05:46:40+00:00")[0] == "drop"
+    assert dec(svc=nokey, start="malformed")[0] == "manual"
 
 
 def test_g_recorded_inference_id_is_still_the_preferred_proof():
