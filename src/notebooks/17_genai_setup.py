@@ -394,7 +394,12 @@ def model_features():
             FROM (SELECT id, CAST(round(((id * 7) % 13) / 13.0, 4) AS DOUBLE) AS x1,
                          CAST(round(((id * 5) % 11) / 11.0, 4) AS DOUBLE) AS x2 FROM range(1, 25) AS r(id))""")
         man.record_created("table", FEATURES_FULL, {"uc_id": uc_object_id(w, "table", FEATURES_FULL)})
-    for g in (G_CLIN, G_PII, G_OUT):        # only on the table the lab created (reuse_decision above)
+    for g in (G_CLIN, G_PII, G_OUT):
+        # immediately before EACH grant: the live table ID must still be the recorded one (a table replaced after an
+        # earlier grant gets nothing more); the step stops for manual review
+        act, why = reuse_decision(manifest_row("table", FEATURES_FULL), uc_object_id(w, "table", FEATURES_FULL))
+        if act != "reuse":
+            return f"skip: manual review: {FEATURES_FULL} {why}; granting stopped before {g}"
         spark.sql(f"GRANT SELECT ON TABLE {FEATURES} TO {qp(g)}")
     return "ok"
 
@@ -524,8 +529,13 @@ def model_endpoint():
         return f"skip: manual review: serving endpoint {MODEL_EP} {why}; not granted"
     if not str(getattr(ep.state, "ready", "")).endswith("READY") or str(ep.state.ready).endswith("NOT_READY"):
         return f"error: endpoint {MODEL_EP} not ready ({ep.state})"
-    # the lab's own endpoint (ID matches the manifest): its ACL goes with it
-    w.serving_endpoints.update_permissions(ep.id, access_control_list=[ServingEndpointAccessControlRequest(
+    # immediately before the ACL change: a fresh read of the live endpoint ID must still be the recorded one
+    live = live_or_none(lambda: w.serving_endpoints.get(MODEL_EP).id)
+    act, why = reuse_decision(manifest_row("serving_endpoint", MODEL_EP), live, "endpoint_id")
+    if act != "reuse":
+        return f"skip: manual review: serving endpoint {MODEL_EP} {why}; not granted"
+    # the lab's own endpoint (that verified ID): its ACL goes with it
+    w.serving_endpoints.update_permissions(live, access_control_list=[ServingEndpointAccessControlRequest(
         group_name=G_CLIN, permission_level=ServingEndpointPermissionLevel.CAN_QUERY)])
     return MODEL_EP
 

@@ -836,8 +836,8 @@ def _model_env(live_table=None, row=None, live_model=None, model_row=None):
 def test_g_model_features_created_only_if_absent_and_reused_only_on_its_recorded_id():
     proof = json.dumps({"confirmed_absent_before": True, "uc_id": "t-1"})
     # absent: a plain CREATE (never CREATE OR REPLACE), recorded with the ID read right after it, then the grants
-    ids = iter([None, "t-1"])
-    env, sqls, recorded, _ = _model_env(live_table=lambda: next(ids))
+    ids = iter([None])
+    env, sqls, recorded, _ = _model_env(live_table=lambda: next(ids, "t-1"))
     assert env["model_features"]() == "ok"
     assert sqls[0].startswith("CREATE TABLE `c`.`s`.model_features AS") and "OR REPLACE" not in sqls[0]
     assert recorded == [("table", "c.s.model_features", {"uc_id": "t-1"})] and len(sqls) == 4
@@ -925,17 +925,20 @@ def test_g_predictions_compared_exactly_with_the_setup_record():
 # B-13 … B-18 setup: every grant and serving-endpoint change in the model section, with the proof checked before it
 # (within the 40 lines before the call): text on its line -> (proof, tokens)
 MODEL_SITES = {
-    "GRANT SELECT ON TABLE {FEATURES}": ("only on the feature table the lab created or whose recorded table ID matches",
-                                         ('act, why = reuse_decision(manifest_row("table"', 'if act == "manual":')),
+    "GRANT SELECT ON TABLE {FEATURES}": (
+        "only while the live feature table ID is the recorded one, rechecked right before each grant",
+        ('act, why = reuse_decision(manifest_row("table", FEATURES_FULL), uc_object_id(w, "table", FEATURES_FULL))',
+         'if act != "reuse":')),
     "GRANT EXECUTE ON FUNCTION {T}.{q(N['model'])}": (
         "only while the live model ID is the recorded one, rechecked by the statement right before the grant",
         ('act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))',
          'if act != "reuse":')),
     "w.serving_endpoints.create(": ("only when the endpoint is absent (structured 404): the plain create fails on a name "
                                     "that appears meanwhile", ('if act == "create":',)),
-    "w.serving_endpoints.update_permissions(ep.id": (
-        "only on the lab's endpoint: recorded endpoint ID equal to the live one, re-checked after the wait",
-        ('reuse_decision(manifest_row("serving_endpoint", MODEL_EP), ep.id, "endpoint_id")', 'if act != "reuse":')),
+    "w.serving_endpoints.update_permissions(live": (
+        "only on the lab's endpoint: a fresh read of the live endpoint ID equal to the recorded one, right before",
+        ('live = live_or_none(lambda: w.serving_endpoints.get(MODEL_EP).id)',
+         'reuse_decision(manifest_row("serving_endpoint", MODEL_EP), live, "endpoint_id")', 'if act != "reuse":')),
 }
 
 
@@ -1141,3 +1144,41 @@ class _Ctx:
 
     def __exit__(self, *a):
         return False
+
+
+def test_g_feature_table_id_rechecked_before_each_grant():
+    """The reviewer's reproduction: t-1 at the decision and the first grant, replaced by t-2 after it."""
+    proof = json.dumps({"confirmed_absent_before": True, "uc_id": "t-1"})
+    ids = iter(["t-1", "t-1", "t-2"])
+    env, sqls, recorded, _ = _model_env(live_table=lambda: next(ids, "t-2"), row=proof)
+    out = env["model_features"]()
+    assert out.startswith("skip: manual review") and "t-2" in out and "g_p" in out, out
+    assert sqls == ["GRANT SELECT ON TABLE `c`.`s`.model_features TO `g_c`"] and not recorded   # no grant after it
+    # unchanged: all three groups granted
+    env, sqls, _, _ = _model_env(live_table="t-1", row=proof)
+    assert env["model_features"]() == "ok" and len(sqls) == 3
+    # source: inside the loop, the recheck is the statement right before the grant
+    src = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read()
+    loop = src[src.index("    for g in (G_CLIN, G_PII, G_OUT):\n        # immediately before EACH grant"):]
+    loop = loop[:loop.index('    return "ok"')]
+    assert loop.index("act, why = reuse_decision(") < loop.index('if act != "reuse":') < loop.index("GRANT SELECT")
+
+
+def test_g_endpoint_acl_uses_a_fresh_verified_id_right_before_the_change():
+    import checks as C
+    acl, reads = [], iter(["e-1", "e-2"])        # get(): the decision, then the fresh read right before the ACL
+    rows = [{"object_id": "p-risk-model", "detail": json.dumps({"confirmed_absent_before": True, "endpoint_id": "e-1"})}]
+    env = {"w": NS(serving_endpoints=NS(get=lambda n: NS(id=next(reads, "e-2")),
+                                        wait_get_serving_endpoint_not_updating=lambda n, timeout: NS(
+                                            id="e-1", state=NS(ready="EndpointStateReady.READY")),
+                                        update_permissions=lambda i, access_control_list: acl.append(i))),
+           "man": NS(items=lambda kind: rows if kind == "serving_endpoint" else []),
+           "reuse_decision": C.reuse_decision, "is_not_found": C.is_not_found, "MODEL_EP": "p-risk-model",
+           "MODEL": "c.s.m", "status": {"model_version": "1"}, "G_CLIN": "g_c"}
+    for fn in ("manifest_row", "live_or_none", "model_endpoint"):
+        _notebook_function("17_genai_setup.py", fn, env)
+    out = env["model_endpoint"]()
+    assert out.startswith("skip: manual review") and "e-2" in out and not acl, out
+    reads = iter(["e-1", "e-1"])
+    env["w"].serving_endpoints.get = lambda n: NS(id=next(reads, "e-1"))
+    assert env["model_endpoint"]() == "p-risk-model" and acl == ["e-1"]
