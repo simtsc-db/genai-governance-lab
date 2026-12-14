@@ -139,12 +139,10 @@ PENDING = "pending facilitator verification"
 
 
 def pii_save_result(ev):
-    """A persisted pii_reader attach is a FAIL only on the persona's own live grants. On the setup-time record (the
-    persona can't read its grants) it is provisional: 40_collect re-checks the live grants as the deployer."""
-    if ev.get("effective_execute_source") == "persona":
-        return "FAIL", "attach not enforced at save time", ev
+    """A persisted pii_reader attach is always provisional. The persona's own grant read (which can't see ownership,
+    its current SCIM groups or the setup record) stays evidence only; 40_collect's verify_pending decides FAIL/SKIP."""
     ev.update(pending_facilitator_verification=True, persisted=True)
-    return "SKIP", PENDING + ": attach persisted; pii_reader EXECUTE known only from the setup record", ev
+    return "SKIP", PENDING + ": attach persisted; only the deployer's re-check of every EXECUTE path decides", ev
 
 
 def scim_groups(w, app_id):

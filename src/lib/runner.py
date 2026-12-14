@@ -4949,12 +4949,12 @@ class Runner:
         except Exception as e:  # noqa: BLE001 - refused: unresolved, never claimed removed, the ACL is unchanged
             if "no existing owner must provide a new owner" in str(e):
                 # Seen live on a Serverless Starter Warehouse (no IS_OWNER entry). The lab never assigns an owner;
-                # deleting the lab group drops its entry, and the next uninstall verifies that.
+                # the entry stays reported until its group returns 404 and no direct entry remains.
                 return False, (f"ACL change refused: {otype} {oid} has no existing owner, so its ACL can't be rewritten "
-                               "without assigning one (the lab never does); deleting the lab group removes its entry: "
-                               "run uninstall again after the group is deleted")
-            return False, (f"ACL change refused ({first_line(e, 150)}); deleting the lab group removes its entry, "
-                           "uninstall again to verify")
+                               "without assigning one (the lab never does); the entry is reported until its group "
+                               "returns 404 by ID and no direct entry remains: run uninstall again to re-check")
+            return False, (f"ACL change refused ({first_line(e, 150)}); the entry is reported until its group returns "
+                           "404 by ID and no direct entry remains: run uninstall again to re-check")
         acl2 = self.w.permissions.get(otype, oid).access_control_list or []
         left = direct_levels(acl2, ptype, who)
         if left:

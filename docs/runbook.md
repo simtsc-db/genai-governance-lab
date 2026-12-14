@@ -169,8 +169,8 @@ For UI checks, use signed-in test users rather than the automated service princi
    including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
    A persona without any privilege on the service is refused READ METADATA on it (seen live); only then the
    facilitator's setup record of every effective EXECUTE holder (complete, inherited, plus the owner) is used.
-   A persisted attach on that setup record alone is provisional: SKIP **pending facilitator verification**
-   (evidence: service, attempt marker, `persisted`). The collector (40_collect, as the deployer) then re-checks
+   A persisted pii_reader attach is always provisional, whichever source the persona read: SKIP **pending facilitator
+   verification** (evidence: service, attempt marker, `persisted`; the persona's own grant read is evidence only). The collector (40_collect, as the deployer) then re-checks
    that exact service (same service ID) for the SP, its live SCIM groups, both persona groups and `account users`
    (effective grants including ownership) and writes a newer row: FAIL **attach not enforced at save time** only
    if no EXECUTE path exists now and none was recorded at setup; otherwise, or if that read fails, SKIP with the reason.
@@ -179,7 +179,7 @@ For UI checks, use signed-in test users rather than the automated service princi
    the persona-readable setup status never includes table descriptions, column context or instructions.
    A clinician PASS requires successful save, exact service readback and baseline restoration with a fresh etag.
    A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
-   persisted MCP is FAIL, **attach not enforced at save time**, followed by cleanup. An accepted update that
+   persisted MCP is cleaned up and left to the collector's re-check above (FAIL only from 40_collect). An accepted update that
    strips the MCP is SKIP (**update accepted but MCP attachment not persisted**) for clinician/PII-reader legs.
    The outsider (CAN RUN, so no etag of its own) PATCHes the facilitator baseline plus its own MCP entry with
    the setup etag, which is current again after prior personas' verified exact restores (else a conflict: SKIP).

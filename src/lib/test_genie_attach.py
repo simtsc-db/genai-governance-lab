@@ -87,9 +87,10 @@ def test_attach_negative_success_is_failure_and_restored():
     for persona in ("pii_reader", "outsider"):
         api = Api()
         status, observation, ev = api.probe(persona)
-        assert status == "FAIL" and ev["restore_success"] and api.state == BASE
-        if persona == "pii_reader":
-            assert observation == "attach not enforced at save time"
+        assert status == ("SKIP" if persona == "pii_reader" else "FAIL") and ev["restore_success"] and api.state == BASE
+        if persona == "pii_reader":  # persona never writes the final FAIL; 40_collect's verify_pending decides
+            assert observation.startswith("pending facilitator verification") and ev["persisted"]
+            assert ev["effective_execute_source"] == "persona" and ev["effective_execute"] is False
 
 
 def test_attach_effective_execute_skips_before_update():
@@ -215,8 +216,9 @@ def test_attach_error_readback_still_attempts_restore():
                 raise ValueError("readback transient error")
         return original(method, path, **kwargs)
     api.client.api_client.do = call
-    status, _, ev = api.probe("pii_reader")
-    assert status == "FAIL" and ev["restore_success"] and api.state == BASE
+    status, observation, ev = api.probe("pii_reader")
+    assert status == "SKIP" and observation.startswith("pending facilitator verification")
+    assert ev["persisted"] and ev["restore_success"] and api.state == BASE
 
 
 def test_outsider_attempts_patch_with_facilitator_baseline_and_builder_etag():
@@ -498,7 +500,7 @@ def test_attach_stripped_marker_is_supported_only_under_exact_match():
             return out
         api.client.api_client.do = call
         status, observation, ev = api.probe(persona)
-        assert status == ("PASS" if persona == "clinician" else "FAIL"), (status, ev)
+        assert status == {"clinician": "PASS", "pii_reader": "SKIP", "outsider": "FAIL"}[persona], (status, ev)
         if persona == "clinician":
             assert "markerless" in observation and "restore verified" in observation
         assert ev["marker_not_supported"] and ev["restore_success"] and api.state == BASE
@@ -518,7 +520,7 @@ def test_attach_rejected_guidance_retries_once_without_field_and_cleans_up():
             return original(method, path, **kwargs)
         api.client.api_client.do = call
         status, observation, ev = api.probe(persona)
-        assert status == ("PASS" if persona == "clinician" else "FAIL"), (status, ev)
+        assert status == {"clinician": "PASS", "pii_reader": "SKIP", "outsider": "FAIL"}[persona], (status, ev)
         assert ev["guidance_retry"] and ev["marker_not_supported"] and ev["restore_success"]
         assert "guidance" not in attempts[1]["data_sources"]["mcp_connections"][0]
         assert len(attempts) == 3 and api.state == BASE  # rejected save, markerless save, cleanup
@@ -1016,3 +1018,24 @@ def test_unnamed_scim_memberships_are_resolved_by_id_or_skip():
         status, observation, out = verify_pending(_facilitator_api(["clin-group"]),
                                                   lambda app: scim_groups(_scim(groups, lookup), app), fixture, ev)
         assert status == "SKIP" and "groups incomplete" in out["facilitator_error"], observation
+
+
+def test_persona_reading_empty_grants_never_writes_the_final_fail():
+    """Reproduction: the persona reads its own grants as {} (no grants), yet setup recorded the SP as an EXECUTE
+    holder. The persona records only the provisional SKIP; verify_pending finds the setup holder and SKIPs."""
+    from genie_attach import verify_pending
+    api = _pii_api(None, lambda: {})
+    fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": content_etag(BASE),
+               "service_id": "svc-uuid", "execute_holders": [PII_APP]}
+    status, observation, ev = probe_attach(api.client, "pii_reader", PII_APP, fixture, lambda *e: None)
+    assert status == "SKIP" and observation.startswith("pending facilitator verification"), observation
+    assert ev["effective_execute_source"] == "persona" and ev["effective_execute"] is False and api.state == BASE
+    status, observation, out = verify_pending(_facilitator_api(["clin-group"]), lambda app: [], fixture, ev)
+    assert status == "SKIP" and out["execute_at_setup"] and "setup record" in observation
+    # same persona-side read, but the deployer finds ownership or a current SCIM group: SKIP, never FAIL
+    for api_now, groups in [(_facilitator_api(owner=PII_APP), []), (_facilitator_api(["new-group"]), ["new-group"])]:
+        assert verify_pending(api_now, lambda app: groups, {**fixture, "execute_holders": []}, ev)[0] == "SKIP"
+    # only when no EXECUTE path exists now or at setup does the deployer write FAIL
+    status, observation, _ = verify_pending(_facilitator_api(["clin-group"]), lambda app: [],
+                                            {**fixture, "execute_holders": ["clin-group"]}, ev)
+    assert status == "FAIL" and observation == "attach not enforced at save time"
