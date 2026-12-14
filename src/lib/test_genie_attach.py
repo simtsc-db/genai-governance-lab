@@ -370,18 +370,40 @@ def test_attach_mcp_delete_requires_structured_404_and_grant_readback():
             assert gone
         assert calls == ["GET", "DELETE", "GET"]
     grant = {"object_id": FIXTURE["service"] + "|clinicians", "detail": item["detail"]}
-    for held in (False, True):
+    held_entry = {"privilege_assignments": [{"principal": "clinicians", "privileges": ["EXECUTE"]}]}
+    # live: an empty grant list comes back as {}; a page token means the list is incomplete
+    for after, removed in ((held_entry, False), ({"privilege_assignments": []}, True), ({}, True),
+                           ({"privilege_assignments": [], "next_page_token": "n"}, False),
+                           ({"privilege_assignments": [{"principal": "other", "privileges": ["EXECUTE"]}]}, True)):
         calls = []
-        def do(method, path, **kwargs):
+        def do(method, path, _after=after, **kwargs):
             calls.append(method)
-            return {"privilege_assignments": [{"principal": "clinicians", "privileges": ["EXECUTE"]}] if held else []}
+            if "/mcp-services/" in path:
+                return {"name": "service"}
+            return _after
         try:
             delete_fixture(NS(api_client=NS(do=do)), grant, "attach_grant")
         except ValueError as e:
-            assert held and "not verified" in str(e)
+            assert not removed and "not verified" in str(e)
         else:
-            assert not held
-        assert calls == ["PATCH", "GET"]
+            assert removed, after
+        assert calls == ["GET", "PATCH", "GET"]
+    # the service is gone (structured 404): its grants are gone with it, nothing is patched
+    calls = []
+    def do(method, path, **kwargs):
+        calls.append((method, path))
+        raise NotFound("gone")
+    delete_fixture(NS(api_client=NS(do=do)), grant, "attach_grant")
+    assert calls == [("GET", "/api/2.1/unity-catalog/mcp-services/" + FIXTURE["service"])]
+    # any other GET error is not proof of absence
+    def do(method, path, **kwargs):
+        raise ValueError("Path resolution failed")
+    try:
+        delete_fixture(NS(api_client=NS(do=do)), grant, "attach_grant")
+    except ValueError as e:
+        assert "Path resolution" in str(e)
+    else:
+        raise AssertionError("an unstructured error must not count as removed")
 
 
 def test_attach_agent_validates_inputs_and_records_intent_before_create():

@@ -440,10 +440,17 @@ def delete_fixture(w, item, kind):
             raise ValueError("MCP deletion not verified: GET did not return 404; keep connection")
     elif kind == "attach_grant":
         service, group = obj.split("|")
+        try:
+            w.api_client.do("GET", f"{UC}/mcp-services/{service}")
+        except Exception as e:
+            if is_not_found(e):
+                return  # structured 404: the service, and with it every grant on it, is gone
+            raise
         w.api_client.do("PATCH", f"{UC}/permissions/mcp_service/{service}",
                         body={"changes": [{"principal": group, "remove": ["EXECUTE"]}]})
         remaining = w.api_client.do("GET", f"{UC}/permissions/mcp_service/{service}")
-        if "privilege_assignments" not in remaining or remaining.get("next_page_token") or any(
-                a.get("principal") == group and "EXECUTE" in a.get("privileges", [])
-                for a in remaining["privilege_assignments"]):
+        # Seen live: once the last grant is removed the response is {} (proto3 omits an empty list).
+        if not isinstance(remaining, dict) or remaining.get("next_page_token") or any(
+                a.get("principal") == group and "EXECUTE" in (a.get("privileges") or [])
+                for a in remaining.get("privilege_assignments") or []):
             raise ValueError("attach EXECUTE removal not verified")
