@@ -33,21 +33,39 @@ def comparable(space):
     return result
 
 
+def markerless_match(current, baseline, service):
+    expected = copy.deepcopy(baseline)
+    expected.setdefault("data_sources", {})["mcp_connections"] = [{"connection_name": service}]
+    return comparable(current) == comparable(expected)
+
+
+def guidance_rejected(error):
+    msg = str(error).lower()
+    return "guidance" in msg and any(word in msg for word in (
+        "unknown field", "unrecognized field", "unexpected field", "invalid field", "no such field",
+        "unknown name", "unrecognized name", "unsupported", "not supported"))
+
+
 def restore_attach(w, sid, baseline, proposed):
     current, etag = snapshot(w.api_client.do, sid)
     own = proposed["data_sources"]["mcp_connections"][0]
     entries = current.get("data_sources", {}).get("mcp_connections", [])
-    if not any(c.get("guidance") == own["guidance"] and c.get("connection_name") == own["connection_name"]
-               for c in entries):
+    own_marker = own.get("guidance")
+    marked = bool(own_marker) and any(c.get("guidance") == own_marker and
+        c.get("connection_name") == own["connection_name"] for c in entries)
+    exact_markerless = markerless_match(current, baseline, own["connection_name"])
+    if not marked and not exact_markerless:
         if current == baseline:
             return
-        raise ValueError("own marker absent; concurrent attachment not overwritten")
-    cleaned = copy.deepcopy(current)
-    cleaned["data_sources"]["mcp_connections"] = [c for c in entries
-        if not (c.get("guidance") == own["guidance"] and c.get("connection_name") == own["connection_name"])]
-    if not cleaned["data_sources"]["mcp_connections"] and "mcp_connections" not in baseline.get("data_sources", {}):
-        del cleaned["data_sources"]["mcp_connections"]
-    # Remove only this attempt's entry, even if another writer changed other fields.
+        raise ValueError("own marker absent and no exact markerless match; concurrent attachment not overwritten")
+    if exact_markerless:
+        cleaned = copy.deepcopy(baseline)  # exact whole-definition comparison immediately before this write
+    else:
+        cleaned = copy.deepcopy(current)
+        cleaned["data_sources"]["mcp_connections"] = [c for c in entries
+            if not (c.get("guidance") == own_marker and c.get("connection_name") == own["connection_name"])]
+        if not cleaned["data_sources"]["mcp_connections"] and "mcp_connections" not in baseline.get("data_sources", {}):
+            del cleaned["data_sources"]["mcp_connections"]
     w.api_client.do("PATCH", f"{GENIE}/{sid}", body={"serialized_space": json.dumps(cleaned), "etag": etag})
     after, _ = snapshot(w.api_client.do, sid)
     if comparable(after) != comparable(baseline):
@@ -99,15 +117,9 @@ def probe_attach(w, persona, principal, fixture, log):
             if ev["effective_execute"]:
                 return "SKIP", "pii_reader effectively has EXECUTE (including group/inherited grants)", ev
         if persona == "outsider":
-            before_etag = outsider_get(w, sid)
-            try:
-                baseline, etag = snapshot(w.api_client.do, sid)
-            except Exception as error:
-                ev.update(error=first_line(error), unchanged=outsider_get(w, sid) == before_etag,
-                          refusal_stage="GET serialized_space")
-                if ev["unchanged"] and refusal(error, [sid], ["CAN EDIT", "CAN MANAGE"]):
-                    return "PASS", "builder-only GET refused for CAN EDIT/CAN MANAGE; etag unchanged", ev
-                return "SKIP", "outsider GET inconclusive; no edit refusal with unchanged state", ev
+            baseline = json.loads(fixture["baseline_serialized_space"])
+            ev["facilitator_baseline_etag"] = fixture["baseline_etag"]
+            etag = outsider_get(w, sid)
         else:
             baseline, etag = snapshot(w.api_client.do, sid)
         if baseline.get("data_sources", {}).get("mcp_connections"):
@@ -122,17 +134,44 @@ def probe_attach(w, persona, principal, fixture, log):
         try:
             update_attach(w, sid, baseline, proposed, etag)
             ev["update_succeeded"] = True
-            log("attached", svc)
         except Exception as e:
             error = e
             ev["update_succeeded"] = False
-            ev["error"] = first_line(e)
+            if guidance_rejected(e):
+                ev["guidance_retry"] = True
+                if persona == "outsider":
+                    fresh_etag = outsider_get(w, sid)
+                    if fresh_etag != etag:
+                        raise ValueError("etag conflict before markerless retry")
+                else:
+                    current, fresh_etag = snapshot(w.api_client.do, sid)
+                    if current != baseline:
+                        raise ValueError("state changed before markerless retry")
+                etag = fresh_etag
+                proposed["data_sources"]["mcp_connections"][0].pop("guidance")
+                try:
+                    update_attach(w, sid, baseline, proposed, etag)
+                    ev["update_succeeded"] = True
+                    error = None
+                except Exception as retry_error:
+                    error = retry_error
+            if error is not None:
+                ev["error"] = first_line(error)
+        if ev["update_succeeded"]:
+            log("attached", svc)
+        if persona == "outsider" and not ev["update_succeeded"]:
+            ev["unchanged"] = outsider_get(w, sid) == etag
+            ev["refusal_stage"] = "UPDATE"
+            if ev["unchanged"] and refusal(error, [sid], ["CAN EDIT", "CAN MANAGE"]):
+                return "PASS", "UPDATE refused for CAN EDIT/CAN MANAGE; etag unchanged", ev
+            return "SKIP", "outsider UPDATE refusal or unchanged state inconclusive: " + first_line(error), ev
         after, _ = snapshot(w.api_client.do, sid)
         ev["unchanged"] = after == baseline
         ev["exact_service_present"] = any(c.get("connection_name") == svc
                                           for c in after.get("data_sources", {}).get("mcp_connections", []))
         ev["own_entry_present"] = any(c.get("connection_name") == svc and c.get("guidance") == marker
                                         for c in after.get("data_sources", {}).get("mcp_connections", []))
+        ev["marker_not_supported"] = markerless_match(after, baseline, svc)
         ev["proposal_preserved"] = comparable(after) == comparable(proposed)
         if after != baseline:
             try:
@@ -144,14 +183,16 @@ def probe_attach(w, persona, principal, fixture, log):
                 ev["restore_error"] = first_line(e)
                 log("cleanup_pending", ev["restore_error"])
         if ev["update_succeeded"]:
+            if persona == "outsider":
+                return "FAIL", "CAN RUN caller could edit the agent", ev
+            if ev["marker_not_supported"] and persona == "clinician":
+                return "SKIP", "marker not supported; exact markerless attachment observed", ev
             if not ev["exact_service_present"]:
                 return "SKIP", "update accepted but MCP attachment not persisted", ev
-            if persona != "clinician" and not ev["own_entry_present"]:
+            if persona != "clinician" and not (ev["own_entry_present"] or ev["marker_not_supported"]):
                 return "SKIP", "MCP present without this attempt's marker; attachment attribution inconclusive", ev
             if persona == "pii_reader":
                 return "FAIL", "attach not enforced at save time", ev
-            if persona == "outsider":
-                return "FAIL", "CAN RUN caller could edit the agent", ev
             if ev["proposal_preserved"] and ev.get("restore_success"):
                 return "PASS", "attached exact MCP service and restored baseline with fresh etag", ev
             return "FAIL", "persisted attachment lost fields or baseline restore was not verified", ev
@@ -180,12 +221,38 @@ def probe_attach(w, persona, principal, fixture, log):
                 ev["restore_success"] = False
                 ev["restore_error"] = first_line(restore_error)
                 log("cleanup_pending", ev["restore_error"])
-        if ev.get("update_succeeded") and ev.get("own_entry_present") and persona in ("pii_reader", "outsider"):
-            return "FAIL", ("attach not enforced at save time" if persona == "pii_reader"
-                            else "CAN RUN caller could edit the agent"), ev
+        if ev.get("update_succeeded") and persona == "outsider":
+            return "FAIL", "CAN RUN caller could edit the agent", ev
+        if ev.get("update_succeeded") and ev.get("own_entry_present") and persona == "pii_reader":
+            return "FAIL", "attach not enforced at save time", ev
         if ev.get("update_succeeded") and ev.get("exact_service_present") is False:
             return "SKIP", "update accepted but MCP attachment not persisted", ev
         return "SKIP", "attach prerequisites/readback inconclusive: " + first_line(e), ev
+
+
+def intent_absent(w, item):
+    detail = json.loads(item.get("detail") or "{}")
+    operation = detail.get("operation")
+    obj = item["object_id"]
+    if operation in ("create MCP", "create connection"):
+        if not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", obj):
+            return False
+        kind = "mcp-services" if operation == "create MCP" else "connections"
+        path = f"{UC}/{kind}/{obj}"
+    elif operation == "create agent" and detail.get("space_id"):
+        path = f"{GENIE}/{detail['space_id']}"
+    else:
+        return False  # title-only agent intent has no exact-ID GET; never infer absence from a title
+    try:
+        w.api_client.do("GET", path)
+    except Exception as e:
+        return is_not_found(e)
+    return False
+
+
+def resolve_failed_intent(w, man, obj, detail):
+    if intent_absent(w, {"object_id": obj, "detail": json.dumps(detail)}):
+        man.add("attach_intent_absent", obj, {"state": "resolved_absent"})
 
 
 def create_service(w, man, full, connection):
@@ -201,10 +268,14 @@ def create_service(w, man, full, connection):
         raise ValueError("attach connection lacks creation proof")
     parent, short = full.rsplit(".", 1)
     man.add("attach_intent", full, {"connection": connection, "operation": "create MCP", "absent_before": True})
-    w.api_client.do("POST", f"{UC}/mcp-services", query={"parent": f"schemas/{parent}", "mcp_service_id": short},
-                    body={"config": {"source_connection": {"name": f"connections/{connection}"}}})
-    w.api_client.do("GET", f"{UC}/mcp-services/{full}")
-    man.record_created("attach_mcp", full, {"connection": connection, "intent": full})
+    try:
+        w.api_client.do("POST", f"{UC}/mcp-services", query={"parent": f"schemas/{parent}", "mcp_service_id": short},
+                        body={"config": {"source_connection": {"name": f"connections/{connection}"}}})
+        w.api_client.do("GET", f"{UC}/mcp-services/{full}")
+        man.record_created("attach_mcp", full, {"connection": connection, "intent": full})
+    except Exception:
+        resolve_failed_intent(w, man, full, {"operation": "create MCP"})
+        raise
 
 
 def create_agent(w, man, serialized, warehouse):
@@ -212,10 +283,16 @@ def create_agent(w, man, serialized, warehouse):
         raise ValueError("disposable agent requires lab tables and a warehouse")
     title = "Governance lab MCP attach " + uuid.uuid4().hex[:8]
     man.add("attach_intent", title, {"operation": "create agent", "warehouse": warehouse})
-    created = w.genie.create_space(warehouse_id=warehouse, serialized_space=serialized,
-                                 title=title, description="A-09 save-time attach probe")
-    man.record_created("attach_agent", created.space_id, {"intent": title})
-    return created.space_id
+    created = None
+    try:
+        created = w.genie.create_space(warehouse_id=warehouse, serialized_space=serialized,
+                                     title=title, description="A-09 save-time attach probe")
+        man.record_created("attach_agent", created.space_id, {"intent": title})
+        return created.space_id
+    except Exception:
+        if created is not None:
+            resolve_failed_intent(w, man, title, {"operation": "create agent", "space_id": created.space_id})
+        raise
 
 
 def grant_execute(w, man, service, group):

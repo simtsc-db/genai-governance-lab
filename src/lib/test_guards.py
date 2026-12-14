@@ -25,7 +25,7 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 PRIMITIVE = ()
 CALL_SITES = {
     "update_attach": ("disposable agent MCP sources", "only MCP list differs; persona GET etag", ("if expected != proposed or not etag:",)),
-    "restore_attach": ("disposable agent baseline", "fresh GET etag; only this attempt's service + unique guidance marker removed", ('if not any(c.get("guidance")',)),
+    "restore_attach": ("disposable agent baseline", "fresh GET etag; own marker or exact whole-definition markerless match", ("if not marked and not exact_markerless:",)),
     "create_service": ("disposable MCP service", "exact-name GET 404, proven connection", ("if not is_not_found(e):", 'man.proven("connection", connection)', 'man.add("attach_intent", full')),
     "create_agent": ("disposable agent", "validated inputs; intent before create; server-assigned ID", ("if not warehouse", 'man.add("attach_intent", title')),
     "grant_execute": ("MCP EXECUTE entry", "creation-proof service; absent before, read back and receipted", ('man.proven("attach_mcp", service)', "if held():")),

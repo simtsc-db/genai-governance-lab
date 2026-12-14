@@ -32,7 +32,8 @@ class Api:
         self.etag += 1
 
     def probe(self, persona):
-        return probe_attach(self.client, persona, "persona-app", FIXTURE, lambda *e: self.events.append(e))
+        fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": "1"}
+        return probe_attach(self.client, persona, "persona-app", fixture, lambda *e: self.events.append(e))
 
 
 def test_attach_clinician_exact_readback_and_fresh_restore():
@@ -193,27 +194,41 @@ def test_attach_error_readback_still_attempts_restore():
     assert status == "FAIL" and ev["restore_success"] and api.state == BASE
 
 
-def test_outsider_builder_get_refusal_uses_plain_etag_readback():
+def test_outsider_attempts_patch_with_facilitator_baseline_and_plain_etag():
     for message, change, expected in [
             ("User does not have CAN EDIT on space a1b2", False, "PASS"),
             ("User does not have CAN MANAGE on space a1b2", False, "PASS"),
             ("User does not have CAN EDIT on space a1b2", True, "SKIP"),
             ("403 permission denied", False, "SKIP")]:
-        api = Api()
+        api = Api(message)
+        api.etag = 8  # prior personas may have restored the baseline since the facilitator recorded it
         original = api.do
         def call(method, path, **kwargs):
             if kwargs.get("query", {}).get("include_serialized_space"):
+                raise AssertionError("outsider denial must use plain GET, not builder GET")
+            try:
+                result = original(method, path, **kwargs)
+            except ValueError:
                 if change:
                     api.etag += 1
-                raise ValueError(message)
-            result = original(method, path, **kwargs)
+                raise
             result.pop("serialized_space", None)
             return result
         api.client.api_client.do = call
         status, _, evidence = api.probe("outsider")
         assert status == expected, (message, evidence)
-        assert not api.writes
-        assert evidence["refusal_stage"] == "GET serialized_space"
+        assert len(api.writes) == 1 and api.writes[0]["etag"] == "8"
+        proposed = json.loads(api.writes[0]["serialized_space"])
+        assert proposed["config"] == BASE["config"]
+        assert proposed["data_sources"]["mcp_connections"][0]["guidance"].startswith("A-09 outsider ")
+        assert evidence["refusal_stage"] == "UPDATE"
+
+
+def test_outsider_plain_get_refusal_alone_never_passes():
+    api = Api()
+    api.client.api_client.do = lambda *a, **kw: (_ for _ in ()).throw(
+        ValueError("User does not have CAN EDIT on space a1b2"))
+    assert api.probe("outsider")[0] == "SKIP" and not api.writes
 
 
 def test_attach_execute_from_group_or_account_users_is_skip():
@@ -263,7 +278,7 @@ def test_attach_concurrent_same_service_different_marker_is_preserved():
     assert api.state["data_sources"]["mcp_connections"][0]["guidance"] == "A-09 other-run"
 
 
-def test_attach_accepted_but_stripped_is_skip_for_every_persona():
+def test_attach_accepted_but_stripped_skips_except_successful_outsider_update():
     for persona in ("clinician", "pii_reader", "outsider"):
         api = Api()
         original = api.do
@@ -274,7 +289,10 @@ def test_attach_accepted_but_stripped_is_skip_for_every_persona():
             return out
         api.client.api_client.do = call
         status, observation, ev = api.probe(persona)
-        assert status == "SKIP" and observation == "update accepted but MCP attachment not persisted"
+        if persona == "outsider":
+            assert status == "FAIL" and observation == "CAN RUN caller could edit the agent"
+        else:
+            assert status == "SKIP" and observation == "update accepted but MCP attachment not persisted"
         assert not ev["exact_service_present"]
 
 
@@ -393,3 +411,191 @@ def test_attach_stale_update_with_competing_proposal_is_skip_and_preserved():
     assert status == "SKIP" and "concurrently" in observation
     assert not ev["own_entry_present"] and not api.writes
     assert api.state["data_sources"]["mcp_connections"][0]["guidance"] == "A-09 competing-run"
+
+
+def test_attach_stripped_marker_is_supported_only_under_exact_match():
+    for persona in ("clinician", "pii_reader", "outsider"):
+        api = Api()
+        original = api.do
+        def call(method, path, **kwargs):
+            out = original(method, path, **kwargs)
+            if method == "PATCH" and len(api.writes) == 1:
+                api.state["data_sources"]["mcp_connections"][0].pop("guidance")
+            return out
+        api.client.api_client.do = call
+        status, observation, ev = api.probe(persona)
+        assert status == ("SKIP" if persona == "clinician" else "FAIL"), (status, ev)
+        if persona == "clinician":
+            assert "marker not supported" in observation
+        assert ev["marker_not_supported"] and ev["restore_success"] and api.state == BASE
+
+
+def test_attach_rejected_guidance_retries_once_without_field_and_cleans_up():
+    for persona in ("clinician", "pii_reader", "outsider"):
+        api = Api()
+        original = api.do
+        attempts = []
+        def call(method, path, **kwargs):
+            if method == "PATCH":
+                proposed = json.loads(kwargs["body"]["serialized_space"])
+                attempts.append(proposed)
+                if "guidance" in next(iter(proposed.get("data_sources", {}).get("mcp_connections", [])), {}):
+                    raise ValueError("Unknown field guidance")
+            return original(method, path, **kwargs)
+        api.client.api_client.do = call
+        status, observation, ev = api.probe(persona)
+        assert status == ("SKIP" if persona == "clinician" else "FAIL"), (status, ev)
+        assert ev["guidance_retry"] and ev["marker_not_supported"] and ev["restore_success"]
+        assert "guidance" not in attempts[1]["data_sources"]["mcp_connections"][0]
+        assert len(attempts) == 3 and api.state == BASE  # rejected save, markerless save, cleanup
+
+
+def test_attach_rejected_marker_does_not_retry_other_errors_or_loop():
+    api = Api()
+    attempts = []
+    original = api.do
+    def call(method, path, **kwargs):
+        if method == "PATCH":
+            attempts.append(kwargs["body"])
+            raise ValueError("Unknown field guidance" if len(attempts) == 1 else "invalid request")
+        return original(method, path, **kwargs)
+    api.client.api_client.do = call
+    assert api.probe("clinician")[0] == "SKIP" and len(attempts) == 2 and api.state == BASE
+
+
+def test_attach_markerless_field_loss_never_authorizes_service_only_cleanup():
+    api = Api()
+    original = api.do
+    def call(method, path, **kwargs):
+        out = original(method, path, **kwargs)
+        if method == "PATCH":
+            api.state["data_sources"]["mcp_connections"][0].pop("guidance", None)
+            api.state.pop("config", None)
+        return out
+    api.client.api_client.do = call
+    status, _, ev = api.probe("clinician")
+    assert status == "FAIL" and not ev["marker_not_supported"] and not ev["restore_success"]
+    assert len(api.writes) == 1 and api.state["data_sources"]["mcp_connections"]
+
+
+def _teardown_intent_gate(w, rows):
+    from pathlib import Path
+    from genie_attach import intent_absent
+    from checks import has_proof
+    source = (Path(__file__).parents[1] / "notebooks" / "99_teardown.py").read_text()
+    gate = source[source.index('resolved_intents = '):source.index('for attach_kind in (')]
+    namespace = dict(w=w, by=rows, json=json, has_proof=has_proof, intent_absent=intent_absent,
+                     manual=[], failures=[], blocked_attach_connections=set())
+    exec(compile(gate, "99_teardown:intents", "exec"), namespace)
+    return namespace
+
+
+class IntentManifest:
+    def __init__(self, crash=False):
+        self.rows = {}
+        self.crash = crash
+
+    def proven(self, *args):
+        return True
+
+    def add(self, kind, obj, detail):
+        self.rows.setdefault(kind, []).append({"object_id": obj, "detail": json.dumps(detail)})
+
+    def record_created(self, kind, obj, detail):
+        if self.crash:
+            raise ValueError("crashed before creation receipt")
+        self.add(kind, obj, {**detail, "confirmed_absent_before": True})
+
+
+def test_attach_failed_named_create_resolves_absent_and_unblocks_teardown():
+    from databricks.sdk.errors import NotFound
+    man = IntentManifest()
+    calls = []
+    def do(method, path, **kwargs):
+        calls.append((method, path))
+        if method == "GET":
+            raise NotFound("absent")
+        raise ValueError("registration unavailable")
+    w = NS(api_client=NS(do=do))
+    try:
+        create_service(w, man, FIXTURE["service"], "cat.tools.conn")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("create failure hidden")
+    assert man.rows["attach_intent_absent"][0]["object_id"] == FIXTURE["service"]
+    assert json.loads(man.rows["attach_intent_absent"][0]["detail"])["state"] == "resolved_absent"
+    result = _teardown_intent_gate(w, man.rows)
+    assert not result["failures"] and not result["manual"] and not result["blocked_attach_connections"]
+    # Pre-fix intents without the resolved-absent receipt also clear on exact-name GET 404 at teardown.
+    result = _teardown_intent_gate(w, {"attach_intent": man.rows["attach_intent"]})
+    assert not result["failures"] and not result["manual"]
+    assert all(path.endswith(FIXTURE["service"]) for method, path in calls if method == "GET")
+    assert all(method != "DELETE" for method, _ in calls)
+
+
+def test_attach_created_without_receipt_stays_manual_and_keeps_connection():
+    from databricks.sdk.errors import NotFound
+    man = IntentManifest(crash=True)
+    exists = False
+    def do(method, path, **kwargs):
+        nonlocal exists
+        assert method != "DELETE"
+        if method == "POST":
+            exists = True
+            return {}
+        if not exists:
+            raise NotFound("absent")
+        return {"config": {"source_connection": {"name": "connections/cat.tools.conn"}}}
+    w = NS(api_client=NS(do=do))
+    try:
+        create_service(w, man, FIXTURE["service"], "cat.tools.conn")
+    except ValueError as error:
+        assert "crashed before creation receipt" in str(error)
+    else:
+        raise AssertionError("receipt failure hidden")
+    assert "attach_intent_absent" not in man.rows and "attach_mcp" not in man.rows
+    result = _teardown_intent_gate(w, man.rows)
+    assert result["failures"] and result["manual"] and "cat.tools.conn" in result["blocked_attach_connections"]
+
+
+def test_attach_absence_requires_structured_exact_get_for_intents():
+    from databricks.sdk.errors import NotFound
+    from genie_attach import intent_absent, resolve_failed_intent
+    for operation, obj in (("create MCP", FIXTURE["service"]), ("create connection", "cat.tools.conn")):
+        man = IntentManifest()
+        def do(method, path, **kwargs):
+            assert method == "GET" and path.endswith(obj)
+            raise NotFound("absent")
+        resolve_failed_intent(NS(api_client=NS(do=do)), man, obj, {"operation": operation})
+        assert "attach_intent_absent" in man.rows
+        def ambiguous(*args, **kwargs):
+            raise ValueError("404 in an unrelated message")
+        assert not intent_absent(NS(api_client=NS(do=ambiguous)), {
+            "object_id": obj, "detail": json.dumps({"operation": operation})})
+    assert not intent_absent(NS(), {"object_id": "unique title", "detail": '{"operation":"create agent"}'})
+
+
+def test_attach_all_facilities_group_validated_before_fixture_creation():
+    import ast
+    from pathlib import Path
+    from checks import principal
+    source = (Path(__file__).parents[1] / "notebooks" / "17_genai_setup.py").read_text()
+    tree = ast.parse(source)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "attach_fixture")
+    groups = next(n for n in tree.body if isinstance(n, ast.Assign) and
+                  any(isinstance(t, ast.Tuple) and any(isinstance(e, ast.Name) and e.id == "G_ALL"
+                      for e in t.elts) for t in n.targets))
+    events = []
+    namespace = dict(principal=principal, dbutils=NS(widgets=NS(get=lambda key:
+                     "" if key == "all_facilities_group" else "valid-group")),
+                     man=NS(add=lambda *args: events.append("intent")),
+                     lab_connection=lambda *args: events.append("create"))
+    try:
+        exec(compile(ast.Module(body=[groups, node], type_ignores=[]), "17_genai_setup:groups", "exec"), namespace)
+        namespace["attach_fixture"]()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("empty all_facilities_group accepted")
+    assert not events

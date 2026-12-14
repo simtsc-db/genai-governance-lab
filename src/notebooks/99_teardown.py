@@ -245,7 +245,7 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
 
 # COMMAND ----------
 # Remove receipted ACL entries before trashing the dedicated agent.
-from genie_attach import delete_fixture
+from genie_attach import delete_fixture, intent_absent
 
 def proven(it):
     """Only rows with the proof marker (absent before, present after; not marked unproven) are acted on."""
@@ -318,7 +318,11 @@ resolved_intents = {it["object_id"] for k in ("connection", "attach_mcp") for it
                     if has_proof(it.get("detail"))}
 resolved_intents.update(json.loads(it.get("detail") or "{}").get("intent")
                         for it in by.get("attach_agent", []) if has_proof(it.get("detail")))
+resolved_intents.update(it["object_id"] for it in by.get("attach_intent_absent", [])
+                        if json.loads(it.get("detail") or "{}").get("state") == "resolved_absent")
 for item in by.get("attach_intent", []):
+    if item["object_id"] not in resolved_intents and intent_absent(w, item):
+        resolved_intents.add(item["object_id"])  # exact GET 404: resolve without deleting anything
     if item["object_id"] not in resolved_intents:
         manual.append(f"unfinished A-09 creation intent {item['object_id']}: inspect for leaked fixture; no deletion proof")
         failures.append({"step": f"resolve A-09 creation intent {item['object_id']}",

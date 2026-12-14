@@ -167,23 +167,32 @@ For UI checks, use signed-in test users rather than the automated service princi
    the service; the existing lab grants provide USE CATALOG/SCHEMA. PII readers' effective service grants
    are checked immediately before attempting attachment for the SP, both persona groups and `account users`,
    including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
+   Setup records the facilitator's actual baseline `serialized_space` and its plain-GET etag in the fixture.
    A clinician PASS requires successful save, exact service readback and baseline restoration with a fresh etag.
    A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
    persisted MCP is FAIL, **attach not enforced at save time**, followed by cleanup. An accepted update that
-   strips the MCP is SKIP (**update accepted but MCP attachment not persisted**). An outsider PASS requires
-   a CAN EDIT/CAN MANAGE refusal on the agent, either on builder-only serialized GET or on update, and
-   unchanged readback. CAN_RUN-only GETs compare etags without requesting serialized_space. Generic errors, stale etags,
+   strips the MCP is SKIP (**update accepted but MCP attachment not persisted**) for clinician/PII-reader legs.
+   The outsider PATCHes the facilitator baseline plus its own MCP entry using a fresh plain-GET etag.
+   An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent and unchanged
+   plain-GET etag readback. A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
+   followed by cleanup of its own entry; inaccessible cleanup is recorded as pending. Generic errors, stale etags,
    preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the
    example server must be reachable. Each proposed entry carries a unique per-attempt guidance marker;
-   cleanup removes only that entry with a fresh etag and preserves concurrent changes. An unrecognized marker
-   makes attachment attribution inconclusive for a negative leg. Clinician readback
-   must preserve all proposed fields except server display metadata. Inspect `restore_success` and
+   cleanup removes only that entry with a fresh etag and preserves concurrent changes. If the server rejects
+   the guidance field, retry once without it after confirming the baseline/etag is unchanged. If the marker
+   is stripped or omitted on that retry, only an exact whole-definition match to baseline plus that one
+   service (apart from display metadata) permits cleanup by service name. The clinician records SKIP,
+   **marker not supported**, for that exact markerless case. Other changes prevent this fallback; foreign
+   markers remain inconclusive for negative-leg attribution. Clinician readback otherwise must preserve
+   all proposed fields except server display metadata. Inspect `restore_success` and
    `restore_error` in **A-09 result evidence**: the collector ignores its `cleanup_pending` log entries when
    collecting probe objects, because the facilitator manifest owns these fixtures. Teardown removes only
    creation-proven fixtures and receipted ACL entries. A-08 remains manual because invocation is a separate
    control requiring signed-in users and a real tool, neither established by saving a source.
-   Creation intents are recorded before creating the A-09 fixtures. An unresolved intent keeps the manifest
-   for manual recovery; it never authorizes deletion by name/title alone. Teardown removes receipted ACL
+   Creation intents are recorded before creating the A-09 fixtures. After a failed create, an exact-name
+   structured GET→404 records a resolved-absent receipt. Teardown also resolves pending named intents on
+   exact GET→404, deleting nothing. Existing resources or ambiguous lookups keep the intent and manifest
+   for manual recovery; an intent never authorizes deletion by name/title alone. Teardown removes receipted ACL
    entries before trashing the disposable agent, then verifies MCP deletion with GET→404 before dropping
    its connection. A crash before the agent ID receipt can still need manual recovery using its unique title.
 
@@ -196,7 +205,7 @@ For UI checks, use signed-in test users rather than the automated service princi
 | A-03 CAN RUN required | allowed | allowed | denied |
 | A-04 only masked notes reach Genie (needs a non-empty answer) | no cleartext NRIC | no cleartext NRIC | denied |
 | A-08 an attached MCP needs EXECUTE (MANUAL, the A-08 MCP) | allowed: the tool step ran and the answer contains the tool's exact output from AI Playground | denied: an authorization error naming the A-08 MCP and `EXECUTE` | denied: the agent refuses with an error naming its CAN RUN permission |
-| A-09 saving an MCP attachment (automated) | exact proposed service/configuration persisted and baseline restored | EXECUTE refusal on the MCP; unchanged state (persisted attachment is FAIL; accepted-but-stripped is SKIP) | CAN EDIT/CAN MANAGE refusal on builder GET or update; etag/state unchanged |
+| A-09 saving an MCP attachment (automated) | exact proposed service/configuration persisted and baseline restored; marker unsupported → SKIP | EXECUTE refusal on the MCP; unchanged state (persisted attachment is FAIL; accepted-but-stripped is SKIP) | UPDATE refused for CAN EDIT/CAN MANAGE; plain etag unchanged (GET refusal alone is SKIP; successful UPDATE is FAIL) |
 
 For A-08, anything else is *inconclusive*, never a denial: a timeout, an argument error, *tool unavailable*, a missing tool step, or an error that names neither the A-08 MCP and `EXECUTE` nor (outsider) CAN RUN.
 

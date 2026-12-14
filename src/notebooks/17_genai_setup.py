@@ -58,7 +58,7 @@ VS, AGENT, EMB = (dbutils.widgets.get(k) for k in ("vs_endpoint", "agent_endpoin
 for v in (VS, AGENT, EMB):
     if v:
         name(v, "endpoint name")
-G_CLIN, G_PII, G_OUT = (principal(dbutils.widgets.get(k), k) for k in ("clinicians_group", "pii_readers_group", "outsiders_group"))
+G_CLIN, G_PII, G_OUT, G_ALL = (principal(dbutils.widgets.get(k), k) for k in ("clinicians_group", "pii_readers_group", "outsiders_group", "all_facilities_group"))
 w = WorkspaceClient()
 man = Manifest(spark, C, S, "17_genai_setup", suite_run_id(dbutils))
 legacy = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
@@ -401,14 +401,18 @@ step("chat_rate_limit", chat_rate_limit)
 # MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
 
 # COMMAND ----------
-from genie_attach import create_service, create_agent, grant_execute
+from genie_attach import create_service, create_agent, grant_execute, snapshot, outsider_get, resolve_failed_intent
 
 def attach_fixture():
     # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
     import uuid
     suffix = uuid.uuid4().hex[:8]
     man.add("attach_intent", f"{C}.{S}_tools.attach_{suffix}_conn", {"operation": "create connection"})
-    connection, owned = lab_connection(f"attach_{suffix}_conn", "Governance lab disposable A-09 connection")
+    try:
+        connection, owned = lab_connection(f"attach_{suffix}_conn", "Governance lab disposable A-09 connection")
+    except Exception:
+        resolve_failed_intent(w, man, f"{C}.{S}_tools.attach_{suffix}_conn", {"operation": "create connection"})
+        raise
     if not owned:
         raise ValueError("attach connection lacks creation proof")
     service = f"{C}.{S}_tools.attach_{suffix}_mcp"
@@ -424,8 +428,12 @@ def attach_fixture():
                     lambda entries: w.permissions.update("genie", sid, access_control_list=[
                         AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
     grant_execute(w, man, service, G_CLIN)
-    return json.dumps({"space_id": sid, "service": service,
-                       "pii_groups": [G_PII, principal(dbutils.widgets.get("all_facilities_group"))]})
+    baseline, baseline_etag = snapshot(w.api_client.do, sid)
+    plain_etag = outsider_get(w, sid)
+    if baseline_etag != plain_etag:
+        raise ValueError("agent changed while recording facilitator baseline")
+    return json.dumps({"space_id": sid, "service": service, "pii_groups": [G_PII, G_ALL],
+                       "baseline_serialized_space": json.dumps(baseline), "baseline_etag": plain_etag})
 
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 
