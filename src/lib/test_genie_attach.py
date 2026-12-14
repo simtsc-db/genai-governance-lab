@@ -95,13 +95,25 @@ def test_attach_negative_success_is_failure_and_restored():
 def test_attach_effective_execute_skips_before_update():
     api = Api(execute=True)
     assert api.probe("pii_reader")[0] == "SKIP" and not api.writes
-    for response in ({}, {"privilege_assignments": [], "next_page_token": "next"}):
+    for response in (None, [], {"privilege_assignments": [], "next_page_token": "next"}, {"next_page_token": "n"}):
         try:
             effective_execute(lambda *a, **k: response, FIXTURE["service"], "app", ["pii-group"])
         except ValueError:
             pass
         else:
             raise AssertionError("incomplete grants must not establish absence")
+
+
+def test_effective_execute_reads_the_live_empty_response_as_no_grants():
+    """Live on ai-lab: effective-permissions?principal=<no privileges> returns {} (SP, pii groups, account users)."""
+    calls = []
+    def api(method, path, query=None, **k):
+        calls.append(query["principal"])
+        return {"privilege_assignments": [{"principal": "clin", "privileges": [{"privilege": "EXECUTE"}]}]} \
+            if query["principal"] == "clin" else {}
+    assert effective_execute(api, FIXTURE["service"], "app", ["pii-group", "all-facilities"]) is False
+    assert calls == ["app", "pii-group", "all-facilities", "account users"]
+    assert effective_execute(api, FIXTURE["service"], "app", ["clin"]) is True
 
 
 def test_attach_missing_etag_and_dirty_baseline_skip():
@@ -889,7 +901,8 @@ def test_setup_execute_holders_need_complete_grants_and_service_id():
         {"principal": "reader", "privileges": [{"privilege": "BROWSE"}]}]},
         {"id": "u1", "effective_owner": "admin"}), "c.s.m")
     assert sid == "u1" and holders == ["admin", "clin"]
-    for effective, service in [({}, {"id": "u1"}), ({"privilege_assignments": [], "next_page_token": "n"}, {"id": "u1"}),
+    assert execute_holders(api({}, {"id": "u1", "effective_owner": "admin"}), "c.s.m") == ("u1", ["admin"])  # live {}
+    for effective, service in [(None, {"id": "u1"}), ({"privilege_assignments": [], "next_page_token": "n"}, {"id": "u1"}),
                                ({"privilege_assignments": []}, {})]:
         try:
             execute_holders(api(effective, service), "c.s.m")
@@ -922,8 +935,9 @@ def _facilitator_api(holders=(), owner="admin", per_principal=(), fail=False, se
             if who is None:
                 return {"privilege_assignments": [{"principal": h, "privileges": [{"privilege": "EXECUTE"}]}
                                                   for h in holders]}
-            return {"privilege_assignments": [{"principal": who, "privileges": [{"privilege": "EXECUTE"}]}]
-                    if who in per_principal else []}
+            # live shape: a principal without privileges gets {} (no privilege_assignments key at all)
+            return {"privilege_assignments": [{"principal": who, "privileges": [{"privilege": "EXECUTE"}]}]} \
+                if who in per_principal else {}
         return {"id": service_id, "effective_owner": owner}
     return api
 

@@ -78,16 +78,22 @@ def restore_attach(w, sid, baseline, proposed):
         raise ValueError("own attachment removed; other changes preserved; baseline not restored")
 
 
+def grant_list(result):
+    """The privilege_assignments of a complete grants response. Seen live: a principal without any privilege gets {}
+    (proto3 omits the empty list), so a dict without the key is empty; a page token or a non-dict is incomplete."""
+    if not isinstance(result, dict) or result.get("next_page_token"):
+        raise ValueError("effective grants incomplete; cannot establish negative EXECUTE")
+    return result.get("privilege_assignments") or []
+
+
 def effective_execute(api, service, principal, groups):
     if not groups:
         raise ValueError("persona groups missing; effective EXECUTE ambiguous")
     for who in dict.fromkeys([principal, *groups, "account users"]):
         # Effective permissions on the service include catalog/schema inheritance for this principal/group.
         result = api("GET", f"{UC}/effective-permissions/mcp_service/{service}", query={"principal": who})
-        if "privilege_assignments" not in result or result.get("next_page_token"):
-            raise ValueError("effective grants incomplete; cannot establish negative EXECUTE")
         if any(p.get("privilege", "").upper() in ("EXECUTE", "ALL_PRIVILEGES", "OWN")
-               for a in result["privilege_assignments"] or [] for p in a.get("privileges", []) or []):
+               for a in grant_list(result) for p in a.get("privileges", []) or []):
             return True
     return False
 
@@ -100,9 +106,9 @@ def execute_holders(api, service):
     plus its effective owner. A persona without any privilege on the service can't read this itself."""
     raw = api("GET", f"{UC}/mcp-services/{service}")
     result = api("GET", f"{UC}/effective-permissions/mcp_service/{service}")
-    if "privilege_assignments" not in result or result.get("next_page_token") or not raw.get("id"):
-        raise ValueError("effective grants or service id incomplete; cannot establish negative EXECUTE")
-    holders = {a.get("principal") for a in result["privilege_assignments"] or []
+    if not raw.get("id"):
+        raise ValueError("service id missing; cannot establish negative EXECUTE")
+    holders = {a.get("principal") for a in grant_list(result)
                if any(p.get("privilege", "").upper() in EXECUTE_HELD for p in a.get("privileges", []) or [])}
     return raw["id"], sorted(h for h in holders | {raw.get("effective_owner")} if h)
 
