@@ -298,6 +298,8 @@ for it in by.get("connection_grant", []):
         continue
     owned_conn_grants.add((conn, who, priv))
     def revoke_conn_grant(c=conn, g=principal(who), pv=priv):
+        if not conn_exists(c):          # a resumed teardown: the grant went with the connection (structured 404)
+            return
         api("PATCH", f"{UC}/permissions/connection/{c}", body={"changes": [{"principal": g, "remove": [pv]}]})
         if (g, pv) in conn_privs(c):
             raise RuntimeError(f"{pv} for {g} still granted on {c} after REVOKE")
