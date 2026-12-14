@@ -6,7 +6,7 @@
 # (jobs update) after it created or bound the personas, and re-asserts it before every run, because a redeploy resets
 # it. The deployer needs the Service Principal User role on each persona; the runner grants it. Run any other way, the
 # jobs run as the deployer and the probe's identity guard records SKIP: personas never silently run as the deployer.
-x-probe-params: &probe_params {persona: clinician, catalog: "${var.catalog}", schema: "${resources.schemas.lab.name}", fm_endpoint: "${var.fm_endpoint}", chat_model: "${var.chat_model}", resource_prefix: "${var.prefix}"}
+x-probe-params: &probe_params {persona: clinician, catalog: "${var.catalog}", schema: "${resources.schemas.lab.name}", fm_endpoint: "${var.fm_endpoint}", chat_model: "${var.chat_model}", resource_prefix: "${var.prefix}", fm_service: "${var.fm_service}"}
 x-probe-job-params: &probe_job_params
   - {name: suite_run_id, default: ""}
   - {name: warehouse_id, default: "${var.warehouse_id}"}

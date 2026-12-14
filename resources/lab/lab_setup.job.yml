@@ -57,3 +57,4 @@ targets:
                   schema: ${resources.schemas.lab.name}
                   resource_prefix: ${var.prefix}
                   embedding_model: ${var.embedding_model}
+                  model_serving_test: ${var.model_serving_test}

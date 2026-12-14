@@ -49,6 +49,11 @@ Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO /
 | 3 Models & Gateway | B-07 | Default access to Databricks-provided models and MCPs (system.ai) recorded | admin: recorded; restrict if not every user may use every built-in model and MCP | | | | | |
 | 3 Models & Gateway | B-08 | Enforce Unity Gateway is on (databricks-* pay-per-token endpoints disabled; no NEW external-model or provisioned-throughput serving endpoints outside Unity Gateway; existing ones stay queryable) | admin: on (MANUAL if not offered or not readable: Settings > Advanced); then inventory existing external-model / provisioned-throughput endpoints (system.serving.served_entities or the serving endpoint list) | | | | | |
 | 3 Models & Gateway | B-09 | Legacy AI endpoint inventory: no external-model, provisioned-throughput or other AI serving endpoints exist right now | admin: none, as a workspace admin with every endpoint classified (PASS); INFO lists other AI endpoints to migrate; MANUAL if non-admin or classification incomplete. Usage history is supplementary | | | | | |
+| 3 Models & Gateway | B-13 | Registering a new UC model needs CREATE MODEL on the schema | clinician: denied; pii_reader: denied; outsider: denied | | | | | |
+| 3 Models & Gateway | B-14 | A new version of an existing UC model needs ownership or CREATE MODEL VERSION (EXECUTE is not enough) | clinician: denied; pii_reader: denied; outsider: denied | | | | | |
+| 3 Models & Gateway | B-15 | An existing UC model still loads and batch-scores with EXECUTE (exact predictions on the seeded rows) | clinician: allowed; pii_reader: denied; outsider: denied | | | | | |
+| 3 Models & Gateway | B-16 | A Databricks-provided model (system.ai) still answers through Unity Gateway and ai_query | clinician: allowed; pii_reader: allowed; outsider: allowed | | | | | |
+| 3 Models & Gateway | B-17 | Creating a new Unity Gateway model service needs CREATE SERVICE on the schema | clinician: denied; pii_reader: denied; outsider: denied | | | | | |
 | 4 Genie | A-01 | Genie answer applies the column mask | clinician: masked; pii_reader: cleartext; outsider: denied | | | | | |
 | 4 Genie | A-02 | Genie answer applies the row filter | clinician: 1 facility; pii_reader: 4 facilities; outsider: denied | | | | | |
 | 4 Genie | A-03 | No CAN RUN on the Genie Agent means no answer | clinician: allowed; pii_reader: allowed; outsider: denied | | | | | |
@@ -60,6 +65,7 @@ Result: PASS / FAIL / SKIP / MANUAL / INFO / PENDING / MISSING. Use the **INFO /
 | 5 Agents, MCP & Search | B-04 | Registering an MCP service needs CREATE SERVICE and USE CONNECTION | clinician: denied; pii_reader: denied; outsider: denied | | | | | |
 | 5 Agents, MCP & Search | B-04b | An approved builder can register an MCP service on a connection it was granted | clinician: allowed; pii_reader: denied; outsider: denied | | | | | |
 | 5 Agents, MCP & Search | B-05 | Creating a classic serving endpoint with an external model (route outside Unity Gateway) | clinician: denied; pii_reader: denied; outsider: denied | | | | | |
+| 5 Agents, MCP & Search | B-18 | The classic model served on an endpoint answers only with CAN QUERY (optional: model_serving_test) | clinician: allowed; pii_reader: denied; outsider: denied | | | | | |
 | 5 Agents, MCP & Search | V-01 | Vector Search index access needs SELECT on the index | clinician: allowed; pii_reader: allowed; outsider: denied | | | | | |
 | 5 Agents, MCP & Search | V-02 | Retrieval returns only masked text (index built from the masked notes; needs at least one hit) | clinician: no cleartext PII in results; pii_reader: no cleartext PII in results; outsider: denied | | | | | |
 | 5 Agents, MCP & Search | T-01 | Agent tool over MCP: only groups with EXECUTE on the UC function can call it (exact tool and value; an unlisted tool is called directly, else INFO) | clinician: allowed; pii_reader: denied; outsider: denied | | | | | |

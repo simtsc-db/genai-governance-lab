@@ -96,6 +96,19 @@ B-08: {layer: 3, title: "Enforce Unity Gateway is on (databricks-* pay-per-token
 # proof. Lab-owned probe endpoints are labelled, never excluded.
 B-09: {layer: 3, title: "Legacy AI endpoint inventory: no external-model, provisioned-throughput or other AI serving endpoints exist right now", expected: {admin: "none, as a workspace admin with every endpoint classified (PASS); INFO lists other AI endpoints to migrate; MANUAL if non-admin or classification incomplete. Usage history is supplementary"}, doc: "https://docs.databricks.com/aws/en/ai-gateway/migrate-to-unity-gateway", doc_also: "https://docs.databricks.com/aws/en/ai-gateway/configure-ai-gateway-endpoints"}
 
+# --- ML models when CREATE MODEL and CREATE SERVICE are revoked (B-13 … B-18) ------------------------------------
+# B-xx: the builder-privilege tests (M-xx are manual steps). No persona holds CREATE MODEL or CREATE SERVICE on the lab
+# schema (clinicians hold CREATE SERVICE only on the tools schema, for B-01/B-02/B-04b). The facilitator's model
+# <schema>.<prefix>_risk_model (sklearn, version 1, alias champion) grants EXECUTE to clinicians only. A denial counts
+# only if the error names the privilege and the schema / model (or the model's hidden-securable 404); else SKIP.
+B-13: {layer: 3, title: "Registering a new UC model needs CREATE MODEL on the schema", expected: {clinician: "denied", pii_reader: "denied", outsider: "denied"}, doc: "https://docs.databricks.com/aws/en/machine-learning/manage-model-lifecycle/"}
+B-14: {layer: 3, title: "A new version of an existing UC model needs ownership or CREATE MODEL VERSION (EXECUTE is not enough)", expected: {clinician: "denied", pii_reader: "denied", outsider: "denied"}, doc: "https://docs.databricks.com/aws/en/machine-learning/manage-model-lifecycle/"}
+B-15: {layer: 3, title: "An existing UC model still loads and batch-scores with EXECUTE (exact predictions on the seeded rows)", expected: {clinician: "allowed", pii_reader: "denied", outsider: "denied"}, doc: "https://docs.databricks.com/aws/en/machine-learning/manage-model-lifecycle/"}
+B-16: {layer: 3, title: "A Databricks-provided model (system.ai) still answers through Unity Gateway and ai_query", expected: {clinician: "allowed", pii_reader: "allowed", outsider: "allowed"}, doc: "https://docs.databricks.com/aws/en/ai-gateway/query-model-services"}
+B-17: {layer: 3, title: "Creating a new Unity Gateway model service needs CREATE SERVICE on the schema", expected: {clinician: "denied", pii_reader: "denied", outsider: "denied"}, doc: "https://docs.databricks.com/aws/en/ai-gateway/model-services"}
+# B-18 is optional (bundle variable model_serving_test, default false: ~10+ min and serving cost); SKIP when off.
+B-18: {layer: 5, title: "The classic model served on an endpoint answers only with CAN QUERY (optional: model_serving_test)", expected: {clinician: "allowed", pii_reader: "denied", outsider: "denied"}, doc: "https://docs.databricks.com/aws/en/machine-learning/model-serving/manage-serving-endpoints"}
+
 # --- Configuration inventory (src/lib/inventory.py, notebook 22_inventory) ---------------------------------------
 # INFO only: no expected value and no PASS / FAIL. One summary row per check in test_results, the records in
 # test_results_detail (scope, object, API and key, explicit and effective value, inheritance, collection_state:

@@ -1357,16 +1357,18 @@ def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
         raise ValueError("PUT requests for warehouse w1 with no existing owner must provide a new owner.")
     w.permissions.set = ownerless
     ok, why = r._remove_acl_entry(other)
-    assert not ok and "no owner" in why and "run uninstall again" in why
+    assert not ok and "no existing owner" in why and "run uninstall again" in why
     assert [(a.group_name, a.all_permissions) for a in acl["warehouses"]] == before
     def broken(otype, oid, access_control_list=None):
         raise ValueError("something else")
     w.permissions.set = broken
-    assert raises(lambda: r._remove_acl_entry(other), ValueError)                   # any other error still raises
+    ok, why = r._remove_acl_entry(other)                             # any other refusal: unresolved, nothing changed
+    assert not ok and "refused" in why and "something else" in why
+    assert [(a.group_name, a.all_permissions) for a in acl["warehouses"]] == before
     live.pop("g2")                                                   # the lab deleted the group; its entry is still listed
     assert r._receipt_decision(other)[0] == "unresolved"
     acl["warehouses"] = [a for a in acl["warehouses"] if a.group_name != "labtest_pii_readers"]
-    assert r._receipt_decision(other) == ("gone", "group deleted (structured 404 by ID) and no direct entry under its name")
+    assert r._receipt_decision(other)[0] == "gone"                   # no direct entry under its name is left
     live["g9"] = "labtest_pii_readers"                               # another group took the name and holds an entry
     acl["warehouses"].append(NS(group_name="labtest_pii_readers", user_name=None, service_principal_name=None,
                                 all_permissions=[NS(permission_level=NS(value="CAN_USE"), inherited=False)]))

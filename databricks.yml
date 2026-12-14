@@ -91,6 +91,14 @@ variables:
   embedding_model:
     description: Embedding endpoint for the lab's vector search index.
     default: databricks-qwen3-embedding-0-6b
+  fm_service:
+    description: Databricks-provided model service (system.ai) B-16 calls through Unity Gateway and ai_query.
+    default: system.ai.claude-sonnet-4-6
+  model_serving_test:
+    description: >-
+      "true" adds B-18: serve the lab's classic model on the endpoint <prefix>-risk-model (scale to zero) and query it.
+      Off by default: the endpoint takes ~10+ min to become ready and costs serving time.
+    default: "false"
 
 targets:
   # Read-only check of an existing workspace. Deploys only the results schema (no grants), <prefix>_audit and the

@@ -23,7 +23,7 @@ use the recorded observation and evidence to make that comparison. See the
 | 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, A-09, M-07, M-08 |
 | 1:10 | 3 Models, Unity Gateway, AI Functions | G-01 … G-03, F-01 … F-03, M-04, M-05, M-09 |
 | 1:30 | 5 Agents, Search, MCP, Apps | V-01, V-02, T-01, T-02, S-01, X-01, R-01, M-10 … M-12 |
-| 1:45 | Who can build AI services | B-01 … B-09, M-13, M-14 |
+| 1:45 | Who can build AI services | B-01 … B-09, B-13 … B-18, M-13, M-14 |
 | 1:55 | 6–7 Cost and audit | C-01, C-02, O-01 … O-03, G-04 |
 | 2:05 | Wrap-up (ends 2:15) | sign-off, teardown plan |
 
@@ -313,6 +313,18 @@ dummy MCP connections: `lab_mcp_conn` has no persona `USE CONNECTION` grants (B-
 | B-04 register an MCP service on an existing connection | denied (no USE CONNECTION); SKIP if the error is a generic 403 that names neither the privilege nor the connection. If B-04b is allowed, the evidence notes that CREATE SERVICE + USE CONNECTION is sufficient; the SKIP stays a SKIP | denied | denied |
 | B-04b register an MCP service on the builders' connection (granted USE CONNECTION) | allowed (CREATE SERVICE + USE CONNECTION; tests creation, not listing tools) | denied | denied |
 | B-05 classic serving endpoint with an external model | if *Enforce Unity Gateway* is on, denied with the enforcement error naming the probe endpoint (generic 403 is SKIP); if off, creation can succeed with Workspace access | same | same |
+
+**ML models with `CREATE MODEL` and `CREATE SERVICE` revoked (B-13 … B-18).** Nobody holds either privilege on the lab
+schema; the facilitator's model `<prefix>_risk_model` (alias `champion`) grants `EXECUTE` to clinicians only.
+
+| Test | clinician | pii_reader | outsider |
+|---|---|---|---|
+| B-13 register a new UC model in the lab schema | denied (no CREATE MODEL) | denied | denied |
+| B-14 add a version to the lab's model | denied (EXECUTE only; needs ownership or CREATE MODEL VERSION) | denied | denied |
+| B-15 load the lab's model and batch-score the seeded rows | allowed (EXECUTE; exact predictions) | denied | denied |
+| B-16 a `system.ai` model through Unity Gateway and `ai_query` | allowed | allowed | allowed |
+| B-17 create a Unity Gateway model service in the lab schema | denied (no CREATE SERVICE there) | denied | denied |
+| B-18 query the lab model's serving endpoint (optional, `model_serving_test=true`) | allowed (CAN QUERY) | denied | denied |
 
 **Audit observations**
 

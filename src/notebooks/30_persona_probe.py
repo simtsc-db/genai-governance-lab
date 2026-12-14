@@ -21,7 +21,7 @@
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
 
 # COMMAND ----------
-# MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml databricks-mcp
+# MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml databricks-mcp "mlflow-skinny[databricks]" scikit-learn
 
 # COMMAND ----------
 dbutils.library.restartPython()
@@ -41,6 +41,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 import re
+from checks import (prediction_verdict, plain_values)
 from checks import (Recorder, classify, error_kind, first_line, compare_fixture, facility_label, fixture_row, masked,
                     all_fixture_nrics, FIXTURE_IDS, MASKED_RE, NRIC_RE, PROBE_LOG_DDL, name, q, pii_leaks,
                     suite_run_id, lab_names, synthetic_sentence, patient_label)
@@ -51,7 +52,7 @@ for k, d in [("persona", "clinician"), ("catalog", "main"), ("schema", "genie_go
              ("genie_space_id", ""), ("gateway_endpoint", ""), ("allow_human", "false"), ("warehouse_id", ""),
              ("expected_policy", ""), ("fm_endpoint", "databricks-claude-sonnet-4-6"),
              ("chat_model", "models/system.ai.databricks-claude-sonnet-4-6"), ("resource_prefix", "lab"),
-             ("expected_principal", "")]:
+             ("expected_principal", ""), ("fm_service", "system.ai.claude-sonnet-4-6")]:
     dbutils.widgets.text(k, d)
 N = lab_names(dbutils.widgets.get("resource_prefix"))
 CHAT_MODEL = dbutils.widgets.get("chat_model").strip()
@@ -695,8 +696,10 @@ else:
         lambda state, detail: log_probe("A-09", "genie-attach", attach_fixture["space_id"], state, detail))
     rec.record("A-09", result, observation, evidence)
 
-def attempt(test, kind, obj_name, create, delete, get, privileges, extra_targets=(), note=None):
-    """Returns 'allowed' (created and deletion verified), 'cleanup_pending', or the denial classification."""
+def attempt(test, kind, obj_name, create, delete, get, privileges, extra_targets=(), note=None, parent=None):
+    """Returns 'allowed' (created and deletion verified), 'cleanup_pending', or the denial classification.
+    parent: the securable the object is created in (default: the tools schema BUILD)."""
+    parent = parent or BUILD
     ev = {"probe_object": {"kind": kind, "name": obj_name}, **({"note": note} if note else {})}
     log_probe(test, kind, obj_name, "intent")
     try:
@@ -704,12 +707,12 @@ def attempt(test, kind, obj_name, create, delete, get, privileges, extra_targets
     except Exception as e:
         log_probe(test, kind, obj_name, "create_failed", flat(e)[:300])
         msg = flat(e)[:400]
-        k = classify(msg, targets=[BUILD, *extra_targets], privileges=privileges)
+        k = classify(msg, targets=[parent, *extra_targets], privileges=privileges)
         if k == "unrelated":
             rec.record(test, "SKIP", "generic permission error; the missing privilege is not identifiable from the "
                        f"response (expected it to name {', '.join(privileges)} or the object)", {**ev, "error": msg})
         else:
-            rec.outcome(test, k, {**ev, "error": msg}, what=f"{BUILD} / {', '.join(privileges)}")
+            rec.outcome(test, k, {**ev, "error": msg}, what=f"{parent} / {', '.join(privileges)}")
         return k
     log_probe(test, kind, obj_name, "created")
     try:
@@ -788,5 +791,152 @@ attempt("B-05", "serving-endpoints", EP,
                                                "bearer_token_auth": {"token_plaintext": "lab-dummy"}}}}]}}),
         lambda: api("DELETE", f"/api/2.0/serving-endpoints/{EP}"),
         lambda: api("GET", f"/api/2.0/serving-endpoints/{EP}"), ["workspace-access", "entitlement", "serving endpoint"], [EP])
+
+# COMMAND ----------
+# MAGIC %md ## ML models without CREATE MODEL / CREATE SERVICE (B-13 … B-18)
+# MAGIC No persona holds `CREATE MODEL` or `CREATE SERVICE` on the lab schema (clinicians hold `CREATE SERVICE` only on
+# MAGIC the separate tools schema, for B-01/B-02/B-04b). The facilitator's model `<prefix>_risk_model` grants EXECUTE to
+# MAGIC clinicians only. Each persona, as itself: registers a new model (B-13), adds a version to the lab's model (B-14),
+# MAGIC loads and scores the lab's model on the seeded rows (B-15, PASS only on the exact predictions), calls a
+# MAGIC Databricks-provided model through Unity Gateway and `ai_query` (B-16), creates a model service (B-17) and
+# MAGIC queries the optional serving endpoint (B-18). Creates go through attempt(): intent logged first, deletion verified.
+
+# COMMAND ----------
+LAB_SCHEMA = f"{C}.{S}"
+MODEL = f"{C}.{S}.{N['model']}"
+MODEL_ST = setup.get("model", "")
+MODEL_OK = MODEL_ST == MODEL
+MODEL_SKIP = f"lab model not set up: {MODEL_ST or 'missing'}"
+
+# B-13: register a new UC model in the lab schema (needs CREATE MODEL on the schema)
+PMODEL = f"{LAB_SCHEMA}.probe_{TAG}_{RID}_model"
+attempt("B-13", "models", PMODEL,
+        lambda: api("POST", f"{UC}/models", body={"catalog_name": C, "schema_name": S, "name": PMODEL.split(".")[-1],
+                                                  "comment": "GenAI governance lab probe (B-13); safe to delete"}),
+        lambda: api("DELETE", f"{UC}/models/{PMODEL}"),
+        lambda: api("GET", f"{UC}/models/{PMODEL}"), ["CREATE_MODEL"], parent=LAB_SCHEMA)
+
+# B-14: a new version of the lab's model (needs ownership or CREATE MODEL VERSION on the model). A version created
+# anyway is deleted at once; teardown's delete of the lab model removes any version left with it.
+if not MODEL_OK:
+    rec.record("B-14", "SKIP", MODEL_SKIP)
+else:
+    new_version = {}
+    def create_version():
+        r = api("POST", "/api/2.0/mlflow/unity-catalog/model-versions/create",
+                body={"name": MODEL, "source": setup.get("model_source", ""),
+                      "description": "GenAI governance lab probe (B-14); safe to delete"})
+        new_version["v"] = str(((r or {}).get("model_version") or {}).get("version", ""))
+    attempt("B-14", "model-versions", f"{MODEL}/versions/new",
+            create_version,
+            lambda: api("DELETE", f"{UC}/models/{MODEL}/versions/{name(new_version['v'])}"),
+            lambda: api("GET", f"{UC}/models/{MODEL}/versions/{name(new_version['v'])}"),
+            ["CREATE_MODEL_VERSION", "MANAGE"], parent=MODEL)
+
+def expected_predictions():
+    """The setup's record {"ids": [...], "predictions": [...]} (None if absent or unreadable)."""
+    try:
+        return json.loads(setup.get("model_expected") or "null")
+    except ValueError:
+        return None
+
+def score_result(test, ids, preds, ev):
+    """PASS only on exactly the predictions setup recorded (same rows, same length, same values and types);
+    any difference FAIL; no recorded expectation SKIP."""
+    want = expected_predictions()
+    kind, why = prediction_verdict(want, ids, preds)
+    ev = {**ev, "rows": len(preds), "expected": want, "ids": ids, "predictions": preds, "comparison": why}
+    if kind == "allowed":
+        rec.verdict(test, "allowed", ev)
+    elif kind == "missing":
+        rec.record(test, "SKIP", f"{why} (model_expected)", ev)
+    else:
+        rec.record(test, "FAIL", f"answered, but not with the registered version's predictions: {why}", ev)
+
+# B-15: load the existing model and batch-score the seeded rows (needs EXECUTE on the model)
+if not MODEL_OK:
+    rec.record("B-15", "SKIP", MODEL_SKIP)
+else:
+    import mlflow
+    mlflow.set_tracking_uri("databricks"); mlflow.set_registry_uri("databricks-uc")
+    try:
+        pdf = spark.table(f"{T}.model_features").orderBy("id").toPandas()
+    except Exception as e:
+        pdf = None
+        rec.record("B-15", "SKIP", f"feature table not readable, so a model denial can't be isolated: {first_line(e)}")
+    if pdf is not None:
+        try:
+            pred = mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]])
+            score_result("B-15", plain_values(pdf["id"]), plain_values(pred), {"model": f"{MODEL}@champion"})
+        except Exception as e:
+            msg = flat(e)[:600]
+            rec.outcome("B-15", classify(msg, targets=[MODEL], privileges=["EXECUTE"]), {"error": msg}, what=MODEL)
+
+# B-16: a Databricks-provided model (system.ai model service; EXECUTE inherited) through Unity Gateway and ai_query
+FM_SERVICE = dbutils.widgets.get("fm_service").strip()
+if not SERVICE_RE.fullmatch(FM_SERVICE):
+    raise ValueError(f"fm_service must be a catalog.schema.service name: {FM_SERVICE!r}")
+def fm_gateway():
+    r = requests.post(f"{HOST}/ai-gateway/mlflow/v1/chat/completions", timeout=120,
+                      headers={**w.config.authenticate(), "Content-Type": "application/json"},
+                      json={"model": FM_SERVICE, "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+                            "max_tokens": 10})
+    ev = {"http_status": r.status_code, "body": r.text[:300]}
+    try:
+        text = (r.json().get("choices") or [{}])[0].get("message", {}).get("content") if r.status_code == 200 else None
+    except Exception:
+        text = None
+    if text and str(text).strip():
+        return "allowed", ev
+    if r.status_code in (403, 404):
+        return classify(r.text[:400], targets=[FM_SERVICE], privileges=["EXECUTE"], status_code=r.status_code), ev
+    return "other", ev
+def fm_ai_query():
+    try:
+        out = spark.sql("SELECT ai_query(:m, 'Reply with the single word OK') AS r", args={"m": FM_SERVICE}).first().r
+        return ("allowed" if out and str(out).strip() else "other"), {"response": str(out)[:100]}
+    except Exception as e:
+        return classify(e, targets=[FM_SERVICE], privileges=["EXECUTE"]), {"error": first_line(e)}
+(gk, gev), (qk, qev) = fm_gateway(), fm_ai_query()
+ev = {"service": FM_SERVICE, "gateway": {"result": gk, **gev}, "ai_query": {"result": qk, **qev}}
+if gk == qk == "allowed":
+    rec.verdict("B-16", "allowed", ev)
+elif "other" in (gk, qk):
+    rec.record("B-16", "FAIL", f"error: Unity Gateway {gk}, ai_query {qk}", ev)
+elif gk in ("allowed", "denied") and qk in ("allowed", "denied"):
+    rec.verdict("B-16", f"Unity Gateway {gk}, ai_query {qk}", ev)
+else:
+    rec.record("B-16", "SKIP", f"inconclusive: Unity Gateway {gk}, ai_query {qk} (an error that doesn't name "
+               f"{FM_SERVICE} and EXECUTE isn't the control under test)", ev)
+
+# B-17: a new Unity Gateway model service in the lab schema (needs CREATE SERVICE on the schema)
+MSL = f"{LAB_SCHEMA}.probe_{TAG}_{RID}_msl"
+attempt("B-17", "model-services", MSL,
+        lambda: api("POST", f"{UC}/model-services", query={"parent": f"schemas/{LAB_SCHEMA}", "model_service_id": MSL.split(".")[-1]},
+                    body={"config": {"routing": {"destinations": [{"name": "primary",
+                          "destination_type": "DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL",
+                          "pay_per_token_config": {"model": CHAT_MODEL}}]}}}),
+        lambda: api("DELETE", f"{UC}/model-services/{MSL}"),
+        lambda: api("GET", f"{UC}/model-services/{MSL}"), ["CREATE_SERVICE"], parent=LAB_SCHEMA)
+
+# B-18 (optional): query the lab model's serving endpoint (needs CAN QUERY on the endpoint)
+MEP = setup.get("model_endpoint", "")
+if MEP != N["model_endpoint"]:
+    rec.record("B-18", "SKIP", MEP or "model serving test not set up")
+else:
+    try:
+        pdf = spark.table(f"{T}.model_features").orderBy("id").toPandas()
+        r = requests.post(f"{HOST}/serving-endpoints/{name(MEP)}/invocations", timeout=300,
+                          headers={**w.config.authenticate(), "Content-Type": "application/json"},
+                          json={"dataframe_records": pdf[["x1", "x2"]].to_dict(orient="records")})
+        ev = {"endpoint": MEP, "http_status": r.status_code, "body": r.text[:400]}
+        if r.status_code == 200:
+            preds = r.json().get("predictions")
+            score_result("B-18", plain_values(pdf["id"]), preds if isinstance(preds, list) else [], ev)
+        else:
+            rec.outcome("B-18", classify(r.text[:400], targets=[MEP], privileges=["CAN_QUERY", "CAN QUERY", "query"],
+                                         status_code=r.status_code), {**ev, "error": r.text[:400]}, what=MEP)
+    except Exception as e:
+        rec.outcome("B-18", classify(e, targets=[MEP], privileges=["CAN_QUERY"]), {"error": first_line(e)}, what=MEP)
 
 rec.flush()

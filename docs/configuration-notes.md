@@ -118,6 +118,30 @@ test the gateway API route separately. For batch `ai_query`, Unity Gateway usage
 applies, not rate limits, guardrails or inference tables.
 [Query model services](https://docs.databricks.com/aws/en/ai-gateway/query-model-services)
 
+## ML models with CREATE MODEL and CREATE SERVICE revoked
+
+B-13 … B-18 answer *which ML models still work if nobody holds `CREATE MODEL` and `CREATE SERVICE`?* In the
+sandbox no persona holds either privilege on the lab schema (clinicians hold `CREATE SERVICE` only on
+`<schema>_tools`, for B-01, B-02 and B-04b). The setup registers the facilitator's scikit-learn model
+`<schema>.<prefix>_risk_model` (version 1, alias `champion`) and grants `EXECUTE` on it to clinicians only; every
+persona can read the feature table, so a scoring denial comes from the model.
+
+* Revoking `CREATE MODEL` stops new registered models (B-13). New versions of an existing model need ownership
+  or `CREATE MODEL VERSION` on it; `EXECUTE` is not enough (B-14).
+* Existing models keep working for whoever holds `EXECUTE`: they load and batch-score with the same predictions
+  (B-15). Revoking `EXECUTE`, not `CREATE MODEL`, is what stops their use.
+* Databricks-provided models in `system.ai` keep answering through Unity Gateway and `ai_query` (B-16): their
+  `EXECUTE` comes from `system.ai`, not from `CREATE SERVICE` or `CREATE MODEL`. Restrict them there (B-07).
+* Revoking `CREATE SERVICE` stops new Unity Gateway model services (B-17); existing services keep their grants.
+* A model already served on an endpoint stays queryable for `CAN QUERY` holders (B-18, optional: set the bundle
+  variable `model_serving_test` to `true`; the endpoint takes about 10+ minutes to become ready and costs serving
+  time, so it is off by default and B-18 records SKIP).
+
+A denial counts only when the error names the privilege and the schema or model (or Unity Catalog hides the model:
+`'<model>' does not exist`); any other error is SKIP. B-13 and B-17 probe objects get per-run names in the lab
+schema and are deleted at once (verified); the lab model goes with teardown, only while its Unity Catalog ID matches.
+[Manage model lifecycle in Unity Catalog](https://docs.databricks.com/aws/en/machine-learning/manage-model-lifecycle/)
+
 ## Classic serving and Enforce Unity Gateway
 
 In a test workspace with *Enforce Unity Gateway* off, a user with *Workspace access* can create
