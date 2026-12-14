@@ -60,8 +60,9 @@ AI_ASSISTANT_APPS = ("claude", "claude code", "chatgpt", "codex", "cursor")
 AI_HINTS = ("claude", "cursor", "chatgpt", "openai", "codex", "copilot", "mcp", "gemini", "windsurf")
 SYSTEM_TABLES = ("system.access.audit", "system.ai_gateway.usage", "system.billing.usage")
 BLOCK_DEFAULT_TAG = "system.block_default_access"
+# CREATE MODEL VERSION is granted on a single registered model, so these metastore/catalog/schema views never show it
 BUILDER_PRIVS = ("CREATE_CATALOG", "CREATE_SCHEMA", "CREATE_SERVICE", "CREATE_CONNECTION", "CREATE_FUNCTION",
-                 "MANAGE", "ALL_PRIVILEGES")
+                 "CREATE_MODEL", "MANAGE", "ALL_PRIVILEGES")
 EVERYONE = ("account users", "users")
 GENIE_SETTING_RE = re.compile(r"genie|databricks_one|dbone", re.I)
 MCP_SETTING_RE = re.compile(r"mcp", re.I)
@@ -736,7 +737,7 @@ class WorkspaceInventory:
                                   attrs={"reason": f"more than {cap} rows: the first {cap + 1} were read"}))
         return out, None
 
-    # B-10 builder routes: owners and CREATE CATALOG / SCHEMA / SERVICE / CONNECTION / FUNCTION / MANAGE grants
+    # B-10 builder routes: owners and CREATE CATALOG / SCHEMA / SERVICE / CONNECTION / FUNCTION / MODEL / MANAGE grants
     def b10(self, cap: int = DETAIL_CAP):
         privs = ",".join(f"'{p}'" for p in BUILDER_PRIVS)
         out, _ = self._privileges(f"privilege_type IN ({privs})", cap)
