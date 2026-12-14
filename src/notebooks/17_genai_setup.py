@@ -43,7 +43,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
     refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named, is_not_found, \
-    reuse_decision, uc_object_id, plain_values
+    reuse_decision, uc_object_id, plain_values, manifest_detail
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -417,7 +417,9 @@ def lab_versions_only(client, versions):
     return True
 
 def init_model(client, live):
-    """Train the tree and register it as a new version of the lab's model (ID `live`), then alias it champion."""
+    """Train the tree and register it as a new version of the lab's model, then alias it champion; `live` is the model
+    ID verified against the manifest just before. None (nothing aliased) if the live ID isn't `live` right before
+    registering or right before the alias."""
     import mlflow
     from mlflow.models import infer_signature
     from sklearn.tree import DecisionTreeClassifier
@@ -425,11 +427,13 @@ def init_model(client, live):
     X, y = pdf[["x1", "x2"]], pdf["label"]
     clf = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
     mlflow.set_experiment(f"/Users/{w.current_user.me().user_name}/{N['experiment']}")
+    if live_or_none(model_id) != live:                   # right before a version is added
+        return None
     with mlflow.start_run(run_name=N["model"]):
         info = mlflow.sklearn.log_model(clf, name="model", signature=infer_signature(X, clf.predict(X)),
                                         registered_model_name=MODEL)
-    if model_id() != live:
-        raise RuntimeError(f"{MODEL} changed while a version was registered: not aliased or granted")
+    if live_or_none(model_id) != live:                   # right before the alias
+        return None
     client.set_registered_model_alias(MODEL, "champion", info.registered_model_version)
     return info.registered_model_version
 
@@ -442,7 +446,6 @@ def lab_model():
     if act == "manual":
         return f"skip: manual review: {MODEL} {why}; not changed or granted"
     if act == "reuse":
-        live = model_id()
         try:
             version = client.get_model_version_by_alias(MODEL, "champion").version   # created by an earlier run
         except Exception as e:  # noqa: BLE001
@@ -452,7 +455,14 @@ def lab_model():
             # the lab's own model (same ID) holding no versions or only versions from the lab's experiment
             if not lab_versions_only(client, list(w.model_versions.list(MODEL))):
                 return f"skip: manual review: {MODEL} has no champion alias and versions the lab didn't log; not changed"
-            version = init_model(client, live)
+            # right before anything is added: the live ID must still be the recorded one; that verified ID is carried
+            # through registration and aliasing
+            act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))
+            if act != "reuse":
+                return f"skip: manual review: {MODEL} {why}; nothing added or granted"
+            version = init_model(client, manifest_detail(manifest_row("registered_model", MODEL))["uc_id"])
+            if version is None:
+                return f"skip: manual review: {MODEL} changed while it was initialised; not aliased or granted"
     else:
         # the empty model first (fails if the name appears meanwhile), recorded with its ID; then version 1 into it
         w.api_client.do("POST", f"{UCAPI}/models", body={"catalog_name": C, "schema_name": S, "name": N["model"],
@@ -461,7 +471,9 @@ def lab_model():
         if not live:
             raise RuntimeError(f"{MODEL} has no Unity Catalog ID right after it was created")
         man.record_created("registered_model", MODEL, {"uc_id": str(live)})      # 404 before, created by this run
-        version = init_model(client, live)
+        version = init_model(client, str(live))
+        if version is None:
+            return f"skip: manual review: {MODEL} changed while it was initialised; not aliased or granted"
     status["model_version"] = str(version)
     status["model_source"] = client.get_model_version(MODEL, str(version)).source
     # what the registry serves: the exact predictions of the registered version on every seeded row
