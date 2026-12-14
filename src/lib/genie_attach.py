@@ -148,7 +148,21 @@ def scim_groups(w, app_id):
     sps = list(w.service_principals.list(filter=f'applicationId eq "{app_id}"', attributes="id,applicationId,groups"))
     if len(sps) != 1 or sps[0].application_id != app_id:
         raise ValueError("pii_reader service principal not uniquely resolved via SCIM")
-    return sorted({g.display for g in sps[0].groups or [] if g.display})
+    names = set()
+    for g in sps[0].groups or []:
+        gid = getattr(g, "value", None) or (getattr(g, "ref", None) or "").rstrip("/").rsplit("/", 1)[-1]
+        name = g.display
+        if not name:
+            if not gid:
+                raise ValueError("SCIM group membership without name or ID; groups incomplete")
+            try:
+                name = w.groups.get(gid).display_name
+            except Exception as e:  # noqa: BLE001
+                raise ValueError(f"SCIM group {gid} not resolvable ({first_line(e)}); groups incomplete") from e
+            if not name:
+                raise ValueError(f"SCIM group {gid} has no display name; groups incomplete")
+        names.add(name)
+    return sorted(names)
 
 
 def verify_pending(api, groups_of, fixture, ev):

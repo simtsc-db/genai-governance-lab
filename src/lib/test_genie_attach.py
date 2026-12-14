@@ -963,7 +963,7 @@ def test_pending_attach_facilitator_read_failure_is_skip():
 
 def test_scim_groups_needs_one_exact_service_principal():
     from genie_attach import scim_groups
-    sp = NS(application_id=PII_APP, groups=[NS(display="pii-group"), NS(display="nested"), NS(display=None)])
+    sp = NS(application_id=PII_APP, groups=[NS(display="pii-group"), NS(display="nested")])
     w = NS(service_principals=NS(list=lambda **k: [sp]))
     assert scim_groups(w, PII_APP) == ["nested", "pii-group"]
     for bad_w, app in [(NS(service_principals=NS(list=lambda **k: [])), PII_APP),
@@ -973,3 +973,32 @@ def test_scim_groups_needs_one_exact_service_principal():
         except ValueError:
             continue
         raise AssertionError("SCIM lookup must resolve exactly one SP by a well-formed application ID")
+
+
+def _scim(groups, lookup):
+    def get(gid):
+        if gid not in lookup:
+            raise ValueError("Group not found")
+        return NS(display_name=lookup[gid])
+    return NS(service_principals=NS(list=lambda **k: [NS(application_id=PII_APP, groups=groups)]), groups=NS(get=get))
+
+
+def test_unnamed_scim_memberships_are_resolved_by_id_or_skip():
+    from genie_attach import verify_pending, scim_groups
+    fixture, ev = _pending_row()
+    unnamed = [NS(display="pii-group", value="g1"), NS(display=None, value="g2"), NS(display=None, ref="Groups/g3")]
+    w = _scim(unnamed, {"g2": "exec-group", "g3": "other-group"})
+    assert scim_groups(w, PII_APP) == ["exec-group", "other-group", "pii-group"]
+    # unnamed membership resolved and holding EXECUTE -> SKIP
+    status, _, out = verify_pending(_facilitator_api(["exec-group"]), lambda app: scim_groups(w, app), fixture, ev)
+    assert status == "SKIP" and out["execute_now"]
+    # all resolved and none hold EXECUTE -> FAIL
+    status, observation, _ = verify_pending(_facilitator_api(["clin-group"]), lambda app: scim_groups(w, app),
+                                            fixture, ev)
+    assert status == "FAIL" and observation == "attach not enforced at save time"
+    # unresolvable membership (unknown ID, no ID, nameless group) -> SKIP with the reason
+    for groups, lookup in [(unnamed, {"g2": "exec-group"}), ([NS(display=None, value=None)], {}),
+                           ([NS(display=None, value="g4")], {"g4": ""})]:
+        status, observation, out = verify_pending(_facilitator_api(["clin-group"]),
+                                                  lambda app: scim_groups(_scim(groups, lookup), app), fixture, ev)
+        assert status == "SKIP" and "groups incomplete" in out["facilitator_error"], observation
