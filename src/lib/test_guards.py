@@ -782,3 +782,191 @@ def test_g_model_denials_name_the_privilege_and_securable():
     assert classify(f"RESOURCE_DOES_NOT_EXIST: Registered model '{model}' does not exist.", [model], ["EXECUTE"]) \
         == "denied"
     assert classify("PERMISSION_DENIED: forbidden", [model], ["EXECUTE"]) == "unrelated"
+
+
+# ------------------------------------------------------------- B-13 … B-18 setup: reuse only on the recorded live ID
+def test_g_reuse_decision_needs_proof_and_the_recorded_live_id():
+    from checks import reuse_decision
+    proof = json.dumps({"confirmed_absent_before": True, "uc_id": "t-1"})
+    assert reuse_decision(None, None)[0] == "create" and reuse_decision(proof, None)[0] == "create"   # absent
+    assert reuse_decision(proof, "t-1")[0] == "reuse"
+    for detail, live in ((None, "t-1"),                                                 # foreign: no record at all
+                         (json.dumps({"uc_id": "t-1"}), "t-1"),                          # no creation proof
+                         (json.dumps({"confirmed_absent_before": True}), "t-1"),         # no ID recorded
+                         (proof, "t-2"),                                                 # replaced since
+                         (json.dumps({"confirmed_absent_before": True, "uc_id": "t-1", "unproven": True}), "t-1")):
+        assert reuse_decision(detail, live)[0] == "manual", (detail, live)
+    ep = json.dumps({"confirmed_absent_before": True, "endpoint_id": "e-1"})
+    assert reuse_decision(ep, "e-1", "endpoint_id")[0] == "reuse"
+    assert reuse_decision(ep, "e-2", "endpoint_id")[0] == "manual" and reuse_decision(ep, "e-1")[0] == "manual"
+
+
+def _model_env(live_table=None, row=None, live_model=None, model_row=None):
+    """Fakes for the 17_genai_setup model functions: what they run, record and return."""
+    import checks as C
+    from test_runner import NotFound
+    sqls, recorded, calls = [], [], []
+    rows = {k: v for k, v in (("table", row), ("registered_model", model_row)) if v is not None}
+
+    def do(method, path, **kw):
+        calls.append((method, path))
+        if path.endswith("/models/c.s.p_risk_model") and method == "GET":
+            if live_model is None:
+                raise NotFound(path)
+            return {"id": live_model}
+        return {}
+    man = NS(items=lambda kind: [{"object_id": {"table": "c.s.model_features",
+                                                "registered_model": "c.s.p_risk_model"}[kind], "detail": rows[kind]}]
+             if kind in rows else [],
+             record_created=lambda kind, obj, detail=None: recorded.append((kind, obj, detail)))
+    env = {"w": NS(api_client=NS(do=do)), "man": man, "spark": NS(sql=lambda q, **k: sqls.append(" ".join(q.split()))),
+           "reuse_decision": C.reuse_decision, "is_not_found": C.is_not_found, "json": json,
+           "uc_object_id": lambda w, kind, obj: live_table() if callable(live_table) else live_table,
+           "C": "c", "S": "s", "T": "`c`.`s`", "FEATURES": "`c`.`s`.model_features", "MODEL": "c.s.p_risk_model",
+           "FEATURES_FULL": "c.s.model_features",
+           "N": {"model": "p_risk_model"}, "UCAPI": "/api/2.1/unity-catalog", "G_CLIN": "g_c", "G_PII": "g_p",
+           "G_OUT": "g_o", "q": C.q, "qp": C.qp, "status": {}}
+    for fn in ("manifest_row", "live_or_none", "model_features", "model_id", "lab_model"):
+        _notebook_function("17_genai_setup.py", fn, env)
+    return env, sqls, recorded, calls
+
+
+def test_g_model_features_created_only_if_absent_and_reused_only_on_its_recorded_id():
+    proof = json.dumps({"confirmed_absent_before": True, "uc_id": "t-1"})
+    # absent: a plain CREATE (never CREATE OR REPLACE), recorded with the ID read right after it, then the grants
+    ids = iter([None, "t-1"])
+    env, sqls, recorded, _ = _model_env(live_table=lambda: next(ids))
+    assert env["model_features"]() == "ok"
+    assert sqls[0].startswith("CREATE TABLE `c`.`s`.model_features AS") and "OR REPLACE" not in sqls[0]
+    assert recorded == [("table", "c.s.model_features", {"uc_id": "t-1"})] and len(sqls) == 4
+    # the lab's own table (proof, same ID): reused, granted, not recreated
+    env, sqls, recorded, _ = _model_env(live_table="t-1", row=proof)
+    assert env["model_features"]() == "ok" and not recorded and all(s.startswith("GRANT SELECT") for s in sqls)
+    # a foreign table, one without proof, or one replaced since: nothing created, granted or recorded
+    for row, live in ((None, "t-9"), (json.dumps({"uc_id": "t-9"}), "t-9"), (proof, "t-2")):
+        env, sqls, recorded, _ = _model_env(live_table=live, row=row)
+        out = env["model_features"]()
+        assert out.startswith("skip: manual review") and not sqls and not recorded, (row, live, out)
+
+
+def test_g_lab_model_and_endpoint_change_nothing_unless_their_live_id_is_the_recorded_one():
+    import sys as _sys
+    fake = NS(set_tracking_uri=lambda *a: None, set_registry_uri=lambda *a: None, MlflowClient=lambda: NS())
+    old = _sys.modules.get("mlflow")
+    _sys.modules["mlflow"] = fake
+    try:
+        proof = json.dumps({"confirmed_absent_before": True, "uc_id": "m-1"})
+        for row, live in ((None, "m-9"), (json.dumps({"uc_id": "m-1"}), "m-1"), (proof, "m-2")):
+            env, sqls, recorded, calls = _model_env(live_model=live, model_row=row)
+            out = env["lab_model"]()
+            assert out.startswith("skip: manual review") and not sqls and not recorded, (row, live, out)
+            assert all(m == "GET" for m, _ in calls)                     # no create, no grant, no change
+    finally:
+        if old is None:
+            _sys.modules.pop("mlflow", None)
+        else:
+            _sys.modules["mlflow"] = old
+    # the endpoint: reuse needs the recorded endpoint ID, re-checked after the wait, before the ACL changes
+    import checks as C
+    acl = []
+    live = {"id": "e-2"}
+
+    def get(n):
+        return NS(id=live["id"])
+    rows = [{"object_id": "p-risk-model", "detail": json.dumps({"confirmed_absent_before": True, "endpoint_id": "e-1"})}]
+    env = {"w": NS(serving_endpoints=NS(get=get, create=lambda **k: acl.append("create"),
+                                        wait_get_serving_endpoint_not_updating=lambda n, timeout: NS(
+                                            id=live["id"], state=NS(ready="EndpointStateReady.READY")),
+                                        update_permissions=lambda i, access_control_list: acl.append(i))),
+           "man": NS(items=lambda kind: rows if kind == "serving_endpoint" else [],
+                     record_created=lambda *a, **k: acl.append("record")),
+           "reuse_decision": C.reuse_decision, "is_not_found": C.is_not_found, "MODEL_EP": "p-risk-model",
+           "MODEL": "c.s.m", "status": {"model_version": "1"}, "G_CLIN": "g_c"}
+    for fn in ("manifest_row", "live_or_none", "model_endpoint"):
+        _notebook_function("17_genai_setup.py", fn, env)
+    assert env["model_endpoint"]().startswith("skip: manual review") and not acl      # replaced: untouched
+    live["id"] = "e-1"
+    assert env["model_endpoint"]() == "p-risk-model" and acl == ["e-1"]                # the lab's own: CAN QUERY
+    acl.clear()
+    rows.clear()
+    assert env["model_endpoint"]().startswith("skip: manual review") and not acl      # foreign (no record)
+
+
+def test_g_predictions_compared_exactly_with_the_setup_record():
+    from checks import plain_values, prediction_verdict
+    exp = {"ids": [1, 2, 3], "predictions": [1, 0, 1]}
+    assert prediction_verdict(exp, [1, 2, 3], [1, 0, 1])[0] == "allowed"
+    for ids, got in (([1, 2, 3], [1, 0, 0]),             # a wrong value
+                     ([1, 2, 3], [1, 0]),                # too short
+                     ([1, 2, 3], [1, 0, 1, 1]),          # too long
+                     ([1, 2, 3], [1.0, 0.0, 1.0]),       # 1.0 isn't the recorded 1 (no coercion)
+                     ([1, 2, 3], [True, False, True]),   # nor is True
+                     ([1, 3, 2], [1, 1, 0]),             # other rows / order
+                     ([1, 2, 3], ["1", "0", "1"])):
+        assert prediction_verdict(exp, ids, got)[0] == "mismatch", (ids, got)
+    assert prediction_verdict({"ids": [1], "predictions": [0.25]}, [1], [0.25])[0] == "allowed"
+    assert prediction_verdict({"ids": [1], "predictions": [0.25]}, [1], [0.2500001])[0] == "mismatch"
+    for missing in (None, {}, {"ids": [], "predictions": []}, {"ids": [1, 2], "predictions": [1]}, "x"):
+        assert prediction_verdict(missing, [1, 2], [1, 0])[0] == "missing"
+
+    class Arr(list):
+        def tolist(self):
+            return list(self)
+    assert plain_values(Arr([1, 0])) == [1, 0] and plain_values((1, 0)) == [1, 0]
+    # the probe uses the verdict for both B-15 and B-18, with no int() coercion of predictions or IDs
+    src = open(os.path.join(REPO, "src", "notebooks", "30_persona_probe.py")).read()
+    body = src[src.index("def score_result("):src.index("# B-18 (optional)")]
+    assert body.count('score_result("B-15"') == 1 and "int(" not in body.split("def score_result(")[1].split("\n\n")[0]
+    assert src.count("score_result(\"B-18\"") == 1 and "int(p)" not in src and "int(i)" not in src
+
+
+# B-13 … B-18 setup: every grant and serving-endpoint change in the model section, with the proof checked before it
+# (within the 40 lines before the call): text on its line -> (proof, tokens)
+MODEL_SITES = {
+    "GRANT SELECT ON TABLE {FEATURES}": ("only on the feature table the lab created or whose recorded table ID matches",
+                                         ('act, why = reuse_decision(manifest_row("table"', 'if act == "manual":')),
+    "GRANT EXECUTE ON FUNCTION {T}.{q(N['model'])}": (
+        "only on the model the lab created or whose recorded model ID matches",
+        ('act, why = reuse_decision(manifest_row("registered_model"', 'if act == "manual":')),
+    "w.serving_endpoints.create(": ("only when the endpoint is absent (structured 404): the plain create fails on a name "
+                                    "that appears meanwhile", ('if act == "create":',)),
+    "w.serving_endpoints.update_permissions(ep.id": (
+        "only on the lab's endpoint: recorded endpoint ID equal to the live one, re-checked after the wait",
+        ('reuse_decision(manifest_row("serving_endpoint", MODEL_EP), ep.id, "endpoint_id")', 'if act != "reuse":')),
+}
+
+
+def model_section_sites() -> list:
+    """[(line, text)] of every SQL GRANT, serving endpoint create and serving endpoint ACL change in 17_genai_setup's
+    model section (B-13 … B-18)."""
+    path = os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")
+    src = open(path).read()
+    lo = src[:src.index("## Classic ML model (B-13")].count("\n") + 1
+    hi = src[:src.index("## Unity Gateway model service: identity bindings")].count("\n") + 1
+    out = []
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, ast.Call) or not lo <= node.lineno <= hi:
+            continue
+        f = node.func
+        sql = node.args[0] if (isinstance(f, ast.Attribute) and f.attr == "sql" and node.args) else None
+        if sql is not None and (_nb_lit(sql) or "").lstrip().upper().startswith("GRANT"):
+            out.append(node.lineno)
+        elif isinstance(f, ast.Attribute) and ast.unparse(f.value) == "w.serving_endpoints" and \
+                f.attr in ("create", "update_permissions", "set_permissions", "delete", "update_config"):
+            out.append(node.lineno)
+    lines = src.splitlines()
+    return [(n, lines[n - 1]) for n in sorted(set(out))]
+
+
+def test_g_model_section_grants_and_endpoint_changes_are_inventoried_with_their_proof():
+    lines = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read().splitlines()
+    sites, used = model_section_sites(), set()
+    assert len(sites) == 4, sites
+    for n, text in sites:
+        hits = [k for k in MODEL_SITES if k in text]
+        assert len(hits) == 1, f"17_genai_setup.py:{n} not inventoried: {text.strip()[:100]}"
+        used.add(hits[0])
+        window = "\n".join(lines[max(0, n - 41):n])
+        for tok in MODEL_SITES[hits[0]][1]:
+            assert tok in window, f"17_genai_setup.py:{n}: proof {tok!r} not checked before it"
+    assert used == set(MODEL_SITES), set(MODEL_SITES) - used

@@ -1137,6 +1137,56 @@ def uc_drop_decision(detail, live_id: str | None) -> tuple:
     return "drop", f"Unity Catalog ID {live_id} matches the manifest"
 
 
+def reuse_decision(detail, live_id, id_key: str = "uc_id") -> tuple:
+    """Pure: ('create' | 'reuse' | 'manual', why) before the setup creates, grants on or changes a lab object it may
+    have created in an earlier run (B-13 … B-18: the feature table, the registered model, the serving endpoint).
+    detail   the object's manifest row detail (None: no row); live_id its live immutable ID (None: structured 404)
+    create   absent: create it with a plain create (which fails if the name appears meanwhile), record its ID then
+    reuse    the lab's creation proof AND the recorded ID equal to the live one
+    manual   anything else (no row, adopted, no ID recorded, replaced since): no grant, no change, manual review"""
+    if live_id is None:
+        return "create", "absent (structured not-found)"
+    if detail is None:
+        return "manual", "exists, but the lab has no record of creating it"
+    if not has_proof(detail):
+        return "manual", "recorded without creation proof"
+    rec = manifest_detail(detail).get(id_key)
+    if not rec:
+        return "manual", f"recorded without its {id_key}"
+    if str(rec) != str(live_id):
+        return "manual", f"replaced since the lab created it ({id_key} {rec}, now {live_id})"
+    return "reuse", f"{id_key} {live_id} matches the manifest"
+
+
+def plain_values(values) -> list:
+    """Model output as plain Python values (ndarray / Series .tolist(); lists as they are), never coerced."""
+    return list(values.tolist() if hasattr(values, "tolist") else values)
+
+
+def prediction_verdict(expected, ids, predictions) -> tuple:
+    """Pure: ('allowed' | 'mismatch' | 'missing', why) for B-15 / B-18. expected: the setup's record
+    {"ids": [...], "predictions": [...]} (JSON-decoded), or None / {} when setup recorded none (-> missing: SKIP).
+    ids / predictions: the scored row IDs and what the model returned, as plain values (plain_values). Exact, with a
+    tolerance of 0: the same row IDs in the same order, the same length, and every value equal with the same JSON type
+    (1, 1.0 and True are three different answers). Anything else is a mismatch (FAIL)."""
+    exp = expected if isinstance(expected, dict) else {}
+    want_ids, want = exp.get("ids"), exp.get("predictions")
+    if not isinstance(want, list) or not want or not isinstance(want_ids, list) or len(want_ids) != len(want):
+        return "missing", "setup recorded no expected predictions"
+    try:
+        got_ids, got = json.loads(json.dumps(list(ids))), json.loads(json.dumps(list(predictions)))
+    except (TypeError, ValueError) as e:
+        return "mismatch", f"predictions aren't plain numeric values ({e})"
+    if got_ids != want_ids:
+        return "mismatch", "scored rows differ from the rows setup recorded"
+    if len(got) != len(want):
+        return "mismatch", f"{len(got)} predictions for {len(want)} rows"
+    bad = [i for i, a, b in zip(want_ids, got, want) if type(a) is not type(b) or a != b]
+    if bad:
+        return "mismatch", f"{len(bad)} of {len(want)} predictions differ (rows {bad[:5]})"
+    return "allowed", f"{len(want)} of {len(want)} predictions exactly as recorded"
+
+
 MANIFEST_DDL = """CREATE TABLE IF NOT EXISTS {table} (
     kind STRING, object_id STRING, detail STRING, created_by STRING, run_id STRING, created_at TIMESTAMP)"""
 

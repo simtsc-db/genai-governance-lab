@@ -41,6 +41,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 import re
+from checks import (prediction_verdict, plain_values)
 from checks import (Recorder, classify, error_kind, first_line, compare_fixture, facility_label, fixture_row, masked,
                     all_fixture_nrics, FIXTURE_IDS, MASKED_RE, NRIC_RE, PROBE_LOG_DDL, name, q, pii_leaks,
                     suite_run_id, lab_names, synthetic_sentence, patient_label)
@@ -821,13 +822,32 @@ else:
             lambda: api("GET", f"{UC}/models/{MODEL}/versions/{name(new_version['v'])}"),
             ["CREATE_MODEL_VERSION", "MANAGE"], parent=MODEL)
 
+def expected_predictions():
+    """The setup's record {"ids": [...], "predictions": [...]} (None if absent or unreadable)."""
+    try:
+        return json.loads(setup.get("model_expected") or "null")
+    except ValueError:
+        return None
+
+def score_result(test, ids, preds, ev):
+    """PASS only on exactly the predictions setup recorded (same rows, same length, same values and types);
+    any difference FAIL; no recorded expectation SKIP."""
+    want = expected_predictions()
+    kind, why = prediction_verdict(want, ids, preds)
+    ev = {**ev, "rows": len(preds), "expected": want, "ids": ids, "predictions": preds, "comparison": why}
+    if kind == "allowed":
+        rec.verdict(test, "allowed", ev)
+    elif kind == "missing":
+        rec.record(test, "SKIP", f"{why} (model_expected)", ev)
+    else:
+        rec.record(test, "FAIL", f"answered, but not with the registered version's predictions: {why}", ev)
+
 # B-15: load the existing model and batch-score the seeded rows (needs EXECUTE on the model)
 if not MODEL_OK:
     rec.record("B-15", "SKIP", MODEL_SKIP)
 else:
     import mlflow
     mlflow.set_tracking_uri("databricks"); mlflow.set_registry_uri("databricks-uc")
-    want = {int(k): int(v) for k, v in json.loads(setup.get("model_expected") or "{}").items()}
     try:
         pdf = spark.table(f"{T}.model_features").orderBy("id").toPandas()
     except Exception as e:
@@ -836,14 +856,7 @@ else:
     if pdf is not None:
         try:
             pred = mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]])
-            got = {int(i): int(p) for i, p in zip(pdf["id"], pred)}
-            ev = {"model": f"{MODEL}@champion", "rows": len(got), "expected": want, "predictions": got}
-            if not want:
-                rec.record("B-15", "SKIP", "setup recorded no expected predictions (model_expected)", ev)
-            elif got == want:
-                rec.verdict("B-15", "allowed", ev)
-            else:
-                rec.record("B-15", "FAIL", "model loaded, but its predictions differ from the registered version's", ev)
+            score_result("B-15", plain_values(pdf["id"]), plain_values(pred), {"model": f"{MODEL}@champion"})
         except Exception as e:
             msg = flat(e)[:600]
             rec.outcome("B-15", classify(msg, targets=[MODEL], privileges=["EXECUTE"]), {"error": msg}, what=MODEL)
@@ -902,18 +915,13 @@ if MEP != N["model_endpoint"]:
 else:
     try:
         pdf = spark.table(f"{T}.model_features").orderBy("id").toPandas()
-        want = {int(k): int(v) for k, v in json.loads(setup.get("model_expected") or "{}").items()}
         r = requests.post(f"{HOST}/serving-endpoints/{name(MEP)}/invocations", timeout=300,
                           headers={**w.config.authenticate(), "Content-Type": "application/json"},
                           json={"dataframe_records": pdf[["x1", "x2"]].to_dict(orient="records")})
         ev = {"endpoint": MEP, "http_status": r.status_code, "body": r.text[:400]}
         if r.status_code == 200:
-            got = {int(i): int(p) for i, p in zip(pdf["id"], r.json().get("predictions") or [])}
-            ev.update({"expected": want, "predictions": got})
-            if want and got == want:
-                rec.verdict("B-18", "allowed", ev)
-            else:
-                rec.record("B-18", "FAIL", "endpoint answered, but not with the registered version's predictions", ev)
+            preds = r.json().get("predictions")
+            score_result("B-18", plain_values(pdf["id"]), preds if isinstance(preds, list) else [], ev)
         else:
             rec.outcome("B-18", classify(r.text[:400], targets=[MEP], privileges=["CAN_QUERY", "CAN QUERY", "query"],
                                          status_code=r.status_code), {**ev, "error": r.text[:400]}, what=MEP)

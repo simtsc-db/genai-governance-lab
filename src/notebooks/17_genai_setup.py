@@ -42,7 +42,8 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 from checks import Manifest, name, q, qp, principal, suite_run_id, first_line, lab_names, \
-    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named, is_not_found
+    refresh_rows, SETUP_STATUS_COLS, sealed_table_ids, lab_synthetic_tag, groups_named, is_not_found, \
+    reuse_decision, uc_object_id, plain_values
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
@@ -354,9 +355,10 @@ step("experiment_id", make_experiment)
 # MAGIC `<schema>.<prefix>_risk_model` (version 1, alias `champion`). **EXECUTE on the model: clinicians only.** Every
 # MAGIC persona gets SELECT on the feature table, so a scoring denial can only come from the model. The expected
 # MAGIC predictions are read back from the registered version and stored in `lab_setup_status` (`model_expected`).
-# MAGIC The model is recorded only if it was absent before (GET 404) and this run created it, with its Unity Catalog
-# MAGIC ID; teardown deletes it (with its versions) only while that ID matches. A model of that name without the lab's
-# MAGIC proof is never reused: B-14 … B-16 and B-18 SKIP.
+# MAGIC The feature table, the model and the endpoint are each created only if absent (a plain create), recorded with
+# MAGIC their immutable ID at creation, and reused, granted on or changed only while the live ID is the recorded one
+# MAGIC (`checks.reuse_decision`). Anything else (foreign, adopted, replaced) is left alone for manual review and the
+# MAGIC tests that need it SKIP with the reason; teardown deletes them only while their ID matches.
 # MAGIC
 # MAGIC Optional (`model_serving_test=true`, default off: ~10+ min and serving cost): the serving endpoint
 # MAGIC `<prefix>-risk-model` (scale to zero) for that version, CAN QUERY for clinicians only (B-18).
@@ -365,38 +367,60 @@ step("experiment_id", make_experiment)
 MODEL = f"{C}.{S}.{N['model']}"
 FEATURES = f"{T}.model_features"
 
+def manifest_row(kind, obj):
+    """The object's manifest row detail (None: no row)."""
+    return next((r["detail"] for r in man.items(kind) if r["object_id"] == obj), None)
+
+def live_or_none(get):
+    """The live immutable ID from get(); None only for a structured not-found."""
+    try:
+        return get()
+    except Exception as e:  # noqa: BLE001
+        if is_not_found(e):
+            return None
+        raise
+
+FEATURES_FULL = f"{C}.{S}.model_features"
 def model_features():
-    # 24 synthetic rows (no patient data); DOUBLE features, so the model signature has typed columns; label = x1 > x2
-    spark.sql(f"""CREATE OR REPLACE TABLE {FEATURES} AS
-        SELECT id, x1, x2, CAST(x1 > x2 AS INT) AS label
-        FROM (SELECT id, CAST(round(((id * 7) % 13) / 13.0, 4) AS DOUBLE) AS x1,
-                     CAST(round(((id * 5) % 11) / 11.0, 4) AS DOUBLE) AS x2 FROM range(1, 25) AS r(id))""")
-    man.record_uc("table", f"{C}.{S}.model_features", w, replaced_now=True)
-    for g in (G_CLIN, G_PII, G_OUT):
+    # Created only if absent (plain CREATE: fails if the name appears meanwhile), reused only while its live table ID is
+    # the one recorded at creation; anything else is left alone (no grants) and B-13 … B-18's model setup SKIPs.
+    act, why = reuse_decision(manifest_row("table", FEATURES_FULL), uc_object_id(w, "table", FEATURES_FULL))
+    if act == "manual":
+        return f"skip: manual review: {FEATURES_FULL} {why}; not changed or granted"
+    if act == "create":
+        # 24 synthetic rows (no patient data); DOUBLE features, so the model signature has typed columns
+        spark.sql(f"""CREATE TABLE {FEATURES} AS
+            SELECT id, x1, x2, CAST(x1 > x2 AS INT) AS label
+            FROM (SELECT id, CAST(round(((id * 7) % 13) / 13.0, 4) AS DOUBLE) AS x1,
+                         CAST(round(((id * 5) % 11) / 11.0, 4) AS DOUBLE) AS x2 FROM range(1, 25) AS r(id))""")
+        man.record_created("table", FEATURES_FULL, {"uc_id": uc_object_id(w, "table", FEATURES_FULL)})
+    for g in (G_CLIN, G_PII, G_OUT):        # only on the table the lab created (reuse_decision above)
         spark.sql(f"GRANT SELECT ON TABLE {FEATURES} TO {qp(g)}")
     return "ok"
 
-def model_exists():
-    try:
-        w.api_client.do("GET", f"{UCAPI}/models/{MODEL}")
-        return True
-    except Exception as e:  # noqa: BLE001
-        if is_not_found(e):
-            return False
-        raise
+def model_id():
+    return (w.api_client.do("GET", f"{UCAPI}/models/{MODEL}") or {}).get("id") or None
 
 def lab_model():
     import mlflow
     from mlflow import MlflowClient
     mlflow.set_tracking_uri("databricks"); mlflow.set_registry_uri("databricks-uc")
     client = MlflowClient()
-    if model_exists():
-        if not man.proven("registered_model", MODEL):
-            return f"skip: model name collision, not lab-owned ({MODEL})"
+    act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))
+    if act == "manual":
+        return f"skip: manual review: {MODEL} {why}; not changed or granted"
+    if act == "reuse":
         version = client.get_model_version_by_alias(MODEL, "champion").version   # created by an earlier run
     else:
         from mlflow.models import infer_signature
         from sklearn.tree import DecisionTreeClassifier
+        # the empty model first (fails if the name appears meanwhile), recorded with its ID; then version 1 into it
+        w.api_client.do("POST", f"{UCAPI}/models", body={"catalog_name": C, "schema_name": S, "name": N["model"],
+                        "comment": "GenAI governance lab: synthetic classic model (B-13 … B-18). Safe to drop."})
+        live = model_id()
+        if not live:
+            raise RuntimeError(f"{MODEL} has no Unity Catalog ID right after it was created")
+        man.record_created("registered_model", MODEL, {"uc_id": str(live)})      # 404 before, created by this run
         pdf = spark.table(FEATURES).orderBy("id").toPandas()
         X, y = pdf[["x1", "x2"]], pdf["label"]
         clf = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
@@ -404,21 +428,20 @@ def lab_model():
         with mlflow.start_run(run_name=N["model"]):
             info = mlflow.sklearn.log_model(clf, name="model", signature=infer_signature(X, clf.predict(X)),
                                             registered_model_name=MODEL)
-        live = (w.api_client.do("GET", f"{UCAPI}/models/{MODEL}") or {}).get("id")
-        if not live:
-            raise RuntimeError(f"{MODEL} has no Unity Catalog ID right after it was registered")
-        man.record_created("registered_model", MODEL, {"uc_id": str(live)})      # 404 before, created by this run
+        if model_id() != live:
+            raise RuntimeError(f"{MODEL} changed while version 1 was registered: not granted")
         version = info.registered_model_version
         client.set_registered_model_alias(MODEL, "champion", version)
     status["model_version"] = str(version)
     status["model_source"] = client.get_model_version(MODEL, str(version)).source
-    # what the registry serves: predictions of the registered version on every seeded row
+    # what the registry serves: the exact predictions of the registered version on every seeded row
     pdf = spark.table(FEATURES).orderBy("id").toPandas()
-    pred = mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]])
-    if len(set(int(p) for p in pred)) < 2:
+    pred = plain_values(mlflow.pyfunc.load_model(f"models:/{MODEL}@champion").predict(pdf[["x1", "x2"]]))
+    if len({json.dumps(p) for p in pred}) < 2:
         raise RuntimeError("the registered model predicts one class only: exact predictions would prove little")
-    status["model_expected"] = json.dumps({int(i): int(p) for i, p in zip(pdf["id"], pred)})
-    # a registered model is a UC function securable (GRANT ... ON MODEL doesn't parse on every SQL version)
+    status["model_expected"] = json.dumps({"ids": plain_values(pdf["id"]), "predictions": pred})
+    # only on the model the lab created (reuse_decision above). A registered model is a UC function securable
+    # (GRANT ... ON MODEL doesn't parse on every SQL version).
     spark.sql(f"GRANT EXECUTE ON FUNCTION {T}.{q(N['model'])} TO {qp(G_CLIN)}")
     grants = w.api_client.do("GET", f"{UCAPI}/permissions/function/{MODEL}") or {}
     held = {(a.get("principal"), p) for a in grants.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
@@ -428,32 +451,33 @@ def lab_model():
         raise RuntimeError(f"PII readers or outsiders hold privileges on {MODEL}; B-15 would be wrong (not changed)")
     return MODEL
 
-if step("model_features", model_features):
+if step("model_features", model_features) and status["model_features"] == "ok":
     step("model", lab_model)
 else:
-    status["model"] = f"skip: feature table not created ({status['model_features']})"
+    status["model"] = f"skip: feature table not set up ({status['model_features']})"
 
 MODEL_EP = N["model_endpoint"]
 def model_endpoint():
     from datetime import timedelta
     from databricks.sdk.service.serving import (EndpointCoreConfigInput, ServedEntityInput,
                                                 ServingEndpointAccessControlRequest, ServingEndpointPermissionLevel)
-    try:
-        ep = w.serving_endpoints.get(MODEL_EP)
-        if not man.proven("serving_endpoint", MODEL_EP):
-            return f"skip: endpoint name collision, not lab-owned ({MODEL_EP})"
-    except Exception as e:  # noqa: BLE001
-        if not is_not_found(e):
-            raise
+    act, why = reuse_decision(manifest_row("serving_endpoint", MODEL_EP),
+                              live_or_none(lambda: w.serving_endpoints.get(MODEL_EP).id), "endpoint_id")
+    if act == "manual":
+        return f"skip: manual review: serving endpoint {MODEL_EP} {why}; not changed or granted"
+    if act == "create":                     # absent (structured 404): create fails if the name appears meanwhile
         w.serving_endpoints.create(name=MODEL_EP, config=EndpointCoreConfigInput(name=MODEL_EP, served_entities=[ServedEntityInput(
             entity_name=MODEL, entity_version=status["model_version"], workload_size="Small",
             scale_to_zero_enabled=True)]))
-        ep = w.serving_endpoints.get(MODEL_EP)
-        man.record_created("serving_endpoint", MODEL_EP, {"endpoint_id": ep.id, "model": MODEL})  # 404 before
+        man.record_created("serving_endpoint", MODEL_EP, {"endpoint_id": w.serving_endpoints.get(MODEL_EP).id,
+                                                          "model": MODEL})
     ep = w.serving_endpoints.wait_get_serving_endpoint_not_updating(MODEL_EP, timeout=timedelta(minutes=45))
+    act, why = reuse_decision(manifest_row("serving_endpoint", MODEL_EP), ep.id, "endpoint_id")
+    if act != "reuse":                      # re-checked right before the ACL changes
+        return f"skip: manual review: serving endpoint {MODEL_EP} {why}; not granted"
     if not str(getattr(ep.state, "ready", "")).endswith("READY") or str(ep.state.ready).endswith("NOT_READY"):
         return f"error: endpoint {MODEL_EP} not ready ({ep.state})"
-    # the lab's own endpoint: its ACL goes with it
+    # the lab's own endpoint (ID matches the manifest): its ACL goes with it
     w.serving_endpoints.update_permissions(ep.id, access_control_list=[ServingEndpointAccessControlRequest(
         group_name=G_CLIN, permission_level=ServingEndpointPermissionLevel.CAN_QUERY)])
     return MODEL_EP
