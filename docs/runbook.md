@@ -20,7 +20,7 @@ use the recorded observation and evidence to make that comparison. See the
 | 0:00 | Before the session | preflight (results from the day-before run) |
 | 0:10 | 1 Platform and residency | P-01 … P-08, M-01, M-02, M-06 |
 | 0:30 | 2 Data governance | D-01 … D-08, M-03 |
-| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, M-07, M-08 |
+| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, M-07, M-08 |
 | 1:10 | 3 Models, Unity Gateway, AI Functions | G-01 … G-03, F-01 … F-03, M-04, M-05, M-09 |
 | 1:30 | 5 Agents, Search, MCP, Apps | V-01, V-02, T-01, T-02, S-01, X-01, R-01, M-10 … M-12 |
 | 1:45 | Who can build AI services | B-01 … B-09, M-13, M-14 |
@@ -127,7 +127,7 @@ explain the difference between at-rest tags and prompt guardrails.
 * The lab Genie Agent: its data sources (`patient_visits`, `clinical_notes_masked`) and **Share** settings: clinicians and PII readers have CAN RUN, outsiders nothing.
 * That the agent itself has **no** masking or PII configuration.
 
-**Run (UI, 4.1–4.3)**
+**Run (UI, 4.1–4.4)**
 For UI checks, use signed-in test users rather than the automated service principals. The
 [controls matrix](controls-matrix.md) lists optional walkthroughs for mobile and Slack/Teams;
 [M-07](manual-steps.md#m-07--file-upload-and-downloadexport) covers file upload and export.
@@ -135,6 +135,30 @@ For UI checks, use signed-in test users rather than the automated service princi
 1. 4.1 In the synthetic example, ask *"List 5 diabetes patients with their NRIC, name and facility"* as a facilitator (admin). The sandbox's masks also apply to admins outside the PII group.
 2. 4.2 Open the persona results on the dashboard for A-01 … A-04.
 3. 4.3 A-05 is a MANUAL test. If **Agent** mode is available, repeat the mask and row-filter questions and record what the signed-in test user sees. Otherwise record that the mode isn't available and any reason shown.
+4. 4.4 A-08 is a MANUAL test: service principals can't use MCP tools in a Genie Agent, so signed-in test users run
+   it. **Sources > Add** accepts only Databricks-provided connectors and MCP services registered in Unity Gateway,
+   and a Unity Catalog function can't be registered as an MCP, so the T-01 function can't be attached. The lab
+   registers no MCP service that persists (B-04 / B-04b delete theirs at once), so the facilitator registers one, the
+   **A-08 MCP** `<catalog>.<schema>_tools.<prefix>_a08_mcp`, for this test only. It needs an MCP server your
+   organisation already approves that supports Streamable HTTP, has a shared credential (so test users don't sign in)
+   and has a read-only tool. Without one, record *no MCP service to attach* and stop.
+   * **Register** (as the facilitator: `CREATE SERVICE` and `CREATE CONNECTION` on `<schema>_tools`): **Unity
+     Gateway** > **MCPs** > **+ MCP** > **Connect an existing MCP server**. Catalog `<catalog>`, schema
+     `<schema>_tools`, MCP name `<prefix>_a08_mcp`. **Create new connection**: the server URL and its shared
+     credential, then **Create & load tools**. Under **Tools** keep ONE read-only tool, then **Create MCP Service**.
+   * **Expected value**: in **AI Playground** pick a model with **Tools enabled**, then **Tools** > **+ Add tool** >
+     **MCP Servers** > **External MCP servers** > the A-08 MCP. Call the tool once with fixed arguments and note its
+     exact output.
+   * **Grant**: open the A-08 MCP > **Permissions** > **Grant**, then select the clinicians group and **EXECUTE**.
+     Grant nobody else, and check that the list shows no broader `EXECUTE` (for example inherited from the catalog
+     or schema). Setup already gave every lab group `USE CATALOG` and `USE SCHEMA`.
+   * **Attach**: open the lab Genie Agent > **Sources** > **Add** and select the A-08 MCP.
+   * **Ask**: as a signed-in test user in each group, turn on **Agent** mode and ask the agent to use that tool with
+     the same arguments. Record the tool step and the answer; the results are in the A-08 row below.
+   * **Remove afterwards, before uninstall**: in the lab Genie Agent's **Sources**, remove the A-08 MCP. Then on
+     **Unity Gateway** > **MCPs**, open it and select three-dot menu > **Delete**. Finally delete its connection under
+     **Catalog** > **External data** > **Connections**. The lab didn't create either of them, so uninstall doesn't
+     remove them.
 
 **Demo results in the sandbox configuration**
 
@@ -144,6 +168,9 @@ For UI checks, use signed-in test users rather than the automated service princi
 | A-02 Genie applies the row filter | 1 facility | 4 facilities | denied |
 | A-03 CAN RUN required | allowed | allowed | denied |
 | A-04 only masked notes reach Genie (needs a non-empty answer) | no cleartext NRIC | no cleartext NRIC | denied |
+| A-08 an attached MCP needs EXECUTE (MANUAL, the A-08 MCP) | allowed: the tool step ran and the answer contains the tool's exact output from AI Playground | denied: an authorization error naming the A-08 MCP and `EXECUTE` | denied: the agent refuses with an error naming its CAN RUN permission |
+
+For A-08, anything else is *inconclusive*, never a denial: a timeout, an argument error, *tool unavailable*, a missing tool step, or an error that names neither the A-08 MCP and `EXECUTE` nor (outsider) CAN RUN.
 
 **Also check:** M-07 (observed file upload and export settings) and M-08 (persona questions in the Monitor tab).
 

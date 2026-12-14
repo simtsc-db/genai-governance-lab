@@ -38,10 +38,10 @@ def test_inv_catalogue_entries_are_neutral_info_rows_in_existing_categories():
         assert tid[0] in existing                                   # no new category
         assert meta["title"].endswith(" (inventory)") and meta["personas"] == ["admin"]
         assert not meta.get("expected")                             # no expected value, so never PASS / FAIL
-        # numbered after every non-inventory ID of the same category
-        same = [int(re.match(r"[A-Z]-(\d+)", k).group(1)) for k, v in CAT.items()
-                if k[0] == tid[0] and v.get("kind") != "inventory"]
-        assert int(tid[2:]) > max(same), tid
+    # each category's inventory IDs are one block of consecutive numbers (a later test such as A-08 follows the block)
+    for cat in {t[0] for t in inv}:
+        nums = sorted(int(t[2:]) for t in inv if t[0] == cat)
+        assert nums == list(range(nums[0], nums[0] + len(nums))), cat
     own = json.dumps(inv) + open(os.path.join(REPO, "src", "lib", "inventory.py")).read() + \
         open(os.path.join(REPO, "src", "notebooks", "22_inventory.py")).read()
     for bad in ("genie-only", "genie only", "customer guide"):
@@ -49,6 +49,14 @@ def test_inv_catalogue_entries_are_neutral_info_rows_in_existing_categories():
     assert '"expected"' not in json.dumps(inv)
     rows = [r for r in __import__("checks").catalogue_rows(CAT) if r[0] in inv]
     assert all(r[4] == "" and r[5] == "audit,demo" for r in rows)      # expected '' -> INFO; both run modes
+
+
+def test_inv_b10_lists_who_can_register_models():
+    seen = []
+    I.WorkspaceInventory(NS(api_client=FakeApi({})), lambda s: seen.append(s) or [], "42").b10(10)
+    assert "CREATE_MODEL" in I.BUILDER_PRIVS and all("'CREATE_MODEL'" in s for s in seen if "privilege_type IN" in s)
+    assert sum("privilege_type IN" in s for s in seen) == 3                     # metastore, catalog and schema views
+    assert "CREATE MODEL" in CAT["B-10"]["description"] and not CAT["B-10"].get("expected")
 
 
 def test_inv_recorder_writes_info_for_an_inventory_check():
