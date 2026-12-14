@@ -80,7 +80,7 @@ explain how different settings affect the observations.
 | # | Control | Status | Who enables | Lab coverage | Doc |
 |---|---|---|---|---|---|
 | 44 | Entitlements (Databricks SQL to author; Consumer access to use) | GA | Customer | setup (personas) | [docs](https://docs.databricks.com/aws/en/security/auth/entitlements) |
-| 45 | Agent ACLs: CAN VIEW / RUN / EDIT / MANAGE; folder inheritance | GA | Customer | A-03 | [docs](https://docs.databricks.com/aws/en/genie-agents/set-up) |
+| 45 | Agent ACLs: CAN VIEW / RUN / EDIT / MANAGE; folder inheritance | GA | Customer | A-03, A-09 (save-time MCP attach) | [docs](https://docs.databricks.com/aws/en/genie-agents/set-up) |
 | 46 | Per-user UC enforcement (incl. filters/masks); only attached sources used (≤50 tables) | GA | Default | A-01, A-02, A-04; A-05 (MANUAL, Agent mode UI) | [docs](https://docs.databricks.com/aws/en/genie-agents/set-up) |
 | 47 | Embedded warehouse credentials (compute only) | GA | Default | Pattern: A-01 shows per-user masks despite the embedded warehouse credential | [docs](https://docs.databricks.com/aws/en/genie-agents/set-up) |
 | 48 | File upload in Genie Agents and Genie One | No label ⚠ | Customer | M-07 | [docs](https://docs.databricks.com/aws/en/genie-agents/file-upload) |
@@ -93,6 +93,14 @@ explain how different settings affect the observations.
 | 55 | Genie with Microsoft Copilot Studio / Copilot Cowork | PuPr / Beta | Customer | Walk-through | [docs](https://docs.databricks.com/aws/en/integrations/msft-power-platform/copilot-studio) |
 | 56 | Share Genie Agents externally via OpenSharing | Beta | Customer | Walk-through | [docs](https://docs.databricks.com/aws/en/opensharing/share-genie-agent) |
 | 57 | Kill switch: partner-powered AI off disables Genie Agents chat and agent mode | GA | Customer (see the warning in the companion deck) | Inventory: P-05 records the partner-powered AI setting; the kill-switch behaviour isn't tested | [docs](https://docs.databricks.com/aws/en/databricks-ai/partner-powered) |
+
+A-09 checks CAN EDIT plus MCP-service EXECUTE when saving an attachment; A-08 retains manual signed-in
+tool invocation. Folder-inherited CAN EDIT/MANAGE also allows building. Per-service EXECUTE can be inherited
+from catalogs/schemas, including `system.ai` and `system.connectors`; `system.block_default_access=mcp` stops
+only the managed default grant. `mcp_tools_in_genie_agents` and `third_party_agent_connectors` exist without
+a documented UI path. Glean/legacy connections bypass Unity Gateway. Consumer-only entitlement prevents
+creating Genie Agents. No single documented switch blocks MCP in both Genie Agents and Genie One;
+see [configuration notes](configuration-notes.md#blocking-mcp-in-genie-agents-and-genie-one).
 
 ## Layer 4b Genie One and Genie Code
 

@@ -55,6 +55,8 @@ for p in PERSONAS + ("facilitator",):
         latest = spark.sql(f"""SELECT * FROM {log} QUALIFY row_number() OVER (PARTITION BY kind, name ORDER BY ts DESC) = 1""").collect()
         pending, rejected = 0, 0
         for r in latest:
+            if r.test_id == "A-09" and r.kind == "genie-attach":
+                continue  # attach/restoration evidence; facilitator manifest owns the fixture, never this log
             if r.state in ("deleted_verified", "create_failed"):
                 continue      # verified gone, or never created
             if r.name != expected_probe_name(r.kind, p, r.rid, TOOLS, r.test_id, N["probe_endpoint"]):

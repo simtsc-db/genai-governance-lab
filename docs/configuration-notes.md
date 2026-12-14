@@ -28,6 +28,23 @@ only for a user with `EXECUTE` on it; service principals can't use MCP tools in 
 [Genie Agent mode](https://docs.databricks.com/aws/en/genie-agents/concepts#agent-mode) ·
 [Partner-powered AI](https://docs.databricks.com/aws/en/databricks-ai/partner-powered)
 
+## Blocking MCP in Genie Agents and Genie One
+
+There is no single documented switch that blocks MCP across both products. Limit Genie Agent builders to
+approved users with CAN EDIT/CAN MANAGE, including permissions inherited from folders. Consumer-only
+entitlement prevents creating Genie Agents; it does not replace service permissions for existing agents.
+A-09 automates save-time attachment using persona SPs; A-08 separately checks signed-in tool invocation.
+
+Grant EXECUTE per MCP service with USE CATALOG/SCHEMA and review inherited grants, including broad
+EXECUTE from `system.ai` and `system.connectors`. `system.block_default_access=mcp` stops only the managed
+default grant; review and revoke existing or separately assigned grants as appropriate. Workspace settings
+`mcp_tools_in_genie_agents` and `third_party_agent_connectors` exist, but have no documented UI path; do not
+present an invented admin-console toggle as a supported control. Glean and legacy connections bypass Unity
+Gateway, so MCP-service grants alone do not govern those paths. Review those connections separately.
+[Agent tools](https://docs.databricks.com/aws/en/genie-agents/external-tools) ·
+[Genie One external sources](https://docs.databricks.com/aws/en/genie-one/external-sources) ·
+[MCP governance](https://docs.databricks.com/aws/en/ai-gateway/govern-mcp-service)
+
 ## Preview availability
 
 Account and workspace preview switches, region and eligibility determine whether a feature is

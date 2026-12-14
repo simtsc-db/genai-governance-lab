@@ -20,7 +20,7 @@ use the recorded observation and evidence to make that comparison. See the
 | 0:00 | Before the session | preflight (results from the day-before run) |
 | 0:10 | 1 Platform and residency | P-01 … P-08, M-01, M-02, M-06 |
 | 0:30 | 2 Data governance | D-01 … D-08, M-03 |
-| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, M-07, M-08 |
+| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, A-09, M-07, M-08 |
 | 1:10 | 3 Models, Unity Gateway, AI Functions | G-01 … G-03, F-01 … F-03, M-04, M-05, M-09 |
 | 1:30 | 5 Agents, Search, MCP, Apps | V-01, V-02, T-01, T-02, S-01, X-01, R-01, M-10 … M-12 |
 | 1:45 | Who can build AI services | B-01 … B-09, M-13, M-14 |
@@ -138,7 +138,7 @@ For UI checks, use signed-in test users rather than the automated service princi
 4. 4.4 A-08 is a MANUAL test: service principals can't use MCP tools in a Genie Agent, so signed-in test users run
    it. **Sources > Add** accepts only Databricks-provided connectors and MCP services registered in Unity Gateway,
    and a Unity Catalog function can't be registered as an MCP, so the T-01 function can't be attached. The lab
-   registers no MCP service that persists (B-04 / B-04b delete theirs at once), so the facilitator registers one, the
+   uses an example host for automated A-09 attachment, so for real tool invocation the facilitator registers the
    **A-08 MCP** `<catalog>.<schema>_tools.<prefix>_a08_mcp`, for this test only. It needs an MCP server your
    organisation already approves that supports Streamable HTTP, has a shared credential (so test users don't sign in)
    and has a read-only tool. Without one, record *no MCP service to attach* and stop.
@@ -159,6 +159,21 @@ For UI checks, use signed-in test users rather than the automated service princi
      **Unity Gateway** > **MCPs**, open it and select three-dot menu > **Delete**. Finally delete its connection under
      **Catalog** > **External data** > **Connections**. The lab didn't create either of them, so uninstall doesn't
      remove them.
+
+5. 4.5 A-09 automatically tests **saving an MCP attachment** through GET/update-space/GET, as each
+   persona service principal in its own job. Attachment is not UI only. Setup creates a dedicated disposable
+   agent with the validated lab tables, an HTTP connection on the example host and a registered MCP service.
+   Clinicians and PII readers have CAN EDIT; outsiders have CAN RUN only. Only clinicians get EXECUTE on
+   the service; the existing lab grants provide USE CATALOG/SCHEMA. PII readers' effective service grants
+   are checked immediately before attempting attachment; inherited EXECUTE or unreadable grants means SKIP.
+   A clinician PASS requires successful save, exact service readback and baseline restoration with a fresh etag.
+   A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
+   successful save is FAIL, **attach not enforced at save time**, followed by restoration. An outsider PASS
+   requires a CAN EDIT/CAN MANAGE refusal on the agent and unchanged readback. Generic errors, stale etags,
+   preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the
+   example server must be reachable. Inspect restore_success and probe_log evidence; teardown removes only
+   creation-proven fixtures and receipted ACL entries. A-08 remains manual because invocation is a separate
+   control requiring signed-in users and a real tool, neither established by saving a source.
 
 **Demo results in the sandbox configuration**
 
