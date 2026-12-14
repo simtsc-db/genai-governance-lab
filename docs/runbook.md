@@ -20,7 +20,7 @@ use the recorded observation and evidence to make that comparison. See the
 | 0:00 | Before the session | preflight (results from the day-before run) |
 | 0:10 | 1 Platform and residency | P-01 … P-08, M-01, M-02, M-06 |
 | 0:30 | 2 Data governance | D-01 … D-08, M-03 |
-| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, M-07, M-08 |
+| 0:50 | 4 Genie Agents and Genie One | A-01 … A-05, A-08, A-09, M-07, M-08 |
 | 1:10 | 3 Models, Unity Gateway, AI Functions | G-01 … G-03, F-01 … F-03, M-04, M-05, M-09 |
 | 1:30 | 5 Agents, Search, MCP, Apps | V-01, V-02, T-01, T-02, S-01, X-01, R-01, M-10 … M-12 |
 | 1:45 | Who can build AI services | B-01 … B-09, B-13 … B-18, M-13, M-14 |
@@ -138,7 +138,7 @@ For UI checks, use signed-in test users rather than the automated service princi
 4. 4.4 A-08 is a MANUAL test: service principals can't use MCP tools in a Genie Agent, so signed-in test users run
    it. **Sources > Add** accepts only Databricks-provided connectors and MCP services registered in Unity Gateway,
    and a Unity Catalog function can't be registered as an MCP, so the T-01 function can't be attached. The lab
-   registers no MCP service that persists (B-04 / B-04b delete theirs at once), so the facilitator registers one, the
+   uses an example host for automated A-09 attachment, so for real tool invocation the facilitator registers the
    **A-08 MCP** `<catalog>.<schema>_tools.<prefix>_a08_mcp`, for this test only. It needs an MCP server your
    organisation already approves that supports Streamable HTTP, has a shared credential (so test users don't sign in)
    and has a read-only tool. Without one, record *no MCP service to attach* and stop.
@@ -160,6 +160,67 @@ For UI checks, use signed-in test users rather than the automated service princi
      **Catalog** > **External data** > **Connections**. The lab didn't create either of them, so uninstall doesn't
      remove them.
 
+5. 4.5 A-09 automatically tests **saving an MCP attachment** through GET/update-space/GET, as each
+   persona service principal in its own job. Attachment is not UI only. Setup creates a dedicated disposable
+   agent with the validated lab tables, an HTTP connection on the example host and a registered MCP service.
+   Clinicians and PII readers have CAN EDIT; outsiders have CAN RUN only. Only clinicians get EXECUTE on
+   the service; the existing lab grants provide USE CATALOG/SCHEMA. PII readers' effective service grants
+   are checked immediately before attempting attachment for the SP, both persona groups and `account users`,
+   including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
+   A persona without any privilege on the service is refused READ METADATA on it (seen live); only then the
+   facilitator's setup record of every effective EXECUTE holder (complete, inherited, plus the owner) is used.
+   A persisted pii_reader attach is always provisional, whichever source the persona read: SKIP **pending facilitator
+   verification** (evidence: service, attempt marker, `persisted`; the persona's own grant read is evidence only). The collector (40_collect, as the deployer) then re-checks
+   that exact service (same service ID) for the SP, its live SCIM groups, both persona groups and `account users`
+   (effective grants including ownership) and writes a newer row: FAIL **attach not enforced at save time** only
+   if no EXECUTE path exists now and none was recorded at setup; otherwise, or if that read fails, SKIP with the reason.
+   Setup records a table-identifier-only baseline `serialized_space` and its builder etag in the fixture
+   (only `include_serialized_space`, which needs CAN EDIT, returns an etag; it is a content hash of the definition);
+   the persona-readable setup status never includes table descriptions, column context or instructions.
+   A clinician PASS requires successful save, exact service readback and baseline restoration with a fresh etag.
+   A PII-reader PASS requires a refusal attributable to EXECUTE on that MCP and unchanged readback; a
+   persisted MCP is cleaned up and left to the collector's re-check above (FAIL only from 40_collect). An accepted update that
+   strips the MCP is SKIP (**update accepted but MCP attachment not persisted**) for clinician/PII-reader legs.
+   The outsider (CAN RUN, so no etag of its own) PATCHes the facilitator baseline plus its own MCP entry with
+   the setup etag, which is current again after prior personas' verified exact restores (else a conflict: SKIP).
+   A conflict before the markerless retry causes SKIP without restore or cleanup_pending because no write succeeded.
+   An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent (or, for this
+   single-target PATCH, a structured 403 `You need "Can Edit" permission to perform this action`, seen live) and unchanged
+   plain-GET readback (`update_time`, title, description, warehouse). Assumption, recorded as `unchanged_state_assumption` in the
+   evidence: every successful save changes `update_time` (seen live), so an equal plain GET means nothing was saved. A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
+   followed by cleanup of its own entry; inaccessible cleanup is recorded as pending.
+   An outsider save in this FAIL case replaces the definition with the identifier-only baseline, so `restore_success` may be false.
+   Generic errors, stale etags, preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the
+   example server must be reachable. Each proposed entry carries a unique per-attempt guidance marker;
+   cleanup removes only that entry with a fresh etag and preserves concurrent changes. If the server rejects
+   the guidance field, retry once without it after confirming the baseline/etag is unchanged. If the marker
+   is stripped or omitted on that retry, only an exact whole-definition match to baseline plus that one
+   service (apart from display metadata) permits cleanup by service name. The runner executes persona jobs
+   sequentially: the clinician may PASS on that exact markerless match plus verified baseline restoration.
+   A non-exact markerless readback or unverified restore is SKIP. Other changes prevent service-name-only
+   cleanup; foreign markers remain inconclusive for negative-leg attribution. Clinician readback otherwise must preserve
+   all proposed fields except server display metadata. Inspect `restore_success` and
+   `restore_error` in **A-09 result evidence**: the collector ignores its `cleanup_pending` log entries when
+   collecting probe objects, because the facilitator manifest owns these fixtures. Teardown removes only
+   creation-proven fixtures and receipted ACL entries. A-08 remains manual because invocation is a separate
+   control requiring signed-in users and a real tool, neither established by saving a source.
+   Creation intents are recorded before creating the A-09 fixtures. After a failed create, an exact-name
+   structured GET→404 records a resolved-absent receipt. Only structured 400/401/403/404/422/429 rejections
+   from `create_space` resolve its title-only intent; timeouts, conflicts, cancellation and other errors remain
+   ambiguous. Teardown resolves pending named intents on exact GET→404, and a
+   UUID-unique title-only agent intent only after listing every page with no exact title match. Listing
+   errors or incomplete pagination stay manual. Existing resources or ambiguous lookups keep the intent
+   and manifest for manual recovery; an intent never authorizes deletion by name/title alone. Teardown removes receipted ACL
+   entries before trashing the disposable agent, then verifies MCP deletion with GET→404 before dropping
+   its connection. If an agent intent stays manual, the facilitator must inspect that exact title and the
+   listing error. After confirming the agent is absent, or manually removing the identified disposable agent,
+   clear only that intent row using its exact title as the `intent_title` parameter, then rerun teardown:
+
+   ```sql
+   DELETE FROM `<catalog>`.`<schema>`.lab_manifest
+   WHERE kind = 'attach_intent' AND object_id = :intent_title;
+   ```
+
 **Demo results in the sandbox configuration**
 
 | Test | clinician | pii_reader | outsider |
@@ -169,6 +230,7 @@ For UI checks, use signed-in test users rather than the automated service princi
 | A-03 CAN RUN required | allowed | allowed | denied |
 | A-04 only masked notes reach Genie (needs a non-empty answer) | no cleartext NRIC | no cleartext NRIC | denied |
 | A-08 an attached MCP needs EXECUTE (MANUAL, the A-08 MCP) | allowed: the tool step ran and the answer contains the tool's exact output from AI Playground | denied: an authorization error naming the A-08 MCP and `EXECUTE` | denied: the agent refuses with an error naming its CAN RUN permission |
+| A-09 saving an MCP attachment (automated) | exact proposed service/configuration persisted and baseline restored (exact markerless match allowed; non-exact → SKIP) | EXECUTE refusal on the MCP; unchanged state (persisted attachment is FAIL; accepted-but-stripped is SKIP) | UPDATE refused for CAN EDIT/CAN MANAGE; plain etag unchanged (GET refusal alone is SKIP; successful UPDATE is FAIL) |
 
 For A-08, anything else is *inconclusive*, never a denial: a timeout, an argument error, *tool unavailable*, a missing tool step, or an error that names neither the A-08 MCP and `EXECUTE` nor (outsider) CAN RUN.
 

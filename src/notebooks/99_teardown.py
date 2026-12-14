@@ -253,6 +253,7 @@ for p in PERSONAS:
         except Exception as e:
             manual.append(f"{kind} {nm} (couldn't check: {first_line(e, 100)})")
 
+recorded_attach_services = {it["object_id"] for it in by.get("attach_mcp", [])}
 # Report (don't delete) anything probe-like left in the tools schema that isn't recorded.
 for kind in ("model-services", "model-provider-services", "mcp-services"):
     try:
@@ -261,77 +262,17 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
         listed = []; print("could not list", kind, "-", first_line(e, 150))
     for x in listed:
         n = x.get("full_name") or x.get("name", "")
-        if (kind, n) not in probes:
+        if (kind, n) not in probes and not (kind == "mcp-services" and n in recorded_attach_services):
             print(f"NOT deleted (not recorded by the lab): {kind} {n}")
 
 # COMMAND ----------
-# MAGIC %md ## Connections and the grants the lab added on them
-# MAGIC After the probe objects, so no lab MCP service still depends on a connection.
+# Remove receipted ACL entries before trashing the dedicated agent.
+from genie_attach import delete_fixture, intent_absent
 
-# COMMAND ----------
-# Connections: first the USE CONNECTION grants the lab added (proven rows only; verified absent), then the
-# connections the lab proved it created (verified: GET -> 404). Unproven connection rows (e.g. adopted by an
-# earlier lab version) are listed for manual review and never dropped. Lab-group grants on lab connections that the manifest doesn't
-# own are listed for manual review.
 def proven(it):
     """Only rows with the proof marker (absent before, present after; not marked unproven) are acted on."""
     return has_proof(it.get("detail"))
 
-def conn_privs(full):
-    r = api("GET", f"{UC}/permissions/connection/{full}") or {}
-    return {(a.get("principal"), p) for a in r.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
-
-def conn_exists(full):
-    try:
-        api("GET", f"{UC}/connections/{full}"); return True
-    except Exception as e:
-        if is_not_found(e):
-            return False
-        raise
-
-owned_conn_grants = set()
-for it in by.get("connection_grant", []):
-    conn, who, priv = it["object_id"].split("|")
-    [name(x) for x in conn.split(".")]
-    if not proven(it):
-        manual.append(f"connection {conn}: {priv} for {who} (recorded without before/after proof; not revoked)")
-        continue
-    owned_conn_grants.add((conn, who, priv))
-    def revoke_conn_grant(c=conn, g=principal(who), pv=priv):
-        if not conn_exists(c):          # a resumed teardown: the grant went with the connection (structured 404)
-            return
-        api("PATCH", f"{UC}/permissions/connection/{c}", body={"changes": [{"principal": g, "remove": [pv]}]})
-        if (g, pv) in conn_privs(c):
-            raise RuntimeError(f"{pv} for {g} still granted on {c} after REVOKE")
-    step(f"revoke {priv} on connection {conn} from {who} (verify absent)", revoke_conn_grant)
-for it in by.get("connection", []):
-    if not LAB_GROUPS:
-        break
-    try:
-        for who, pv in conn_privs(it["object_id"]):
-            if who in LAB_GROUPS and (it["object_id"], who, pv) not in owned_conn_grants:
-                manual.append(f"connection {it['object_id']}: {pv} for {who} (not recorded as added by the lab)")
-    except Exception as e:
-        if not is_not_found(e):
-            manual.append(f"connection {it['object_id']}: couldn't read grants ({first_line(e, 100)})")
-for it in by.get("connection", []):
-    [name(x) for x in it["object_id"].split(".")]
-    if not proven(it):
-        manual.append(f"connection {it['object_id']} (recorded without creation proof; not dropped)")
-        continue
-    def drop_conn(i=it["object_id"]):
-        api("DELETE", f"{UC}/connections/{i}")
-        for _ in range(12):                   # verify absence: GET must return 404
-            if not conn_exists(i):
-                return
-            time.sleep(5)
-        raise RuntimeError(f"connection {i} still exists after DELETE")
-    step(f"drop connection {it['object_id']} (verify GET -> 404)", drop_conn)
-
-# COMMAND ----------
-# MAGIC %md ## ACL entries and grants the lab added
-
-# COMMAND ----------
 def remove_acl_entries(obj_type, obj_id, entries):
     """Remove exactly the recorded (group, level) entries; every other direct entry stays as it is now."""
     from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
@@ -380,6 +321,115 @@ for (obj_type, obj_id), entries in acl.items():
     step(f"remove lab ACL entries {sorted(entries)} from {obj_type} {obj_id}",
          lambda t=obj_type, i=obj_id, e=entries: remove_acl_entries(t, i, e))
 
+for item in by.get("attach_agent", []):
+    step(f"trash disposable attach agent {item['object_id']} (creation proof)",
+         lambda it=item: delete_fixture(w, it, "attach_agent"))
+
+# COMMAND ----------
+# A-09 objects are separate from the shared lab agent. Its receipted ACL entries and agent were removed
+# above. Services go before their source connections.
+blocked_attach_connections = {json.loads(it.get("detail") or "{}").get("connection")
+                              for it in by.get("attach_mcp", [])}
+def remove_attach(item, kind):
+    delete_fixture(w, item, kind)
+    if kind == "attach_mcp":
+        blocked_attach_connections.discard(json.loads(item["detail"])["connection"])
+
+# Intents make a crash between create and proof visible, but never authorize deletion by title/name alone.
+resolved_intents = {it["object_id"] for k in ("connection", "attach_mcp") for it in by.get(k, [])
+                    if has_proof(it.get("detail"))}
+resolved_intents.update(json.loads(it.get("detail") or "{}").get("intent")
+                        for it in by.get("attach_agent", []) if has_proof(it.get("detail")))
+resolved_intents.update(it["object_id"] for it in by.get("attach_intent_absent", [])
+                        if json.loads(it.get("detail") or "{}").get("state") == "resolved_absent")
+for item in by.get("attach_intent", []):
+    detail = json.loads(item.get("detail") or "{}")
+    if detail.get("operation") == "create connection" and any(
+            it["object_id"].casefold() == item["object_id"].casefold() and has_proof(it.get("detail"))
+            for it in by.get("connection", [])):
+        resolved_intents.add(item["object_id"])  # UC normalizes connection full_name casing
+    if item["object_id"] not in resolved_intents and intent_absent(w, item):
+        resolved_intents.add(item["object_id"])  # exact GET 404 or complete title listing: delete nothing
+    if item["object_id"] not in resolved_intents:
+        manual.append(f"unfinished A-09 creation intent {item['object_id']}: inspect for leaked fixture; no deletion proof")
+        failures.append({"step": f"resolve A-09 creation intent {item['object_id']}",
+                         "error": "creation proof missing; preserve manifest for manual recovery"})
+        detail = json.loads(item.get("detail") or "{}")
+        if detail.get("connection"):
+            blocked_attach_connections.add(detail["connection"])
+
+for attach_kind in ("attach_grant", "attach_mcp"):
+    for item in by.get(attach_kind, []):
+        step(f"remove {attach_kind} {item['object_id']} (creation proof)",
+             lambda it=item, k=attach_kind: remove_attach(it, k))
+
+# COMMAND ----------
+# MAGIC %md ## Connections and the grants the lab added on them
+# MAGIC After the probe objects, so no lab MCP service still depends on a connection.
+
+# COMMAND ----------
+# Connections: first the USE CONNECTION grants the lab added (proven rows only; verified absent), then the
+# connections the lab proved it created (verified: GET -> 404). Unproven connection rows (e.g. adopted by an
+# earlier lab version) are listed for manual review and never dropped. Lab-group grants on lab connections that the manifest doesn't
+# own are listed for manual review.
+def conn_privs(full):
+    r = api("GET", f"{UC}/permissions/connection/{full}") or {}
+    return {(a.get("principal"), p) for a in r.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
+
+def conn_exists(full):
+    try:
+        api("GET", f"{UC}/connections/{full}"); return True
+    except Exception as e:
+        if is_not_found(e):
+            return False
+        raise
+
+owned_conn_grants = set()
+for it in by.get("connection_grant", []):
+    conn, who, priv = it["object_id"].split("|")
+    [name(x) for x in conn.split(".")]
+    if not proven(it):
+        manual.append(f"connection {conn}: {priv} for {who} (recorded without before/after proof; not revoked)")
+        continue
+    owned_conn_grants.add((conn, who, priv))
+    def revoke_conn_grant(c=conn, g=principal(who), pv=priv):
+        if not conn_exists(c):
+            return  # structured 404 (e.g. dropped by an earlier, partly failed teardown): its grants went with it
+        api("PATCH", f"{UC}/permissions/connection/{c}", body={"changes": [{"principal": g, "remove": [pv]}]})
+        if (g, pv) in conn_privs(c):
+            raise RuntimeError(f"{pv} for {g} still granted on {c} after REVOKE")
+    step(f"revoke {priv} on connection {conn} from {who} (verify absent)", revoke_conn_grant)
+for it in by.get("connection", []):
+    if not LAB_GROUPS:
+        break
+    try:
+        for who, pv in conn_privs(it["object_id"]):
+            if who in LAB_GROUPS and (it["object_id"], who, pv) not in owned_conn_grants:
+                manual.append(f"connection {it['object_id']}: {pv} for {who} (not recorded as added by the lab)")
+    except Exception as e:
+        if not is_not_found(e):
+            manual.append(f"connection {it['object_id']}: couldn't read grants ({first_line(e, 100)})")
+for it in by.get("connection", []):
+    if it["object_id"] in blocked_attach_connections:
+        manual.append(f"connection {it['object_id']}: MCP absence not verified; kept")
+        continue
+    [name(x) for x in it["object_id"].split(".")]
+    if not proven(it):
+        manual.append(f"connection {it['object_id']} (recorded without creation proof; not dropped)")
+        continue
+    def drop_conn(i=it["object_id"]):
+        api("DELETE", f"{UC}/connections/{i}")
+        for _ in range(12):                   # verify absence: GET must return 404
+            if not conn_exists(i):
+                return
+            time.sleep(5)
+        raise RuntimeError(f"connection {i} still exists after DELETE")
+    step(f"drop connection {it['object_id']} (verify GET -> 404)", drop_conn)
+
+# COMMAND ----------
+# MAGIC %md ## ACL entries and grants the lab added
+
+# COMMAND ----------
 # Lab-group entries on endpoints the setup used but that the manifest doesn't own: list for manual review.
 status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()} \
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}

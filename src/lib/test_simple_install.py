@@ -1347,6 +1347,32 @@ def test_si_warehouse_can_use_granted_with_receipts_and_removed_exactly():
     assert R.receipt_proof_ok(old) and R.acl_principal(old) == ("service_principal", "app1")
     assert not R.receipt_proof_ok({**old, "proof": json.dumps({"confirmed_absent_before": True, "before": [],
                                                                 "after": ["CAN_MANAGE"], "level": "CAN_MANAGE"})})
+    # Serverless Starter Warehouse (live): no IS_OWNER entry, so a PUT without a new owner is refused. The lab never
+    # assigns an owner: nothing changes, the receipt stays open, and the entry goes with the lab's group.
+    for a in acl["warehouses"]:
+        if a.group_name == "labtest_pii_readers":
+            a.all_permissions = [NS(permission_level=NS(value="CAN_USE"), inherited=False)]
+    before = [(a.group_name, a.all_permissions) for a in acl["warehouses"]]
+    def ownerless(otype, oid, access_control_list=None):
+        raise ValueError("PUT requests for warehouse w1 with no existing owner must provide a new owner.")
+    w.permissions.set = ownerless
+    ok, why = r._remove_acl_entry(other)
+    assert not ok and "no existing owner" in why and "run uninstall again" in why
+    assert [(a.group_name, a.all_permissions) for a in acl["warehouses"]] == before
+    def broken(otype, oid, access_control_list=None):
+        raise ValueError("something else")
+    w.permissions.set = broken
+    ok, why = r._remove_acl_entry(other)                             # any other refusal: unresolved, nothing changed
+    assert not ok and "refused" in why and "something else" in why
+    assert [(a.group_name, a.all_permissions) for a in acl["warehouses"]] == before
+    live.pop("g2")                                                   # the lab deleted the group; its entry is still listed
+    assert r._receipt_decision(other)[0] == "unresolved"
+    acl["warehouses"] = [a for a in acl["warehouses"] if a.group_name != "labtest_pii_readers"]
+    assert r._receipt_decision(other)[0] == "gone"                   # no direct entry under its name is left
+    live["g9"] = "labtest_pii_readers"                               # another group took the name and holds an entry
+    acl["warehouses"].append(NS(group_name="labtest_pii_readers", user_name=None, service_principal_name=None,
+                                all_permissions=[NS(permission_level=NS(value="CAN_USE"), inherited=False)]))
+    assert r._receipt_decision(other)[0] == "unresolved"
 
 
 def test_si_preflight_stops_when_the_warehouse_acl_cannot_be_managed():

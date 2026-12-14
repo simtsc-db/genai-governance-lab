@@ -22,7 +22,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
             return d
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
-from checks import PERSONAS, Manifest, q, name, suite_run_id, expected_probe_name, lab_names, \
+from checks import PERSONAS, Manifest, q, name, suite_run_id, expected_probe_name, lab_names, redact, \
     sealed_table_ids, guarded_sql_write
 
 dbutils.widgets.text("catalog", "main")
@@ -55,6 +55,8 @@ for p in PERSONAS + ("facilitator",):
         latest = spark.sql(f"""SELECT * FROM {log} QUALIFY row_number() OVER (PARTITION BY kind, name ORDER BY ts DESC) = 1""").collect()
         pending, rejected = 0, 0
         for r in latest:
+            if r.test_id == "A-09" and r.kind == "genie-attach":
+                continue  # attach/restoration evidence; facilitator manifest owns the fixture, never this log
             if r.state in ("deleted_verified", "create_failed"):
                 continue      # verified gone, or never created
             if r.kind == "model-versions" and r.name == f"{C}.{S}.{N['model']}/versions/new":
@@ -66,5 +68,31 @@ for p in PERSONAS + ("facilitator",):
             man.add("probe_object", f"{r.kind}|{r.name}", {"source": f"probe_log_{p}", "state": r.state, "run_id": r.run_id})
             pending += 1
         report[p].update({"probe_objects_pending": pending, "probe_records_rejected": rejected})
+
+# COMMAND ----------
+# A-09: a pii_reader attach that persisted while the persona couldn't read its own grants is provisional (SKIP,
+# pending). Re-check it here, as the deployer, on the live grants and SCIM groups; the newer row supersedes it.
+pending = spark.sql(f"""SELECT * FROM {T}.test_results WHERE run_id = :r AND test_id = 'A-09' AND persona = 'pii_reader'
+                        QUALIFY row_number() OVER (ORDER BY ts DESC) = 1""", args={"r": RUN}).collect()
+pev = json.loads(pending[0].evidence or "{}") if pending and pending[0].status == "SKIP" else {}
+if pev.get("pending_facilitator_verification"):
+    import datetime as dt
+    from databricks.sdk import WorkspaceClient
+    from genie_attach import verify_pending, scim_groups
+    w = WorkspaceClient()
+    setup = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
+    try:
+        fixture = json.loads(setup.get("attach_fixture") or "")
+    except ValueError:
+        fixture = {}
+    status, observed, ev = verify_pending(w.api_client.do, lambda app: scim_groups(w, app), fixture, pev) \
+        if fixture.get("service") else ("SKIP", "facilitator could not verify: attach fixture missing", pev)
+    row = {c: pending[0][c] for c in ("run_id", "test_id", "layer", "title", "persona", "expected", "doc_url")}
+    row.update(status=status, observed=observed[:2000], evidence=json.dumps(redact(json.loads(json.dumps(ev, default=str))))[:8000],
+               ts=dt.datetime.now(dt.timezone.utc))
+    guarded_sql_write(spark, f"{T}.test_results", f"""INSERT INTO {T}.test_results (run_id, test_id, layer, title,
+        persona, status, expected, observed, evidence, doc_url, ts) VALUES (:run_id, :test_id, :layer, :title,
+        :persona, :status, :expected, :observed, :evidence, :doc_url, :ts)""", SEALED, args=row)
+    report["A-09 pii_reader facilitator verification"] = f"{status}: {observed}"
 print(json.dumps(report, indent=1))
 dbutils.notebook.exit(json.dumps(report))

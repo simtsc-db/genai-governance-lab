@@ -533,14 +533,15 @@ def error_kind(exc) -> str:
 
 _PRIVS = ("USE CATALOG", "USE SCHEMA", "USE CONNECTION", "SELECT", "MODIFY", "EXECUTE", "CREATE SERVICE",
           "CREATE MODEL", "CREATE MODEL VERSION", "CREATE CONNECTION", "CREATE TABLE", "CREATE FUNCTION", "CREATE SCHEMA", "MANAGE", "ALL PRIVILEGES",
-          "CAN RUN", "CAN QUERY", "CAN USE", "CAN READ", "CAN VIEW", "CAN MANAGE")
+          "CAN RUN", "CAN QUERY", "CAN USE", "CAN READ", "CAN VIEW", "CAN EDIT", "CAN MANAGE")
 _PRIV_ALT = "|".join(p.replace(" ", r"[ _]") for p in sorted(_PRIVS, key=len, reverse=True))
 _NAME = r"[`'\"\[]?([A-Za-z0-9_`.-]*[A-Za-z0-9_`])[`'\"\]]?"
 # Denial clauses that name BOTH what is missing and on which securable. Each yields (privilege or None, name).
 _CLAUSES = [
     # "Principal 'x' does not have CREATE SERVICE on Schema 'a.b'", "User does not have SELECT on Table `a`.`b`.`c`"
-    # models (seen live): "... does not have EXECUTE on Routine or Model 'a.b.m'"; also "on Registered Model 'a.b.m'"
-    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:(?:registered |routine or )?\w+ )?{_NAME}(?=[\s.,;:)]|$)", re.I),
+    # models (seen live): "... does not have EXECUTE on Routine or Model 'a.b.m'"; also "on Registered Model 'a.b.m'";
+    # A-09: "on MCP service 'a.b.m'", "on Genie space <id>"
+    re.compile(rf"does not have (?:the )?(?P<priv>{_PRIV_ALT})(?: privilege)? on (?:(?:MCP service|Genie space|(?:registered |routine or )?\w+) )?{_NAME}(?=[\s.,;:)]|$)", re.I),
     # Genie: "Unable to get space [<space id>]. Caused by User ... does not have read permission"
     re.compile(rf"unable to get space \[(?P<name>[0-9a-f]+)\]", re.I),
     # UC securable hidden: "'a.b.lab_chat' does not exist.", "Function 'a.b.f' not found"

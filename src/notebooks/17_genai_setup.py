@@ -48,8 +48,8 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
 
 for k, d in [("catalog", "main"), ("schema", "genie_governance_lab"), ("vs_endpoint", ""), ("agent_endpoint", ""),
-             ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
-             ("pii_readers_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab"),
+             ("warehouse_id", ""), ("embedding_model", "databricks-qwen3-embedding-0-6b"), ("clinicians_group", ""),
+             ("pii_readers_group", ""), ("all_facilities_group", ""), ("outsiders_group", ""), ("resource_prefix", "lab"),
              ("model_serving_test", "false")]:
     dbutils.widgets.text(k, d)
 N = lab_names(dbutils.widgets.get("resource_prefix"))
@@ -61,7 +61,7 @@ VS, AGENT, EMB = (dbutils.widgets.get(k) for k in ("vs_endpoint", "agent_endpoin
 for v in (VS, AGENT, EMB):
     if v:
         name(v, "endpoint name")
-G_CLIN, G_PII, G_OUT = (principal(dbutils.widgets.get(k), k) for k in ("clinicians_group", "pii_readers_group", "outsiders_group"))
+G_CLIN, G_PII, G_OUT, G_ALL = (principal(dbutils.widgets.get(k), k) for k in ("clinicians_group", "pii_readers_group", "outsiders_group", "all_facilities_group"))
 w = WorkspaceClient()
 man = Manifest(spark, C, S, "17_genai_setup", suite_run_id(dbutils))
 legacy = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
@@ -597,6 +597,49 @@ def chat_rate_limit():
 
 step("chat_grants", chat_grants)
 step("chat_rate_limit", chat_rate_limit)
+
+# COMMAND ----------
+# MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
+
+# COMMAND ----------
+from genie_attach import (create_service, create_agent, execute_holders, grant_execute, snapshot, outsider_get,
+                          resolve_failed_intent, table_baseline)
+
+def attach_fixture():
+    # New names each setup: never overwrite a prior run's fixture, even after interrupted cleanup.
+    import uuid
+    suffix = uuid.uuid4().hex[:8]
+    man.add("attach_intent", f"{C}.{S}_tools.attach_{suffix}_conn", {"operation": "create connection"})
+    try:
+        connection, owned = lab_connection(f"attach_{suffix}_conn", "Governance lab disposable A-09 connection")
+    except Exception:
+        resolve_failed_intent(w, man, f"{C}.{S}_tools.attach_{suffix}_conn", {"operation": "create connection"})
+        raise
+    if not owned:
+        raise ValueError("attach connection lacks creation proof")
+    service = f"{C}.{S}_tools.attach_{suffix}_mcp"
+    create_service(w, man, service, connection)
+    sources = ([{"identifier": f"{C}.{S}.clinical_notes_masked"}]
+               if legacy.get("notes_masking_check") == "ok" else []) + [{"identifier": f"{C}.{S}.patient_visits"}]
+    serialized = json.dumps({"version": 2, "data_sources": {"tables": sources}})
+    sid = create_agent(w, man, serialized, dbutils.widgets.get("warehouse_id"))
+    if not man.proven("attach_agent", sid):
+        raise ValueError("attach agent lacks creation proof")
+    add_acl_entries("genie", sid, [(G_CLIN, "CAN_EDIT"), (G_PII, "CAN_EDIT"), (G_OUT, "CAN_RUN")],
+                    lambda: w.permissions.get("genie", sid),
+                    lambda entries: w.permissions.update("genie", sid, access_control_list=[
+                        AccessControlRequest(group_name=g, permission_level=PermissionLevel(lvl)) for g, lvl in entries]))
+    grant_execute(w, man, service, G_CLIN)
+    service_id, holders = execute_holders(w.api_client.do, service)  # pii_reader can't read its own grants
+    plain = outsider_get(w, sid)  # the outsider's unchanged-state fields must be readable (update_time)
+    baseline, baseline_etag = snapshot(w.api_client.do, sid)  # builder etag: a content hash of the definition
+    if outsider_get(w, sid) != plain:
+        raise ValueError("agent changed while recording facilitator baseline")
+    return json.dumps({"space_id": sid, "service": service, "service_id": service_id, "execute_holders": holders,
+                       "pii_groups": [G_PII, G_ALL],
+                       "baseline_serialized_space": json.dumps(table_baseline(baseline)), "baseline_etag": baseline_etag})
+
+step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 
 # COMMAND ----------
 merged = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}

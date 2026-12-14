@@ -212,8 +212,8 @@ else:
 
 rec.record("A-05", "MANUAL", "Agent mode: ask the same questions in the UI (docs/runbook.md, step 4.3)",
            {"genie_conversation_ids": sorted({c for c in GENIE_CONVS if c}), "space_id": SPACE})
-# A-08 can't run as a persona: service principals can't use MCP tools in a Genie Agent, MCP sources are attached in
-# the UI only (a registered MCP service), and the Agent mode API doesn't return a connector's output.
+# A-08 uses signed-in test users because persona service principals cannot invoke MCP tools.
+# A-09 below separately tests attachment through update-space with serialized_space and etag.
 A08_MCP = f"{C}.{S}_tools.{dbutils.widgets.get('resource_prefix')}_a08_mcp"
 rec.record("A-08", "MANUAL", f"MCP tool in Agent mode: register the A-08 MCP {A08_MCP}, grant EXECUTE to clinicians "
            "only, attach it and ask as a signed-in test user (docs/runbook.md, step 4.4)",
@@ -684,6 +684,17 @@ def log_probe(test, kind, obj_name, state, detail=""):
     leaves a record the collector turns into a manifest item for teardown."""
     spark.sql(f"INSERT INTO {PROBE_LOG} VALUES (:r, :rid, :t, :k, :n, :s, :d, current_timestamp())",
               args={"r": RUN, "rid": RID, "t": test, "k": kind, "n": obj_name, "s": state, "d": str(detail)[:500]})
+
+# A-09 tests saving a source, not calling tools (A-08 remains a signed-in manual check).
+from genie_attach import probe_attach
+attach = setup.get("attach_fixture", "")
+if not attach or attach.startswith(("error", "skip")):
+    rec.record("A-09", "SKIP", f"attach fixture unavailable: {attach or 'missing'}")
+else:
+    attach_fixture = json.loads(attach)
+    result, observation, evidence = probe_attach(w, P, me.user_name, attach_fixture,
+        lambda state, detail: log_probe("A-09", "genie-attach", attach_fixture["space_id"], state, detail))
+    rec.record("A-09", result, observation, evidence)
 
 def attempt(test, kind, obj_name, create, delete, get, privileges, extra_targets=(), note=None, parent=None):
     """Returns 'allowed' (created and deletion verified), 'cleanup_pending', or the denial classification.
