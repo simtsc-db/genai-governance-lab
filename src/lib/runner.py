@@ -4943,12 +4943,13 @@ class Runner:
                 for a, p in keep])
         except Exception as e:  # noqa: BLE001
             # Seen live on a Serverless Starter Warehouse (no IS_OWNER entry): "PUT requests for warehouse <id> with
-            # no existing owner must provide a new owner". The lab never assigns an owner; the entry goes with the
-            # lab's group, and the next uninstall verifies that (_group_entry_gone_with_group).
+            # no existing owner must provide a new owner". The lab never assigns an owner; the next uninstall
+            # resolves the entry only once its group returns 404 and no direct entry remains (_group_entry_gone_with_group).
             if "no existing owner must provide a new owner" not in str(e):
                 raise
             return False, (f"{otype} {oid} has no owner, so its ACL can't be rewritten without assigning one (the lab "
-                           "never does); the entry goes when its group is deleted: run uninstall again to verify")
+                           "never does); it stays reported until its group returns 404 by ID and no direct entry remains: "
+                           "run uninstall again after the group is deleted")
         acl2 = self.w.permissions.get(otype, oid).access_control_list or []
         left = direct_levels(acl2, ptype, who)
         if left:

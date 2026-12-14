@@ -169,6 +169,11 @@ For UI checks, use signed-in test users rather than the automated service princi
    including inherited catalog/schema grants; effective EXECUTE or unreadable/ambiguous grants means SKIP.
    A persona without any privilege on the service is refused READ METADATA on it (seen live); only then the
    facilitator's setup record of every effective EXECUTE holder (complete, inherited, plus the owner) is used.
+   A persisted attach on that setup record alone is provisional: SKIP **pending facilitator verification**
+   (evidence: service, attempt marker, `persisted`). The collector (40_collect, as the deployer) then re-checks
+   that exact service (same service ID) for the SP, its live SCIM groups, both persona groups and `account users`
+   (effective grants including ownership) and writes a newer row: FAIL **attach not enforced at save time** only
+   if no EXECUTE path exists now and none was recorded at setup; otherwise, or if that read fails, SKIP with the reason.
    Setup records a table-identifier-only baseline `serialized_space` and its builder etag in the fixture
    (only `include_serialized_space`, which needs CAN EDIT, returns an etag; it is a content hash of the definition);
    the persona-readable setup status never includes table descriptions, column context or instructions.
@@ -181,7 +186,8 @@ For UI checks, use signed-in test users rather than the automated service princi
    A conflict before the markerless retry causes SKIP without restore or cleanup_pending because no write succeeded.
    An outsider PASS requires an **UPDATE** refusal naming CAN EDIT/CAN MANAGE on that agent (or, for this
    single-target PATCH, a structured 403 `You need "Can Edit" permission to perform this action`, seen live) and unchanged
-   plain-GET readback (`update_time`, title, description, warehouse; every save changes `update_time`). A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
+   plain-GET readback (`update_time`, title, description, warehouse). Assumption, recorded as `unchanged_state_assumption` in the
+   evidence: every successful save changes `update_time` (seen live), so an equal plain GET means nothing was saved. A GET refusal alone is SKIP, never PASS. A successful outsider UPDATE is FAIL,
    followed by cleanup of its own entry; inaccessible cleanup is recorded as pending.
    An outsider save in this FAIL case replaces the definition with the identifier-only baseline, so `restore_success` may be false.
    Generic errors, stale etags, preview restrictions and tool-discovery errors are inconclusive SKIPs. Registration may itself SKIP if the

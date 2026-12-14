@@ -896,3 +896,80 @@ def test_setup_execute_holders_need_complete_grants_and_service_id():
         except ValueError:
             continue
         raise AssertionError("incomplete grants or missing id must not establish absence")
+
+
+PII_APP = "-".join(("a" * 8, "b" * 4, "c" * 4, "d" * 4, "e" * 12))  # application-ID shaped, built at runtime
+
+
+def _pending_row():
+    """A persisted pii_reader attach while the persona can't read its own grants: provisional SKIP."""
+    api = _pii_api(None, _read_metadata_denied)
+    fixture = {**FIXTURE, "baseline_serialized_space": json.dumps(BASE), "baseline_etag": content_etag(BASE),
+               "service_id": "svc-uuid", "execute_holders": ["clin-group", "admin"]}
+    status, observation, ev = probe_attach(api.client, "pii_reader", PII_APP, fixture, lambda *e: None)
+    assert status == "SKIP" and observation.startswith("pending facilitator verification"), (status, observation)
+    assert ev["pending_facilitator_verification"] and ev["persisted"] and ev["marker"] and ev["service"]
+    assert ev["effective_execute_source"] == "setup" and ev["principal"] == PII_APP and api.state == BASE
+    return fixture, ev
+
+
+def _facilitator_api(holders=(), owner="admin", per_principal=(), fail=False, service_id="svc-uuid"):
+    def api(method, path, query=None, **k):
+        if fail:
+            raise ValueError("facilitator read refused")
+        if "effective-permissions" in path:
+            who = (query or {}).get("principal")
+            if who is None:
+                return {"privilege_assignments": [{"principal": h, "privileges": [{"privilege": "EXECUTE"}]}
+                                                  for h in holders]}
+            return {"privilege_assignments": [{"principal": who, "privileges": [{"privilege": "EXECUTE"}]}]
+                    if who in per_principal else []}
+        return {"id": service_id, "effective_owner": owner}
+    return api
+
+
+def test_pending_attach_facilitator_confirms_absence_is_fail():
+    from genie_attach import verify_pending
+    fixture, ev = _pending_row()
+    status, observation, out = verify_pending(_facilitator_api(["clin-group"]), lambda app: ["pii-group"], fixture, ev)
+    assert status == "FAIL" and observation == "attach not enforced at save time"
+    assert out["execute_now"] is False and out["execute_at_setup"] is False and out["marker"] == ev["marker"]
+
+
+def test_pending_attach_with_an_execute_path_now_is_skip():
+    from genie_attach import verify_pending
+    fixture, ev = _pending_row()
+    for api, groups in [(_facilitator_api(["new-group"]), ["new-group"]),           # live SCIM group got a grant
+                        (_facilitator_api(per_principal=[PII_APP]), []),            # inherited grant on the SP
+                        (_facilitator_api(owner=PII_APP), []),                      # ownership
+                        (_facilitator_api(["account users"]), [])]:
+        status, observation, out = verify_pending(api, lambda app: groups, fixture, ev)
+        assert status == "SKIP" and out["execute_now"] and "EXECUTE path" in observation, observation
+
+
+def test_pending_attach_facilitator_read_failure_is_skip():
+    from genie_attach import verify_pending
+    fixture, ev = _pending_row()
+    def scim_down(app):
+        raise ValueError("SCIM unavailable")
+    for api, groups_of, fx in [(_facilitator_api(fail=True), lambda app: [], fixture),
+                               (_facilitator_api(), scim_down, fixture),
+                               (_facilitator_api(service_id="other"), lambda app: [], fixture),
+                               (_facilitator_api(), lambda app: [], {**fixture, "service": "cat.tools.other"}),
+                               (_facilitator_api(), lambda app: [], {**fixture, "execute_holders": None})]:
+        status, observation, out = verify_pending(api, groups_of, fx, ev)
+        assert status == "SKIP" and observation.startswith("facilitator could not verify") and out["facilitator_error"]
+
+
+def test_scim_groups_needs_one_exact_service_principal():
+    from genie_attach import scim_groups
+    sp = NS(application_id=PII_APP, groups=[NS(display="pii-group"), NS(display="nested"), NS(display=None)])
+    w = NS(service_principals=NS(list=lambda **k: [sp]))
+    assert scim_groups(w, PII_APP) == ["nested", "pii-group"]
+    for bad_w, app in [(NS(service_principals=NS(list=lambda **k: [])), PII_APP),
+                       (NS(service_principals=NS(list=lambda **k: [sp, sp])), PII_APP), (w, 'x" or 1 eq "1')]:
+        try:
+            scim_groups(bad_w, app)
+        except ValueError:
+            continue
+        raise AssertionError("SCIM lookup must resolve exactly one SP by a well-formed application ID")

@@ -129,6 +129,57 @@ def pii_effective_execute(api, fixture, principal, groups):
     return any(who in held for who in (principal, *groups, "account users")), "setup"
 
 
+PENDING = "pending facilitator verification"
+
+
+def pii_save_result(ev):
+    """A persisted pii_reader attach is a FAIL only on the persona's own live grants. On the setup-time record (the
+    persona can't read its grants) it is provisional: 40_collect re-checks the live grants as the deployer."""
+    if ev.get("effective_execute_source") == "persona":
+        return "FAIL", "attach not enforced at save time", ev
+    ev.update(pending_facilitator_verification=True, persisted=True)
+    return "SKIP", PENDING + ": attach persisted; pii_reader EXECUTE known only from the setup record", ev
+
+
+def scim_groups(w, app_id):
+    """Live direct and indirect group memberships of the persona service principal (SCIM, by application ID)."""
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", app_id or ""):
+        raise ValueError("pii_reader application ID missing or malformed")
+    sps = list(w.service_principals.list(filter=f'applicationId eq "{app_id}"', attributes="id,applicationId,groups"))
+    if len(sps) != 1 or sps[0].application_id != app_id:
+        raise ValueError("pii_reader service principal not uniquely resolved via SCIM")
+    return sorted({g.display for g in sps[0].groups or [] if g.display})
+
+
+def verify_pending(api, groups_of, fixture, ev):
+    """Facilitator (deployer), after the persona jobs: turn a provisional pii_reader attach into FAIL only if no
+    EXECUTE path exists now (live SCIM groups, effective grants incl. ownership) and none was recorded at setup."""
+    out = {**ev, "verified_by": "40_collect (deployer)"}
+    try:
+        if not (ev.get("pending_facilitator_verification") and ev.get("persisted") and ev.get("marker")
+                and ev.get("service") == fixture["service"] and ev.get("agent") == fixture["space_id"]):
+            raise ValueError("provisional row does not match the setup fixture")
+        if not isinstance(fixture.get("execute_holders"), list):
+            raise ValueError("setup EXECUTE record missing")
+        principal = ev["principal"]
+        groups = sorted(set(groups_of(principal)) | set(fixture.get("pii_groups") or []))
+        service_id, holders = execute_holders(api, fixture["service"])
+        if service_id != fixture.get("service_id"):
+            raise ValueError("service ID differs from setup; not the same service")
+        who = [principal, *groups, "account users"]
+        now = effective_execute(api, fixture["service"], principal, groups) or any(x in holders for x in who)
+        at_setup = any(x in fixture["execute_holders"] for x in who)
+    except Exception as e:  # noqa: BLE001
+        out["facilitator_error"] = first_line(e)
+        return "SKIP", "facilitator could not verify pii_reader EXECUTE: " + first_line(e), out
+    out.update(pending_facilitator_verification=False, facilitator_groups=groups, execute_now=now,
+               execute_at_setup=at_setup)
+    if now or at_setup:
+        return "SKIP", "attach persisted, but pii_reader has an EXECUTE path " + (
+            "now (live grants/groups)" if now else "in the setup record"), out
+    return "FAIL", "attach not enforced at save time", out
+
+
 # Seen live for PATCH /genie/spaces/<id> by a CAN RUN caller: 'You need "Can Edit" permission to perform this
 # action'. It names the builder permission but no object, so it counts only for that single-target request.
 EDIT_DENIAL = re.compile(r'^you need "?(can edit|can manage)"? permission to perform this action\b', re.I)
@@ -177,6 +228,7 @@ def probe_attach(w, persona, principal, fixture, log):
         if persona not in ("clinician", "pii_reader", "outsider"):
             raise ValueError("requires a persona service principal")
         if persona == "pii_reader":
+            ev["principal"] = principal
             ev["effective_execute"], ev["effective_execute_source"] = pii_effective_execute(
                 w.api_client.do, fixture, principal, fixture.get("pii_groups"))
             if ev["effective_execute"]:
@@ -189,6 +241,8 @@ def probe_attach(w, persona, principal, fixture, log):
             ev["facilitator_baseline_etag"] = etag
             plain = outsider_get(w, sid)
             ev["plain_state"] = plain
+            ev["unchanged_state_assumption"] = ("every successful save changes update_time (seen live); an equal "
+                                                "plain GET (update_time, title, description, warehouse) means no save")
         else:
             baseline, etag = snapshot(w.api_client.do, sid)
         if baseline.get("data_sources", {}).get("mcp_connections"):
@@ -266,7 +320,7 @@ def probe_attach(w, persona, principal, fixture, log):
             if persona != "clinician" and not (ev["own_entry_present"] or ev["marker_not_supported"]):
                 return "SKIP", "MCP present without this attempt's marker; attachment attribution inconclusive", ev
             if persona == "pii_reader":
-                return "FAIL", "attach not enforced at save time", ev
+                return pii_save_result(ev)
             if ev["proposal_preserved"] and ev.get("restore_success"):
                 return "PASS", "attached exact MCP service and restored baseline with fresh etag", ev
             return "FAIL", "persisted attachment lost fields or baseline restore was not verified", ev
@@ -298,7 +352,7 @@ def probe_attach(w, persona, principal, fixture, log):
         if ev.get("update_succeeded") and persona == "outsider":
             return "FAIL", "CAN RUN caller could edit the agent", ev
         if ev.get("update_succeeded") and ev.get("own_entry_present") and persona == "pii_reader":
-            return "FAIL", "attach not enforced at save time", ev
+            return pii_save_result(ev)
         if ev.get("update_succeeded") and ev.get("exact_service_present") is False:
             return "SKIP", "update accepted but MCP attachment not persisted", ev
         return "SKIP", "attach prerequisites/readback inconclusive: " + first_line(e), ev
