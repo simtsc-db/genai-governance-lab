@@ -1739,6 +1739,24 @@ def source_kind(source_dir: str, rel: str) -> str | None:
     return "NOTEBOOK" if first in NOTEBOOK_HEADERS else "FILE"
 
 
+def in_databricks() -> bool:
+    """True inside Databricks compute (a notebook or job), where /Workspace/... and /Users/... are workspace paths."""
+    return bool(os.environ.get("DATABRICKS_RUNTIME_VERSION"))
+
+
+def source_reader(source_dir: str | None, workspace_reader):
+    """workspace_reader for a bundle source in the workspace, None (the file system) for a local checkout.
+    A /Workspace/ path is a workspace path (a Git folder); a /Users/ path only inside Databricks, since on macOS
+    it is a local home folder. Any other path is a local checkout when it has databricks.yml; otherwise the
+    file-system check reports the source unavailable."""
+    if not source_dir:
+        return None
+    if source_dir.startswith("/Workspace/") or (source_dir.startswith("/Users/") and in_databricks()
+                                                 and not os.path.isfile(os.path.join(source_dir, "databricks.yml"))):
+        return workspace_reader
+    return None
+
+
 def source_mismatches(objects: dict, source_dir: str | None, kind_of=None, resources: dict | None = None) -> list:
     """Every synced entry (files/...) of an inventory without a counterpart in the bundle source: same relative path,
     same notebook / file type. A notebook is synced without its extension, so its source is <path>.<ext> (or <path>
@@ -3924,10 +3942,9 @@ class Runner:
 
     def source_kind_of(self, source_dir: str | None):
         """How the source-counterpart check classifies a path: the Workspace API for a source in the workspace
-        (Git folder), the file system for a local checkout."""
-        if source_dir and (source_dir.startswith("/Workspace/") or source_dir.startswith("/Users/")):
-            return lambda rel: workspace_kind(self.w, source_dir, rel)
-        return None
+        (Git folder), the file system for a local checkout. Decided by where the runner runs, not by the path
+        alone: on macOS a local home folder is /Users/<me>/..., too."""
+        return source_reader(source_dir, lambda rel: workspace_kind(self.w, source_dir, rel))
 
     def check_source(self, dep: Deployment) -> str | None:
         """The bundle source the runner runs from (Git folder or local checkout), for the source-counterpart check;
