@@ -23,6 +23,17 @@
 # MAGIC lab-group ACL entries added where the group had none; teardown removes exactly those entries again.
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Bootstrap and helpers — shared prerequisites
+# MAGIC **Purpose**: Install notebook dependencies, resolve the adjacent library, validate widget values and prepare status/manifest helpers.
+# MAGIC **Runs as / prerequisites**: Facilitator identity on notebook compute; prior lab setup must supply schemas, groups, status table and sealed table inventory. Names are defined by `checks.lab_names`, not by this commentary.
+# MAGIC **Control**: Shared setup for all probes below; these helpers do not run persona assertions.
+# MAGIC **Outcomes**: `step` records returned strings verbatim, non-string returns as `ok`, and exceptions as `error: ...`. It returns false only for an error prefix; a `skip: manual review ...` still returns true, so callers must inspect status where required. Bootstrap failures outside `step` stop execution.
+# MAGIC **Creates / changes**: Package installation and Python restart; workspace/SQL reads; removal of old adopted ACL claims from the manifest, without revoking their live entries.
+# MAGIC **Safety**: Validate identifiers/principals and load sealed table IDs. The ACL helper reads direct entries, resolves unique group IDs, adds only for groups without a direct entry, then receipts only entries absent before and visible after. It does not replace existing group entries.
+# MAGIC **Cleanup**: `99_teardown` removes receipted ACL entries only for the same group ID/name; unowned entries remain for manual review. The manifest is retained when cleanup cannot finish.
+
+# COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk "mlflow-skinny[databricks]" scikit-learn pyyaml
 
 # COMMAND ----------
@@ -111,6 +122,14 @@ spark.sql(f"""DELETE FROM {T}.lab_manifest WHERE kind = 'acl_entry'
 
 # COMMAND ----------
 # MAGIC %md ## Agent tool exposed through managed MCP (T-01)
+# MAGIC
+# MAGIC **Purpose**: Provide a synthetic UC tool for managed MCP discovery and execution.
+# MAGIC **Runs as / prerequisites**: Facilitator with function creation and grant authority in the tools schema; persona groups already exist.
+# MAGIC **Control**: T-01 exercises clinicians' EXECUTE and other personas' denial.
+# MAGIC **Outcomes**: `tool_fn` and `tool_grant` record `ok` or `error: ...`; the grant is attempted independently of creation success. Persona probes evaluate live access; setup status is not PASS/FAIL.
+# MAGIC **Creates / changes**: Replaces the named SQL function, records its UC ID after success and grants clinicians EXECUTE; no external tool call.
+# MAGIC **Safety**: This section uses CREATE OR REPLACE on the configured lab name, without an ownership precheck before replacement or grant. The recorded ID protects teardown, not the preceding replacement.
+# MAGIC **Cleanup**: `99_teardown` drops the function only if its live UC ID matches the manifest; its grants disappear with it.
 
 # COMMAND ----------
 if step("tool_fn", lambda: spark.sql(f"""CREATE OR REPLACE FUNCTION {TOOLS}.{q(TOOL_FN)}(facility STRING)
@@ -122,6 +141,14 @@ step("tool_grant", lambda: spark.sql(f"GRANT EXECUTE ON FUNCTION {TOOLS}.{q(TOOL
 
 # COMMAND ----------
 # MAGIC %md ## Dummy MCP connection (B-03, B-04)
+# MAGIC
+# MAGIC **Purpose**: Supply the connection boundary for external MCP registration denial.
+# MAGIC **Runs as / prerequisites**: Facilitator with connection API access and tools-schema creation rights.
+# MAGIC **Control**: B-03/B-04 separate service creation from USE CONNECTION authority.
+# MAGIC **Outcomes**: `mcp_connection` is the full name on success or `error: ...`; an existing unproven connection is returned unchanged with a manual-review message, not a `skip` status. Probes still test its live permissions.
+# MAGIC **Creates / changes**: Creates an HTTP connection to a placeholder with dummy credentials; grants no USE CONNECTION. API calls manage metadata and do not contact the placeholder.
+# MAGIC **Safety**: GET not-found before POST and a successful GET after establish creation proof. Existing objects are not adopted; only a proven connection may have its comment patched. Older adopted rows are marked unproven.
+# MAGIC **Cleanup**: `99_teardown` drops only connections with creation proof; unproven collisions remain for manual review. Connections have no immutable-ID recheck here.
 # MAGIC A schema-level HTTP connection to a placeholder host. **Nobody gets USE CONNECTION**, so B-04 shows that
 # MAGIC even a group allowed to create services (clinicians, `CREATE SERVICE` on the tools schema) can't register
 # MAGIC an external MCP over a connection it hasn't been given. It never sends traffic.
@@ -167,6 +194,14 @@ step("mcp_connection", mcp_connection)
 
 # COMMAND ----------
 # MAGIC %md ## Builders' MCP connection (B-04b)
+# MAGIC
+# MAGIC **Purpose**: Give approved builders the allowed external MCP registration path.
+# MAGIC **Runs as / prerequisites**: Facilitator with connection permission and schema grant authority; uses the connection helper above.
+# MAGIC **Control**: B-04b needs this connection and USE CONNECTION; the schema CREATE SERVICE grant also supports B-01/B-02.
+# MAGIC **Outcomes**: Connection name or `skip: connection name collision, not lab-owned (...)`; grant returns a confirmation, already-held explanation, dependent `skip`, or `error: ...`. B-04b skips when its fixture is unavailable.
+# MAGIC **Creates / changes**: Creates the separate placeholder connection, adds clinicians' USE CONNECTION if missing, and grants CREATE SERVICE on the tools schema. No placeholder traffic.
+# MAGIC **Safety**: Connection creation proof is required for reuse/grant. The grant is receipted only if absent before and visible after; already-held grants are kept unclaimed unless previously recorded. No immutable connection ID is checked. The schema grant is unconditional and has no separate receipt here.
+# MAGIC **Cleanup**: `99_teardown` revokes receipted connection grants before dropping proven connections; pre-existing grants remain. Schema privileges follow the lab schema lifecycle.
 # MAGIC A **second** dummy connection in the tools schema, with `USE CONNECTION` for clinicians (the lab's approved
 # MAGIC builders) only. B-04b shows the allowed path: `CREATE SERVICE` on the schema plus `USE CONNECTION` on the
 # MAGIC connection lets a builder register an MCP service. It never sends traffic (the probe doesn't list tools).
@@ -210,6 +245,14 @@ step("create_service_grant", lambda: spark.sql(f"GRANT CREATE SERVICE ON SCHEMA 
 
 # COMMAND ----------
 # MAGIC %md ## Custom NRIC guardrail function (for manual step M-04)
+# MAGIC
+# MAGIC **Purpose**: Make a custom sensitive-data policy function available for manual attachment.
+# MAGIC **Runs as / prerequisites**: Facilitator with Python UC function creation rights and supported function environment; policy use needs compatible network settings.
+# MAGIC **Control**: M-04 manually attaches/tests the policy; this cell does not attach it.
+# MAGIC **Outcomes**: `nric_guard_py` records `ok` or `error: ...`; operators use the documented manual alternative when Python policies cannot run.
+# MAGIC **Creates / changes**: Replaces the policy function and records its UC ID. Its runtime dependencies/environment may require network access; no model invocation here.
+# MAGIC **Safety**: Configured lab name and CREATE OR REPLACE, without prior ownership proof; the post-create ID is teardown evidence. The detector's pattern is defined in the function below.
+# MAGIC **Cleanup**: Remove manual policy attachments before cleanup as needed; `99_teardown` drops the recorded function only while its live UC ID matches.
 # MAGIC Built-in sensitive-data detection in service policies has no Singapore NRIC/FIN class. This Python policy
 # MAGIC function adds one. Python service policies don't run where the serverless network policy restricts internet
 # MAGIC access; there, use the LLM-as-a-judge custom guardrail described in M-04 instead.
@@ -233,6 +276,14 @@ $$""" % (T, q(NRIC_GUARD)))):
 
 # COMMAND ----------
 # MAGIC %md ## Vector Search index over the masked notes (V-01, V-02)
+# MAGIC
+# MAGIC **Purpose**: Prepare a masked-note retrieval fixture with independent index and endpoint permissions.
+# MAGIC **Runs as / prerequisites**: Facilitator; configured Vector Search endpoint, embedding endpoint and successful prior `notes_masking_check`.
+# MAGIC **Control**: V-01/V-02 probe SELECT on the index; outsiders receive endpoint CAN_USE so the index remains the access boundary.
+# MAGIC **Outcomes**: Missing endpoint or failed masking yields `skip: ...`; creation/sync and readiness can record `error: ...`. `vs_index` becomes the index name unless its own step errored; readiness has a separate `vs_ready` status. V-01/V-02 SKIP when the index name is missing or starts with skip/error; otherwise they query it, even though readiness is recorded separately.
+# MAGIC **Creates / changes**: Enables source CDF, creates or syncs a triggered delta-sync index, waits for readiness, grants SELECT and adds missing endpoint ACL entries. Embedding/index operations can incur compute cost.
+# MAGIC **Safety**: Masking check precedes CDF/index work. Existing indexes are reused by name without creation-proof validation; legacy status may add an adopted manifest row. New receipts store endpoint/source, since indexes have no immutable ID. SELECT grants have no fresh ownership recheck; endpoint ACL receipts use the shared only-if-absent helper.
+# MAGIC **Cleanup**: `99_teardown` deletes only a creation-proven index whose live endpoint/source still match, and removes proven endpoint ACL entries for unchanged group identities. Adopted indexes stay for manual review; source CDF is not reset here.
 # MAGIC Built only if `15_masked_notes` confirmed the masked notes contain no PII.
 
 # COMMAND ----------
@@ -296,6 +347,14 @@ else:
 
 # COMMAND ----------
 # MAGIC %md ## Serving / agent endpoint ACL (S-01)
+# MAGIC
+# MAGIC **Purpose**: Prepare query authority on an existing synthetic agent endpoint.
+# MAGIC **Runs as / prerequisites**: Facilitator with endpoint ACL authority; optional `agent_endpoint` selected by the runner.
+# MAGIC **Control**: S-01 tests clinicians' query access and other personas' denial.
+# MAGIC **Outcomes**: `agent_endpoint_id` is the live ID, `skip: agent_endpoint not set`, a skip when the synthetic tag is gone, or `error: ...`. The configured name is recorded when supplied; S-01 SKIPs for a missing/skip/error endpoint ID and otherwise invokes the endpoint.
+# MAGIC **Creates / changes**: Adds clinicians CAN_QUERY only when they have no direct entry; creates no endpoint. Subsequent probe inference may cost money.
+# MAGIC **Safety**: Reads the live endpoint and requires `lab_synthetic=true` before ACL work. Shared helper receipts only absent-before/present-after entries with group IDs; existing entries are untouched. This is tag-based authorization, not manifest creation proof for the endpoint.
+# MAGIC **Cleanup**: `99_teardown` removes owned ACL entries subject to group identity checks; it does not delete this supplied endpoint.
 
 # COMMAND ----------
 if AGENT:
@@ -321,6 +380,14 @@ else:
 
 # COMMAND ----------
 # MAGIC %md ## MLflow experiment and trace (X-01)
+# MAGIC
+# MAGIC **Purpose**: Seed one identifiable synthetic trace for visibility checks.
+# MAGIC **Runs as / prerequisites**: Facilitator with MLflow tracking and experiment ACL authority in their own workspace user folder.
+# MAGIC **Control**: X-01 compares access to the stored trace ID across personas.
+# MAGIC **Outcomes**: Records `trace_id` during creation and `experiment_id` on completion, or `error: ...` on failure. X-01 SKIPs for a missing/skip/error experiment ID; with a readable experiment it fails if the seeded trace is not returned, including when its ID is missing.
+# MAGIC **Creates / changes**: Creates or reuses the named experiment, emits a synthetic trace and updates PII readers' CAN_READ directly.
+# MAGIC **Safety**: Creation receipt requires absence by name before `set_experiment`; existing experiments can be reused without proof. Legacy status can produce an adopted row. This ACL update does not use only-if-absent receipts or a fresh ownership check.
+# MAGIC **Cleanup**: `99_teardown` deletes only creation-proven experiments still at the recorded path/ID (including their trace data); adopted or moved experiments remain for manual review.
 # MAGIC One synthetic trace; its ID is stored so X-01 can check that the allowed persona gets exactly it back.
 
 # COMMAND ----------
@@ -349,6 +416,14 @@ step("experiment_id", make_experiment)
 
 # COMMAND ----------
 # MAGIC %md ## Classic ML model (B-13 … B-18)
+# MAGIC
+# MAGIC **Purpose**: Isolate model EXECUTE from input-table SELECT and record exact expected predictions.
+# MAGIC **Runs as / prerequisites**: Facilitator with table/model creation and grants, MLflow registry access and installed training dependencies; optional serving requires endpoint creation rights.
+# MAGIC **Control**: B-13 through B-18 use the feature table, champion version, stored source/predictions and optional endpoint.
+# MAGIC **Outcomes**: Feature setup returns `ok`; model/endpoint success returns their names. Ownership ambiguity returns `skip: manual review: ...`; failures record `error: ...`. Feature failure/skip prevents model setup, and absent model/off toggle skips endpoint setup. Dependent model probes skip unavailable fixtures rather than treating setup as a test verdict.
+# MAGIC **Creates / changes**: Synthetic feature table and SELECT grants; small local tree training, UC model version/alias and clinicians EXECUTE. Optional Small scale-to-zero serving endpoint can take tens of minutes and incur serving cost.
+# MAGIC **Safety**: `reuse_decision` requires manifest creation proof plus matching immutable ID, or verified absence for plain creation. Recheck table ID immediately before each grant; recheck model ID before registration, alias and grant. Resuming an unaliased model requires all versions traceable to the lab experiment. Endpoint reuse and a fresh read immediately before ACL update must match the recorded endpoint ID. No foreign collision is adopted.
+# MAGIC **Cleanup**: `99_teardown` checks recorded live IDs before deleting the optional endpoint, model versions/model and feature table; replaced/unproven resources remain for manual review.
 # MAGIC What still works for ML models when nobody holds `CREATE MODEL` or `CREATE SERVICE` on the lab schema? The
 # MAGIC facilitator trains a tiny scikit-learn tree on a synthetic feature table and registers it as the UC model
 # MAGIC `<schema>.<prefix>_risk_model` (version 1, alias `champion`). **EXECUTE on the model: clinicians only.** Every
@@ -547,6 +622,14 @@ else:
 
 # COMMAND ----------
 # MAGIC %md ## Unity Gateway model service: identity bindings (G-01, G-03)
+# MAGIC
+# MAGIC **Purpose**: Bind runtime persona identities to the bundle-managed chat service after group creation.
+# MAGIC **Runs as / prerequisites**: Facilitator with service grant/config authority, deployed bundle service and runner-supplied `sealed_chat_service` from sealed inventory.
+# MAGIC **Control**: G-01 through G-03 rely on `chat_grants` and `chat_rate_limit`; unsuccessful/missing setup status makes those probes SKIP with the reason.
+# MAGIC **Outcomes**: `ok (...)` describes grants added/already held or a rate limit added/already set. Unproven ownership returns `skip: manual review: ...`; verification/API failures yield `error: ...`. These are setup readiness records, not PASS/FAIL.
+# MAGIC **Creates / changes**: Adds missing EXECUTE for the intended groups and a missing clinicians rate limit via metadata APIs. Does not create the service or invoke a model; later inference may cost money. The fallback config update preserves the just-read config fields.
+# MAGIC **Safety**: `chat_unproven` reads live metadata even if no change is needed, normalizes UC case/quoting, requires consistent API name/full_name, and matches both sealed `model_services.lab_chat` ID and configured full name. It repeats immediately before each grant/update attempt. Existing grants/limits remain; outsider EXECUTE is reported as error, not revoked. These bundle-owned changes have no separate only-if-absent teardown receipts.
+# MAGIC **Cleanup**: Bundle-managed service removal follows the sealed bundle lifecycle; `99_teardown` does not independently undo these identity bindings using manifest receipts.
 # MAGIC EXECUTE for clinicians and PII readers and the clinicians' 2-per-minute rate limit. The bundle deploys the
 # MAGIC service without identities (the personas don't exist at deploy time), so this step adds what is missing (and
 # MAGIC verifies it). Outsiders never get EXECUTE. Nothing else in the service changes:
@@ -590,6 +673,7 @@ def chat_grants():
         return {(a.get("principal"), p) for a in r.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
     if why := chat_unproven():              # first, even with nothing to grant: G-01 … G-03 then SKIP
         return f"skip: manual review: model service {CHAT} {why}; EXECUTE not checked or granted"
+    # why: preserve existing authority; only missing intended grants belong in this patch.
     held = privs()
     add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]
     if add:
@@ -611,6 +695,7 @@ def chat_rate_limit():
     limits = cfg.get("rate_limits") or []
     def has_limit(ls):
         return any(l.get("key") == "RATE_LIMIT_KEY_USER_GROUP" and l.get("principal") == G_CLIN for l in ls or [])
+    # why: a configured group limit is left intact rather than resetting operator policy.
     if has_limit(limits):
         return "ok (already set)"
     want = limits + [{"key": "RATE_LIMIT_KEY_USER_GROUP", "principal": G_CLIN, "requests": 2,
@@ -635,6 +720,14 @@ step("chat_rate_limit", chat_rate_limit)
 
 # COMMAND ----------
 # MAGIC %md ## A-09 · Disposable MCP attachment fixture (signed-in tool use is checked separately)
+# MAGIC
+# MAGIC **Purpose**: Prepare a disposable MCP service and Genie Agent with a stable facilitator baseline.
+# MAGIC **Runs as / prerequisites**: Facilitator with connection/service/agent creation, ACL and table access; warehouse widget and prior lab data. Helper safety contracts live in `genie_attach`.
+# MAGIC **Control**: A-09 attachment authorization; signed-in tool execution is a separate check.
+# MAGIC **Outcomes**: `attach_fixture` stores JSON identifiers, holders and baseline on success or `error: ...`; registration/discovery/preview failures become dependent persona SKIPs.
+# MAGIC **Creates / changes**: Unique connection, MCP service and Genie Agent, persona ACL entries and clinicians EXECUTE. Includes masked notes only after the leak check; uses workspace/service APIs to prepare the fixture.
+# MAGIC **Safety**: Random names avoid overwriting previous fixtures. Intent records precede creation; connection and agent require creation proof. Service/grant helpers enforce their own receipt checks. Shared ACL helper records only new confirmed entries. Reads baseline twice through the outsider-visible projection to detect changes while capturing it.
+# MAGIC **Cleanup**: `99_teardown` trashes the agent by its creation-proven ID; the MCP service needs creation proof and a live source connection matching the receipt, then verified deletion before its connection may be dropped. Intents alone never authorize deletion; unresolved intents preserve evidence for review/retry. Connection grants/connections and ACL receipts use their respective guarded cleanup paths.
 
 # COMMAND ----------
 from genie_attach import (create_service, create_agent, execute_holders, grant_execute, snapshot, outsider_get,
@@ -677,7 +770,19 @@ def attach_fixture():
 step("attach_fixture", attach_fixture)  # registration/discovery/preview failures become persona SKIPs
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Setup-status persistence — shared probe readiness
+# MAGIC **Purpose**: Publish this run's setup results while preserving keys owned by earlier setup notebooks.
+# MAGIC **Runs as / prerequisites**: Facilitator with access to the existing status table and sealed table inventory.
+# MAGIC **Control**: Dependent persona notebooks read these readiness keys before running their own assertions.
+# MAGIC **Outcomes**: Merges current strings (`ok`, object IDs/names, `skip: ...`, `skip: manual review: ...`, `error: ...` and section-specific detail) over prior rows. Each consumer decides whether its fixture is usable; this table is not PASS/FAIL. Write/display failures propagate outside `step`.
+# MAGIC **Creates / changes**: Refreshes rows in `lab_setup_status` and displays it; no new status-table replacement.
+# MAGIC **Safety**: `refresh_rows` uses the sealed inventory and workspace client to retain/check the same table ID. Only keys produced in `status` replace their prior values.
+# MAGIC **Cleanup**: `99_teardown` removes status/results tables through its protected-table ID checks, after resource cleanup; unresolved cleanup keeps evidence for retry.
+
+# COMMAND ----------
 merged = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()}
+# why: earlier notebooks own other readiness keys that this setup must preserve.
 merged.update({k: str(v) for k, v in status.items()})
 refresh_rows(spark, f"{T}.lab_setup_status", SETUP_STATUS_COLS, list(merged.items()), SEALED, w)   # same table ID
 display(spark.table(f"{T}.lab_setup_status"))
