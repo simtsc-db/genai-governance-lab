@@ -2475,6 +2475,17 @@ class Runner:
             return self._td_sealed
         return (self.generation_record(dep or self.bound_dep()) or {}).get("bundle_inventory")
 
+    def sealed_chat_service(self, dep: Deployment) -> str:
+        """The lab_setup job parameter sealed_chat_service: the model_services.lab_chat ID of the bound deployment's
+        sealed bundle inventory, only when the bundle state names the same ID under lab_chat (sealed_key); else ''
+        (setup then grants and rate-limits nothing on the service: manual review)."""
+        rid = (getattr(dep, "model_services", None) or {}).get("lab_chat")
+        try:
+            return str(rid) if rid and self.require_sealed("model_services", rid) == "lab_chat" else ""
+        except Unproven as e:
+            self.log(f"NOTE: {e}")
+            return ""
+
     def require_sealed(self, kind: str, rid, cp: dict | None = None) -> str:
         """The resource key of `rid`: it must be in the bound deployment's bundle state AND the sealed inventory under
         the same key (sealed_key). Raw bundle state alone never suffices. cp: an uninstall checkpoint, whose copy of
@@ -3841,6 +3852,7 @@ class Runner:
             return suite
         params = self.base_params(suite, ident["groups"] if ident else None)
         params["sealed_table_ids"] = sealed
+        params["sealed_chat_service"] = self.sealed_chat_service(dep) if mode == "demo" else ""   # lab_setup only
         params["mode"] = "lab" if mode == "demo" else "audit"      # lab_audit's job parameter (AUDIT on a lab install)
         params["account_inventory"] = "shell" if self.account is not None else ""
         jobs = persona_jobs(self.w, dep) if mode == "demo" else {}

@@ -551,9 +551,32 @@ else:
 # MAGIC service without identities (the personas don't exist at deploy time), so this step adds what is missing (and
 # MAGIC verifies it). Outsiders never get EXECUTE. Nothing else in the service changes:
 # MAGIC the update sends only the rate limits (or, if the API needs the whole config, the config read just before).
+# MAGIC Each change only after proving the service is the lab's own: the live service ID must be the
+# MAGIC `model_services.lab_chat` ID of this deployment's sealed bundle inventory (passed by the runner) and its name
+# MAGIC `<catalog>.<schema>.<prefix>_chat`. Otherwise nothing is changed and G-01 … G-03 SKIP with the reason.
 
 # COMMAND ----------
 CHAT = f"{C}.{S}.{N['chat']}"
+dbutils.widgets.text("sealed_chat_service", "")
+SEALED_CHAT = dbutils.widgets.get("sealed_chat_service").strip()
+
+def chat_unproven():
+    """'' when the live model service CHAT is provably the lab's own (read now): its ID equals the sealed
+    inventory's model_services.lab_chat ID and its full name is CHAT (UC names: case-insensitive). Else why not."""
+    uc = lambda n: str(n or "").replace("`", "").strip().lower()
+    if not SEALED_CHAT:
+        return "has no sealed model_services.lab_chat ID for this deployment (run it with ./lab run)"
+    try:
+        svc = w.api_client.do("GET", f"{UCAPI}/model-services/{CHAT}") or {}
+    except Exception as e:
+        return f"couldn't be read ({first_line(e, 150)})"
+    full = str(svc.get("full_name") or "")
+    live = full or str(svc.get("name") or "").removeprefix("model-services/")
+    if not live or uc(live) != uc(SEALED_CHAT):
+        return f"has the live ID {live or '(none)'}, not the sealed {SEALED_CHAT}"
+    if uc(full) != uc(CHAT):
+        return f"has the full name {full or '(none)'}, not {CHAT}"
+    return ""
 
 def chat_grants():
     path = f"{UCAPI}/permissions/model_service/{CHAT}"
@@ -563,6 +586,8 @@ def chat_grants():
     held = privs()
     add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]
     if add:
+        if why := chat_unproven():          # immediately before the grant: the sealed lab service, read live
+            return f"skip: manual review: model service {CHAT} {why}; EXECUTE not granted"
         w.api_client.do("PATCH", path, body={"changes": [{"principal": g, "add": ["EXECUTE"]} for g in add]})
     after = privs()
     if any((g, "EXECUTE") not in after for g in (G_CLIN, G_PII)):
@@ -584,6 +609,8 @@ def chat_rate_limit():
     errors = []
     for mask, body in (("config.rate_limits", {"config": {"rate_limits": want}}),
                        ("config", {"config": {**cfg, "rate_limits": want}})):
+        if why := chat_unproven():          # immediately before the update: the sealed lab service, read live
+            return f"skip: manual review: model service {CHAT} {why}; rate limit not changed"
         try:
             w.api_client.do("PATCH", f"{UCAPI}/model-services/{CHAT}", query={"update_mask": mask}, body=body)
         except Exception as e:

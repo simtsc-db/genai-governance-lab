@@ -361,6 +361,16 @@ def test_g_tampered_state_naming_another_model_service_deletes_nothing():
         lambda: r2._destroy("model_service", "cat.lab_s.labtest_chat", {}, None), R.Unproven)
 
 
+def test_g_setup_gets_the_sealed_lab_chat_id_only():
+    """The runner passes lab_setup the sealed inventory's model_services.lab_chat ID; a tampered state: nothing."""
+    r, *_ = _sealed_lab()
+    assert r.sealed_chat_service(r._dep) == "cat.lab_s.labtest_chat"
+    r._dep.model_services = {"lab_chat": "cat.lab_s.someone_elses_service"}
+    assert r.sealed_chat_service(r._dep) == ""
+    r._dep.model_services = {}
+    assert r.sealed_chat_service(r._dep) == ""
+
+
 def test_g_tampered_state_naming_another_warehouse_deletes_nothing():
     """Even a warehouse with the lab's name and tag is never deleted when the seal doesn't name its ID."""
     r, w, tables, fs, calls = _sealed_lab(sql_warehouses={"lab_warehouse": "whlab"})
@@ -873,6 +883,81 @@ def test_g_lab_connection_only_creates_after_structured_get_not_found():
             assert recorded == ([("connection", full)] if "POST" in expected else [])
 
 
+CHAT_FULL = "cat.lab.labtest_chat"
+
+
+def _chat_setup(service, sealed=CHAT_FULL, held=(), limits=()):
+    """chat_grants / chat_rate_limit of 17_genai_setup.py (exact source) on a fake REST client. service: the live
+    model service GET (a dict, or an exception to raise). Returns (grants, rate_limit, calls)."""
+    import checks as C
+    calls, grants, cfg = [], {(g, "EXECUTE") for g in held}, {"rate_limits": list(limits)}
+
+    def do(method, path, **kw):
+        calls.append((method, path))
+        if path.endswith("/permissions/model_service/" + CHAT_FULL):
+            if method == "PATCH":
+                grants.update((c["principal"], "EXECUTE") for c in kw["body"]["changes"])
+            return {"privilege_assignments": [{"principal": g, "privileges": [p]} for g, p in sorted(grants)]}
+        if method == "PATCH":
+            cfg["rate_limits"] = kw["body"]["config"]["rate_limits"]
+            return {}
+        if isinstance(service, Exception):
+            raise service
+        return {**service, "config": dict(cfg)}
+
+    env = {"w": NS(api_client=NS(do=do)), "UCAPI": "/api/2.1/unity-catalog", "CHAT": CHAT_FULL, "SEALED_CHAT": sealed,
+           "G_CLIN": "clin", "G_PII": "pii", "G_OUT": "out", "first_line": C.first_line}
+    for fn in ("chat_unproven", "chat_grants", "chat_rate_limit"):
+        _notebook_function("17_genai_setup.py", fn, env)
+    return env["chat_grants"], env["chat_rate_limit"], calls
+
+
+def test_g_lab_chat_grant_and_rate_limit_only_on_the_sealed_service():
+    patches = lambda calls: [c for c in calls if c[0] == "PATCH"]
+    # the sealed lab service (UC names compare case-insensitively): both granted and rate-limited
+    for svc in ({"full_name": CHAT_FULL}, {"full_name": CHAT_FULL.upper()}):
+        grants, limit, calls = _chat_setup(svc)
+        assert grants() == "ok (added 2, 0 already held)" and limit() == "ok (added, update_mask=config.rate_limits)"
+        assert len(patches(calls)) == 2
+    # replaced / not the sealed one, unreadable, no sealed ID passed: nothing changed, setup records a skip
+    for svc, sealed, why in (({"full_name": "cat.lab.someone_elses"}, CHAT_FULL, "not the sealed"),
+                             ({"full_name": CHAT_FULL}, "cat.lab.other_chat", "not the sealed"),
+                             ({"name": "model-services/" + CHAT_FULL, "full_name": "cat.lab.x"}, CHAT_FULL,
+                              "not the sealed"),
+                             ({}, CHAT_FULL, "live ID (none)"),
+                             (RuntimeError("PERMISSION_DENIED"), CHAT_FULL, "couldn't be read"),
+                             ({"full_name": CHAT_FULL}, "", "no sealed")):
+        grants, limit, calls = _chat_setup(svc, sealed)
+        g, r = grants(), (limit() if not isinstance(svc, Exception) else None)
+        assert g.startswith("skip: manual review") and why in g, (svc, g)
+        assert r is None or (r.startswith("skip: manual review") and why in r), (svc, r)
+        assert not patches(calls), (svc, calls)
+    # nothing missing: no proof needed, nothing changed
+    grants, limit, calls = _chat_setup(RuntimeError("unreadable"), held=("clin", "pii"), limits=[
+        {"key": "RATE_LIMIT_KEY_USER_GROUP", "principal": "clin", "requests": 2}])
+    assert grants() == "ok (added 0, 2 already held)" and not patches(calls)
+
+
+def test_g_lab_chat_proof_after_the_patch_fails_the_guard():
+    nb = "17_genai_setup.py"
+    text = open(os.path.join(REPO, "src", "notebooks", nb)).read()
+    proof = "if why := chat_unproven():"
+    grant = ("        if why := chat_unproven():          # immediately before the grant: the sealed lab service, read live\n"
+             "            return f\"skip: manual review: model service {CHAT} {why}; EXECUTE not granted\"\n")
+    patch = "        w.api_client.do(\"PATCH\", path, body={\"changes\": [{\"principal\": g, \"add\": [\"EXECUTE\"]} for g in add]})\n"
+    limit = ("        if why := chat_unproven():          # immediately before the update: the sealed lab service, read live\n"
+             "            return f\"skip: manual review: model service {CHAT} {why}; rate limit not changed\"\n")
+    upd = ("        try:\n"
+           "            w.api_client.do(\"PATCH\", f\"{UCAPI}/model-services/{CHAT}\", query={\"update_mask\": mask}, body=body)\n")
+    assert text.count(grant + patch) == 1 and text.count(limit + upd) == 1
+    moved = {"grant": text.replace(grant + patch, patch + grant),
+             "rate limit": text.replace(limit + upd, upd + "".join("    " + x for x in limit.splitlines(True))),
+             "no proof": text.replace(grant, "").replace(limit, "")}
+    for case, bad in moved.items():
+        problems = _fx(bad, name=nb, sites=NOTEBOOK_SITES)
+        assert any(f"proof {proof!r} not checked before" in p for p in problems), (case, problems)
+
+
 def test_g_teardown_notebook_drops_only_objects_with_their_recorded_id():
     import checks as C
     ids = {"c.s.t": "t1", "c.s.f": "f1", "c.s:pol": "p1"}
@@ -989,12 +1074,14 @@ NOTEBOOK_SITES = {
          'if act == "manual":', 'if act == "reuse":')),
     ("17_genai_setup.py", 'w.api_client.do("PATCH", path, body={"changes": [{"principal": g, "add": ["EXECUTE"]}'): (
         "EXECUTE on the bundle's model service (lab_chat) for the clinician and PII groups, only those not holding "
-        "it; read back after. No ownership check of the service here (bundle-deployed; sealed by the runner)",
-        ('add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]', "if add:")),
+        "it, only after a live read proves it is the sealed inventory's lab_chat (chat_unproven); read back after",
+        ('add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]', "if add:",
+         "if why := chat_unproven():")),
     ("17_genai_setup.py", 'w.api_client.do("PATCH", f"{UCAPI}/model-services/{CHAT}"'): (
-        "the clinicians' rate limit on the bundle's model service (lab_chat), only while missing; sends only the rate "
-        "limits (or the config read just before). No ownership check of the service here (bundle-deployed)",
-        ("if has_limit(limits):",)),
+        "the clinicians' rate limit on the bundle's model service (lab_chat), only while missing and only after a "
+        "live read proves it is the sealed inventory's lab_chat (chat_unproven); sends only the rate limits (or the "
+        "config read just before)",
+        ("if has_limit(limits):", "if why := chat_unproven():")),
     ("99_teardown.py", "w.genie.trash_space"): ("creation-proof row + lab title/description (genie_space_owned)",
                                                 ("genie_space_owned(",)),
     ("99_teardown.py", "w.vector_search_indexes.delete_index"): (
