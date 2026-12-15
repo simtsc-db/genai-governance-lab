@@ -1373,6 +1373,65 @@ def test_g_guard_reads_every_form_of_a_rest_write():
         assert any("without a documented proof: ['Runner.other']" in p for p in problems), (case, problems)
 
 
+def test_g_guard_any_other_reference_to_api_client_do_is_a_write():
+    """Review reproductions (round 3), each appended to a copy of 17_genai_setup.py: attribute access beyond .do,
+    bound methods that POST, and unresolvable or ambiguous callees are all writes."""
+    escapes = {
+        "do.__call__": 'w.api_client.do.__call__("POST", "/unlisted")\n',
+        "getattr(do, '__call__')": 'getattr(w.api_client.do, "__call__")("POST", "/unlisted")\n',
+        "do.__get__": 'w.api_client.do.__get__(None)("POST", "/unlisted")\n',
+        "another attribute of api_client": 'w.api_client.post("/unlisted")\n',
+        "a bound method that POSTs": 'class Sender:\n    def fetch(self, api):\n        api("POST", "/unlisted")\n'
+                                     'Sender().fetch(w.api_client.do)\n',
+        "a classmethod that POSTs": 'class Sender:\n    @classmethod\n    def fetch(cls, api):\n        api("POST", "/x")\n'
+                                    'Sender.fetch(w.api_client.do)\n',
+        "a GET first, then a POST through a field": 'class Keep:\n    def __init__(self, api):\n        self.api = api\n'
+                                                    '    def go(self):\n        self.api("GET", "/a")\n'
+                                                    '        self.api("POST", "/b")\nKeep(w.api_client.do)\n',
+        "an ambiguous callee": 'def fetch2(api):\n    return api("GET", "/x")\ndef fetch2(api):\n    return api("POST", "/x")\n'
+                               'fetch2(w.api_client.do)\n',
+        "a method of an unknown object": 'helper.fetch(w.api_client.do)\n',
+        "functools.partial": 'import functools\nfunctools.partial(w.api_client.do, "POST")("/unlisted")\n',
+        "another decorator": 'def deco(f):\n    return f\n@deco\ndef fetch3(api):\n    return api("GET", "/x")\n'
+                             'fetch3(w.api_client.do)\n',
+    }
+    nb = "17_genai_setup.py"
+    text = open(os.path.join(REPO, "src", "notebooks", nb)).read()
+    for case, extra in escapes.items():
+        problems = _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES)
+        assert any("neither guarded nor documented" in p for p in problems), (case, problems)
+    quiet = {
+        "a bound method that only GETs": 'class Getter:\n    def fetch(self, api):\n        return api("GET", "/x")\n'
+                                         'Getter().fetch(w.api_client.do)\n',
+        "a staticmethod that only GETs": 'class Getter:\n    @staticmethod\n    def fetch(api):\n        return api("GET", "/x")\n'
+                                         'Getter.fetch(w.api_client.do)\n',
+        "a GET-only class keeping it in a field": 'class Keep:\n    def __init__(self, api_client):\n'
+                                                  '        self._api, self.n = api_client, 0\n'
+                                                  '    def get(self, p):\n        return self._api.do("GET", p)\n'
+                                                  'Keep(w.api_client).get("/x")\n',
+    }
+    for case, extra in quiet.items():
+        assert _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES) == [], case
+
+
+def test_g_guard_knows_the_runners_account_client():
+    """self.account (the AccountClient the runner is given) is a client: a write through it is a call site, and
+    inventory.ReadOnly stays the one GET-only consumer of its api_client."""
+    for case, body in {
+            "partial over the account client": "        partial(self.account.api_client.do, 'POST')('/x')\n",
+            "a direct account write": "        self.account.api_client.do('PATCH', '/x', body={})\n",
+            "an account SDK delete": "        self.account.groups.delete('1')\n",
+            "a client from a factory": "        a = account_client('p')\n        a.api_client.do('DELETE', '/x')\n"}.items():
+        lib = FX_LIB.replace("class Runner:", "def account_client(p):\n    return AccountClient(profile=p)\n\n\nclass Runner:")
+        problems = _fx(lib + "    def other(self):\n" + body, lib=True)
+        assert any("without a documented proof: ['Runner.other']" in p for p in problems), (case, problems)
+    # the real call: inv.ReadOnly(self.account.api_client) is resolved to inventory.ReadOnly and proven GET-only
+    src = _source("src/lib/runner.py")
+    calls = [c for c in _calls(src.tree) if SA.code_text(c.func) == "inv.ReadOnly"]
+    assert calls and all(SA.is_api_client(c.args[0], src.client_map()) for c in calls)
+    assert all(_function_index(src).read_only_arg(src, c, 0, None, as_do=False) for c in calls)
+
+
 def test_g_proof_before_a_try_that_always_exits_does_not_reach_the_write():
     src = SA.Source("def f(it):\n"
                     "    try:\n"

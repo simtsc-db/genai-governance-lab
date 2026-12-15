@@ -3,6 +3,14 @@
 Everything here reads the AST, never physical lines, so reformatting a file (wrapping, comments, blank lines, quote
 style, trailing commas, redundant parentheses) changes no result.
 
+Threat model. These guards catch ACCIDENTAL unguarded writes: a developer adding or moving a delete / grant / PATCH
+without its ownership proof, or reaching the REST client some other way than the usual `w.api_client.do("GET", ...)`.
+Where the scan can't tell, it fails closed (a reference to api_client / api_client.do it can't prove read-only is a
+write). Deliberately obfuscated code is OUT OF SCOPE and not claimed: eval / exec / compile, importlib or __import__,
+attribute names built at run time (getattr with a non-literal name, vars() / __dict__ / globals() lookups),
+monkey-patching, a client reached through a container or a return value the scan doesn't follow, and code outside
+the scanned files. Code review covers those.
+
   canon(text)        a canonical form of a code fragment: ' and " are the same character; whitespace is dropped,
                      except one space between two identifier / number characters ("if not x" stays, "( a ,b )" is
                      "(a,b)").
@@ -47,11 +55,16 @@ for that chain (`acp = self.w.account_access_control_proxy`, `perms = w.permissi
 `getattr(x, "name")` reads as `x.name`. `api = w.api_client.do` (or `send = getattr(client, "do")`, `call = api`)
 makes a REST call alias. Aliases are flow-insensitive: a name bound to a client anywhere in the file counts as one
 everywhere (more sites, never fewer).
+The base clients are `w`, the runner's `self.w` / `r.w` and its AccountClient `self.account` / `r.account`; a
+function that returns a client call (lab_cli's `account_client()`) makes its result a client.
 REST writes (rest_method / method_of): the HTTP method comes from the first positional or the `method=` argument; a
-missing or non-literal method counts as a write (fail-closed). Any other use of a client's api_client or
-api_client.do (stored in a container, passed to a function, called directly) is a write too (unknown_api_uses),
-unless it is passed to a function that does nothing with it but GET (FunctionIndex.read_only_param, followed through
-the functions it is passed on to).
+missing or non-literal method counts as a write (fail-closed). Every other reference to a client's api_client or
+api_client.do is a write too (unknown_api_uses): any further attribute (`do.__call__`, `api_client.post`), storing
+it in a container, `functools.partial`, calling api_client itself, passing it to a callee that can't be resolved
+unambiguously (FunctionIndex) or that does anything but GET with it. Allowed: `<api_client>.do(<literal GET>, ...)`
+(any other literal method is a REST call site), an alias the scanners follow, and a pass to a resolved callee that
+only GETs with it, passes it on to one that does, or keeps it in a field of its own class used only that way
+(inventory.ReadOnly).
 A statement that can never complete normally (it always returns / raises, e.g. a try whose finally does) carries no
 proof to anything after it.
 """
@@ -390,15 +403,18 @@ class Source:
             anchor = scope
 
     # ---------------------------------------------------------------- receivers
-    def client_names(self, base=("w", "self.w", "r.w", "self.r.w")) -> set:
+    BASE_CLIENTS = ("w", "self.w", "r.w", "self.r.w", "self.account", "r.account", "self.r.account")
+
+    def client_names(self, base=BASE_CLIENTS) -> set:
         """Expressions (as unparsed) that hold a WorkspaceClient / AccountClient or a part of one in this file
         (flow-insensitive)."""
         return set(self.client_map(base))
 
-    def client_map(self, base=("w", "self.w", "r.w", "self.r.w")) -> dict:
+    def client_map(self, base=BASE_CLIENTS) -> dict:
         """{expression: what it stands for}: a client itself maps to itself, an alias to the chain it was assigned
         (`perms = w.permissions`: {"perms": "w.permissions"})."""
         known = {b: b for b in base}
+        factories = self.client_factories()
         for node in ast.walk(self.tree):
             if isinstance(node, ast.arg) and node.annotation is not None and _is_client_type(node.annotation):
                 known[node.arg] = node.arg
@@ -414,7 +430,7 @@ class Source:
                     if node.value is None and not _is_client_type(node.annotation):
                         pairs = []
                 for t, v in pairs:
-                    if isinstance(t, (ast.Name, ast.Attribute)) and (v is None or self.is_client(v, known)):
+                    if isinstance(t, (ast.Name, ast.Attribute)) and (v is None or self.is_client(v, known, factories)):
                         name = ast.unparse(t)
                         if name not in known:
                             chain = v is not None and chain_text(v) is not None
@@ -422,11 +438,21 @@ class Source:
                             changed = True
         return known
 
+    def client_factories(self) -> set:
+        """Functions of this file that return a WorkspaceClient / AccountClient (any return of a client call)."""
+        out = set()
+        for fn in ast.walk(self.tree):
+            if isinstance(fn, _FUNCS) and any(
+                    isinstance(r, ast.Return) and r.value is not None and any(
+                        isinstance(c, ast.Call) and _callee_name(c) in CLIENT_TYPES for c in ast.walk(r.value))
+                    for r in ast.walk(fn)):
+                out.add(fn.name)
+        return out
+
     @staticmethod
-    def is_client(v, known) -> bool:
+    def is_client(v, known, factories=()) -> bool:
         if isinstance(v, ast.Call) and chain_text(v) is None:
-            f = v.func
-            return (f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else "") in CLIENT_TYPES
+            return _callee_name(v) in CLIENT_TYPES or _callee_name(v) in factories
         text = chain_text(v)                       # a plain attribute chain (getattr with a literal name included)
         return text is not None and is_client_recv(resolve(text, known), known) and \
             not resolve(text, known).endswith(".do")
@@ -457,6 +483,11 @@ def resolve(recv: str, cmap: dict) -> str:
         if (recv == k or recv.startswith(k + ".")) and cmap[k] != k:
             return resolve(cmap[k] + recv[len(k):], cmap)
     return recv
+
+
+def _callee_name(call) -> str:
+    f = call.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
 
 
 def is_client_recv(recv: str, clients) -> bool:
@@ -526,93 +557,255 @@ def rest_method(call, aliases=("api", "do"), cmap=None, any_do=False):
 
 
 class FunctionIndex:
-    """Function definitions by name over a set of files, to check what a function does with a REST callable it is
-    given (read_only_param)."""
+    """The functions, classes and methods of a set of files, to decide what a callee does with a REST callable (or
+    an api_client) it is handed: read_only_arg. A callee is resolved only when that is unambiguous; anything else
+    counts as a write.
+
+    Resolution of `call(...)`: a name defined once at the top level of the calling file, else imported into it
+    (`from m import f`, `import m as x` then `x.f`) and defined once at the top level of that module; a class there
+    is its constructor (`__init__`, `self` skipped). `x.m(...)`: `self.m` / `cls.m` in a method of a class, `C().m`
+    and `C.m` for a class C resolved as above, the method defined once in the class's own body (no inheritance):
+    `self` / `cls` skipped for a bound call and a classmethod, nothing skipped for a staticmethod or `C.m(...)` of a
+    plain method. Every other callee (an unknown object's method, `functools.partial`, a builtin, a lambda) is
+    unresolved."""
 
     def __init__(self, sources):
-        self.defs = {}
-        for src in sources:
+        self.sources = list(sources)
+        self.modules = {}
+        for s in self.sources:
+            self.modules.setdefault(_module_name(s.name), s)
+        self._imp = {}
+        self.where = {}                           # id(def) -> Source
+        for s in self.sources:
+            for n in ast.walk(s.tree):
+                if isinstance(n, (*_FUNCS, ast.ClassDef)):
+                    self.where[id(n)] = s
+
+    def _imports(self, src) -> dict:
+        """{local name: ("module", m) | ("name", m, name)} of the file's imports (anywhere in it); a name imported
+        two different ways is left out (ambiguous)."""
+        if id(src) not in self._imp:
+            seen = {}
             for n in ast.walk(src.tree):
-                if isinstance(n, _FUNCS):
-                    self.defs.setdefault(n.name, []).append(n)
+                if isinstance(n, ast.Import):
+                    for a in n.names:
+                        seen.setdefault(a.asname or a.name.split(".")[0], set()).add(
+                            ("module", a.name) if a.asname or "." not in a.name else ("package", a.name))
+                elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                    for a in n.names:
+                        seen.setdefault(a.asname or a.name, set()).add(("name", n.module, a.name))
+            self._imp[id(src)] = {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+        return self._imp[id(src)]
 
-    def read_only_param(self, callee, pos=None, kw=None, depth=0, as_do=True) -> bool:
-        """True only if every function named `callee` takes the argument (position pos / keyword kw) and does nothing
-        with it but call it with a literal non-mutating method (as_do: it is api_client.do) or call .do on it the same
-        way (as_do=False: it is the api_client), or pass it on to a function for which the same holds."""
-        fns = self.defs.get(callee) or []
-        if not fns or depth > 4:
-            return False
-        for fn in fns:
-            a = fn.args
-            names = [x.arg for x in a.posonlyargs + a.args]
-            if pos is not None:
-                if pos >= len(names):
-                    return False
-                param = names[pos]
+    @staticmethod
+    def _top(src, name):
+        found = [n for n in src.tree.body if isinstance(n, (*_FUNCS, ast.ClassDef)) and n.name == name]
+        return found[0] if len(found) == 1 else None
+
+    def _named(self, src, name):
+        """The one top-level def / class `name` stands for in src (defined there or imported), with its Source."""
+        d = self._top(src, name)
+        if d is not None:
+            return d, src
+        imp = self._imports(src).get(name)
+        if imp and imp[0] == "name" and imp[1] in self.modules:
+            other = self.modules[imp[1]]
+            d = self._top(other, imp[2])
+            if d is not None:
+                return d, other
+        return None, None
+
+    def _class_of(self, src, expr):
+        """The ClassDef an expression names (C or module.C), with its Source."""
+        if isinstance(expr, ast.Name):
+            d, s = self._named(src, expr.id)
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            imp = self._imports(src).get(expr.value.id)
+            if not (imp and imp[0] == "module" and imp[1] in self.modules):
+                return None, None
+            s = self.modules[imp[1]]
+            d = self._top(s, expr.attr)
+        else:
+            return None, None
+        return (d, s) if isinstance(d, ast.ClassDef) else (None, None)
+
+    @staticmethod
+    def _method(cls, name):
+        found = [n for n in cls.body if isinstance(n, _FUNCS) and n.name == name]
+        return found[0] if len(found) == 1 else None
+
+    @staticmethod
+    def _kind(fn) -> str:
+        names = {ast.unparse(d) for d in fn.decorator_list}
+        if fn.decorator_list and not names <= {"staticmethod", "classmethod"}:
+            return "decorated"                     # another decorator: unknown signature
+        return "static" if "staticmethod" in names else "class" if "classmethod" in names else "plain"
+
+    def resolve(self, src, call):
+        """(function, its Source, parameters skipped, its class or None) of the callee of `call`, or None."""
+        f = call.func
+        if isinstance(f, ast.Name) or (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and
+                                       (self._imports(src).get(f.value.id) or ("",))[0] == "module"):
+            if isinstance(f, ast.Name):
+                d, s = self._named(src, f.id)
             else:
-                if kw not in names + [x.arg for x in a.kwonlyargs]:
-                    return False
-                param = kw
-            if not self._param_read_only(fn, param, depth, as_do):
-                return False
-        return True
+                mod = self.modules.get(self._imports(src)[f.value.id][1])
+                d, s = (self._top(mod, f.attr), mod) if mod else (None, None)
+            if isinstance(d, _FUNCS):
+                return (d, s, 0, None) if self._kind(d) == "plain" else None
+            if isinstance(d, ast.ClassDef):
+                init = self._method(d, "__init__")
+                return (init, s, 1, d) if init is not None and self._kind(init) == "plain" else None
+            return None
+        if not isinstance(f, ast.Attribute):
+            return None
+        recv, bound = f.value, True
+        if isinstance(recv, ast.Name) and recv.id in ("self", "cls"):
+            cls, s = self._enclosing_class(src, call), src
+        elif isinstance(recv, ast.Call) and not recv.args and not recv.keywords:
+            cls, s = self._class_of(src, recv.func)
+        else:
+            cls, s = self._class_of(src, recv)
+            bound = False
+        if cls is None:
+            return None
+        m = self._method(cls, f.attr)
+        if m is None:
+            return None
+        kind = self._kind(m)
+        if kind == "decorated":
+            return None
+        skip = 0 if kind == "static" else 1 if (kind == "class" or bound) else 0
+        return m, s, skip, cls
 
-    def _param_read_only(self, fn, param, depth, as_do) -> bool:
-        parent = {ch: n for n in ast.walk(fn) for ch in ast.iter_child_nodes(n)}
-        for n in ast.walk(fn):
-            if not (isinstance(n, ast.Name) and n.id == param and isinstance(n.ctx, ast.Load)):
-                continue
-            p = parent[n]
-            if as_do and isinstance(p, ast.Call) and p.func is n:
-                if is_write_method(method_of(p)):
-                    return False
-            elif not as_do and isinstance(p, ast.Attribute) and p.attr == "do" and \
-                    isinstance(parent.get(p), ast.Call) and parent[p].func is p:
-                if is_write_method(method_of(parent[p])):
-                    return False
-            elif not self._passed_read_only(n, p, parent, depth, as_do):
-                return False
-        return True
+    @staticmethod
+    def _enclosing_class(src, node):
+        p = src.parent.get(node)
+        while p is not None and not isinstance(p, ast.ClassDef):
+            p = src.parent.get(p)
+        return p
 
-    def _passed_read_only(self, n, p, parent, depth, as_do) -> bool:
-        call, pos, kw = None, None, None
-        if isinstance(p, ast.Call) and any(x is n for x in p.args):
-            call, pos = p, next(i for i, x in enumerate(p.args) if x is n)
-        elif isinstance(p, ast.keyword) and isinstance(parent.get(p), ast.Call):
-            call, kw = parent[p], p.arg
-        if call is None or not isinstance(call.func, ast.Name) or kw is None and pos is None:
+    def read_only_arg(self, src, call, pos=None, kw=None, as_do=True, depth=0) -> bool:
+        """True only if the callee of `call` resolves (see the class docstring) and takes the argument (position pos /
+        keyword kw), and does nothing with it but call it with a literal non-mutating method (as_do: it is
+        api_client.do) or call .do on it the same way (as_do=False: it is the api_client), pass it on to a callee for
+        which the same holds, or store it in a field of its own class that is used only that way."""
+        got = self.resolve(src, call) if depth <= 4 else None
+        if got is None:
             return False
-        return self.read_only_param(call.func.id, pos, kw, depth + 1, as_do)
+        fn, fsrc, skip, cls = got
+        a = fn.args
+        names = [x.arg for x in a.posonlyargs + a.args][skip:]
+        if pos is not None:
+            if pos >= len(names):
+                return False
+            param = names[pos]
+        elif kw in [x.arg for x in a.args][skip:] + [x.arg for x in a.kwonlyargs]:
+            param = kw
+        else:
+            return False
+        return self._param_read_only(fsrc, fn, param, depth, as_do, cls)
+
+    def _used_read_only(self, src, n, as_do, depth) -> bool:
+        """n (a reference to the callable / client) is only called with a literal non-mutating method, or passed to a
+        read-only callee."""
+        p = src.parent[n]
+        if as_do and isinstance(p, ast.Call) and p.func is n:
+            return not is_write_method(method_of(p))
+        if not as_do and isinstance(p, ast.Attribute) and p.attr == "do" and \
+                isinstance(src.parent.get(p), ast.Call) and src.parent[p].func is p:
+            return not is_write_method(method_of(src.parent[p]))
+        if isinstance(p, ast.Call) and any(x is n for x in p.args):
+            return self.read_only_arg(src, p, next(i for i, x in enumerate(p.args) if x is n), None, as_do, depth + 1)
+        if isinstance(p, ast.keyword) and p.arg and isinstance(src.parent.get(p), ast.Call):
+            return self.read_only_arg(src, src.parent[p], None, p.arg, as_do, depth + 1)
+        return False
+
+    def _param_read_only(self, src, fn, param, depth, as_do, cls) -> bool:
+        fields = set()
+        for n in ast.walk(fn):
+            if not (isinstance(n, ast.Name) and n.id == param):
+                continue
+            if not isinstance(n.ctx, ast.Load):
+                return False                       # rebound: unknown
+            field = self._stored_field(src, n) if cls is not None else None
+            if field:
+                fields.add(field)
+            elif not self._used_read_only(src, n, as_do, depth):
+                return False
+        for field in fields:                        # self.<field> = param: every use of self.<field> in the class
+            for n in ast.walk(cls):
+                if isinstance(n, ast.Attribute) and n.attr == field and isinstance(n.value, ast.Name) and \
+                        n.value.id == "self" and isinstance(n.ctx, ast.Load):
+                    if not self._used_read_only(src, n, as_do, depth):
+                        return False
+        return True
+
+    @staticmethod
+    def _stored_field(src, n):
+        """`self.<field> = n` (also pairwise in `self.a, self.b = n, x`): the field's name, else None."""
+        p = src.parent[n]
+        targets, value = None, None
+        if isinstance(p, ast.Assign) and p.value is n:
+            targets = p.targets
+        elif isinstance(p, ast.Tuple) and isinstance(src.parent.get(p), ast.Assign) and src.parent[p].value is p:
+            i = next(k for k, x in enumerate(p.elts) if x is n)
+            targets = [t.elts[i] for t in src.parent[p].targets
+                       if isinstance(t, ast.Tuple) and len(t.elts) == len(p.elts)]
+            value = i
+        if not targets or (value is not None and len(targets) != len(src.parent[p].targets)):
+            return None
+        names = {t.attr for t in targets if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and
+                 t.value.id == "self"}
+        return next(iter(names)) if len(names) == 1 and len(targets) == 1 else None
+
+
+def _module_name(path: str) -> str:
+    import os
+    return os.path.splitext(os.path.basename(path))[0]
 
 
 def unknown_api_uses(src, cmap, aliases, index) -> list:
-    """[(node, what)] of every use of a client's api_client or api_client.do (or an alias of it) that is neither a REST
-    call, nor an alias the scanners follow, nor an argument of a function that only GETs with it
-    (FunctionIndex.read_only_param): an unknown use counts as a write (fail-closed)."""
+    """[(node, what)] of every reference to a client's api_client or api_client.do (or an alias of either) that is not
+    one of: a direct REST call `<it>.do(...)` / `<do>(...)` (judged by its method), `getattr(<api_client>, "do")`
+    (judged as that), an alias the scanners follow (`x = <it>`), or an argument of a callee that provably only GETs
+    with it (FunctionIndex.read_only_arg). Everything else counts as a write (fail-closed): any further attribute of
+    api_client.do (`.__call__`, `.__get__`, ...), any other attribute or getattr of api_client, storing it in a
+    container, `functools.partial`, an unresolved callee."""
     out = []
     for n in ast.walk(src.tree):
-        do, client = is_do(n, cmap, aliases), not is_do(n, cmap, aliases) and is_api_client(n, cmap)
+        do = is_do(n, cmap, aliases)
+        client = not do and is_api_client(n, cmap)
         if not (do or client) or isinstance(getattr(n, "ctx", None), (ast.Store, ast.Del)):
             continue
         p = src.parent.get(n)
-        if isinstance(p, ast.Attribute) or \
-                (isinstance(p, ast.Call) and chain_text(p) is not None and p.args[:1] == [n]):
-            continue                               # the chain goes on (`.do`, getattr(..., "do")): judged there
-        if isinstance(p, ast.Call) and p.func is n:
-            if do:
-                continue                           # a REST call: judged by its method
-            out.append((n, "api_client called"))
-            continue
+        if client and isinstance(p, ast.Attribute) and p.attr == "do":
+            continue                               # <api_client>.do: judged as a do reference
+        if client and isinstance(p, ast.Call) and _getattr_of(p, n) == "do":
+            continue                               # getattr(<api_client>, "do"): judged as a do reference
+        if do and isinstance(p, ast.Call) and p.func is n:
+            continue                               # a REST call: judged by its method (a write unless a literal GET)
         if isinstance(p, ast.Assign) and p.value is n and all(chain_text(t) for t in p.targets):
             continue                               # an alias: followed (client_map / do_aliases)
-        call, pos, kw = None, None, None
         if isinstance(p, ast.Call) and any(x is n for x in p.args):
-            call, pos = p, next(i for i, x in enumerate(p.args) if x is n)
-        elif isinstance(p, ast.keyword) and isinstance(src.parent.get(p), ast.Call):
-            call, kw = src.parent[p], p.arg
-        name = chain_text(call.func).rsplit(".", 1)[-1] if call is not None and chain_text(call.func) else None
-        if name and index.read_only_param(name, pos, kw, as_do=do):
-            continue
-        out.append((n, f"{'api_client.do' if do else 'api_client'} passed to {name or 'an unknown use'}"))
+            ok = index.read_only_arg(src, p, next(i for i, x in enumerate(p.args) if x is n), None, do)
+        elif isinstance(p, ast.keyword) and p.arg and isinstance(src.parent.get(p), ast.Call):
+            ok = index.read_only_arg(src, src.parent[p], None, p.arg, do)
+        else:
+            ok = False
+        if not ok:
+            what = "api_client.do" if do else "api_client"
+            how = (f".{p.attr}" if isinstance(p, ast.Attribute) else
+                   f"getattr {_getattr_of(p, n)!r}" if isinstance(p, ast.Call) and _getattr_of(p, n) else
+                   "called" if isinstance(p, ast.Call) and p.func is n else
+                   "passed to " + (chain_text((src.parent[p] if isinstance(p, ast.keyword) else p).func) or "a callee")
+                   if isinstance(p, (ast.Call, ast.keyword)) else f"used in {type(p).__name__}")
+            out.append((n, f"{what} {how}"))
     return out
+
+
+def _getattr_of(call, n):
+    """The literal attribute name of `getattr(n, "<name>")`, None for any other call."""
+    if isinstance(call.func, ast.Name) and call.func.id == "getattr" and call.args and call.args[0] is n:
+        return call.args[1].value if len(call.args) > 1 and isinstance(call.args[1], ast.Constant) else "?"
+    return None
