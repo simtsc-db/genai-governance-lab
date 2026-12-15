@@ -39,6 +39,9 @@ CALL_SITES = {
         "do(PATCH)": ('if not has_proof(item.get("detail")):', 'elif kind == "attach_grant":')}),
     # SQL transport and the table primitives: each caller below is listed with its own proof
     "WarehouseSql.run": ("SQL statement (transport)", "only the statements of the callers below", PRIMITIVE),
+    # its method is a parameter (non-literal: a site, fail-closed); every self.api(...) call is a site of its own (a
+    # literal mutating method, or a non-literal one), and Runner.api is never handed out as a value (checked below)
+    "Runner.api": ("REST call (transport)", "only the calls of the callers below", PRIMITIVE),
     "Tables.create": ("table (primitive)", "callers below", PRIMITIVE),
     "Tables.insert": ("table rows (primitive)", "callers below", PRIMITIVE),
     "Tables.insert_many": ("table rows, one statement (primitive)", "callers below", PRIMITIVE),
@@ -158,11 +161,37 @@ def _source(path_or_src):
     return SA.Source.file(path_or_src if os.path.isabs(path_or_src) else os.path.join(REPO, path_or_src))
 
 
+_INDEX = {}
+
+
+def _function_index(src):
+    """The functions a REST callable may be handed to: the file's own and every library module's (src/lib, not tests)."""
+    if "lib" not in _INDEX:
+        import glob
+        _INDEX["lib"] = [SA.Source.file(p) for p in sorted(glob.glob(os.path.join(REPO, "src", "lib", "*.py")))
+                         if not os.path.basename(p).startswith(("test_", "testsupport_"))]
+    return SA.FunctionIndex(_INDEX["lib"] + [src])
+
+
+def _qual(src, node) -> str:
+    """Class.method (outermost method) or function of a node, as scan_nodes names it."""
+    stack, p = [], node
+    while p in src.parent:
+        p = src.parent[p]
+        if isinstance(p, (ast.FunctionDef, ast.ClassDef)):
+            stack.insert(0, p.name)
+    cls = next((s for s in stack if s[0].isupper()), "")
+    meth = next((s for s in stack if not s[0].isupper()), "<module>")
+    return f"{cls}.{meth}" if cls else meth
+
+
 def scan_nodes(path_or_src) -> list:
-    """[(line, Class.method (outermost method), call, Call node)] of every destructive / modifying call in a file."""
+    """[(line, Class.method (outermost method), call, node)] of every destructive / modifying call in a file, and of
+    every use of api_client / api_client.do the scan can't prove read-only (testsupport_ast.unknown_api_uses)."""
     src = _source(path_or_src)
-    clients = src.client_names()
-    aliases = {"api"} | src.do_aliases(clients)
+    cmap = src.client_map()
+    clients = set(cmap)
+    aliases = {"api"} | src.do_aliases(cmap)
     out = []
 
     def visit(node, stack):
@@ -170,17 +199,16 @@ def scan_nodes(path_or_src) -> list:
             st = stack + [ch.name] if isinstance(ch, (ast.FunctionDef, ast.ClassDef)) else stack
             if isinstance(ch, ast.Call):
                 f, kind = ch.func, None
-                method = SA.rest_method(ch, aliases)
-                if isinstance(f, ast.Attribute):
-                    recv = ast.unparse(f.value)
-                    if f.attr in WRITE_ATTRS and (RECV.search(recv) or SA.is_client_recv(recv, clients)):
-                        kind = f"{recv}.{f.attr}"
-                    elif method in SA.MUTATING_HTTP:
-                        kind = f"{recv}.{f.attr}({method})"
-                    elif f.attr in ("run", "sql") and ch.args and _lit(ch.args[0]) and SQL_W.match(_lit(ch.args[0])):
-                        kind = f"{recv}.{f.attr}({SQL_W.match(_lit(ch.args[0])).group(1).upper()})"
-                elif isinstance(f, ast.Name) and method in SA.MUTATING_HTTP:
-                    kind = f"{f.id}({method})"
+                method = SA.rest_method(ch, aliases, cmap, any_do=True)
+                recv = ast.unparse(f.value) if isinstance(f, ast.Attribute) else ""
+                if isinstance(f, ast.Attribute) and f.attr in WRITE_ATTRS and \
+                        (RECV.search(recv) or SA.is_client_recv(recv, clients)):
+                    kind = f"{recv}.{f.attr}"
+                elif method is not None and SA.is_write_method(method):
+                    kind = f"{SA.chain_text(f) or ast.unparse(f)}({method})"
+                elif isinstance(f, ast.Attribute) and f.attr in ("run", "sql") and ch.args and _lit(ch.args[0]) and \
+                        SQL_W.match(_lit(ch.args[0])):
+                    kind = f"{recv}.{f.attr}({SQL_W.match(_lit(ch.args[0])).group(1).upper()})"
                 elif isinstance(f, ast.Call) and isinstance(f.func, ast.Name) and f.func.id == "getattr" and \
                         f.args and ast.unparse(f.args[0]).endswith(".jobs"):
                     kind = f"getattr({ast.unparse(f.args[0])}, op)"
@@ -190,6 +218,8 @@ def scan_nodes(path_or_src) -> list:
                     out.append((ch.lineno, f"{cls}.{meth}" if cls else meth, kind, ch))
             visit(ch, st)
     visit(src.tree, [])
+    for node, what in SA.unknown_api_uses(src, cmap, aliases, _function_index(src)):
+        out.append((node.lineno, _qual(src, node), what, node))
     return out
 
 
@@ -277,6 +307,11 @@ def test_g_every_change_is_guarded():
         if isinstance(c.func, ast.Attribute) and c.func.attr in prims and \
                 ast.unparse(c.func.value).split(".")[-1] == "tables":
             assert sited.get(id(c)) in CALL_SITES, f"runner.py:{c.lineno}: {ast.unparse(c.func)} outside a documented call site"
+    # the REST transport is only ever called (so each call is scanned with its own method), never passed on
+    handed = [n.lineno for n in ast.walk(rsrc.tree) if isinstance(n, ast.Attribute) and n.attr == "api" and
+              ast.unparse(n.value) in ("self", "r", "self.r") and not
+              (isinstance(rsrc.parent[n], ast.Call) and rsrc.parent[n].func is n)]
+    assert not handed, f"runner.py: Runner.api used other than called at {handed}"
     # the Git-folder notebooks, notebook_steps and lab_cli make no API change themselves
     for path in SCANNED:
         if path in ("src/lib/runner.py", "src/lib/genie_attach.py"):
@@ -1008,7 +1043,7 @@ def notebook_site_nodes(path_or_src) -> list:
     src = _source(path_or_src)
     cmap = src.client_map()
     clients = set(cmap)
-    aliases = {"api"} | src.do_aliases(clients)
+    aliases = {"api"} | src.do_aliases(cmap)
     passed = _guard_only_functions(src)
     out = []
 
@@ -1027,22 +1062,22 @@ def notebook_site_nodes(path_or_src) -> list:
                     sql = ch.args[1]
                 elif isinstance(f, ast.Name) and f.id == "guarded_sql_write" and len(ch.args) > 2:
                     sql = ch.args[2]
+                method = SA.rest_method(ch, aliases, cmap)
                 if sql is not None and _nb_lit(sql) and NB_SQL.match(_nb_lit(sql)):
                     k = "SQL " + " ".join(_nb_lit(sql).split()[:2]).upper()
+                elif method is not None and SA.is_write_method(method):
+                    k = f"API {method}"
                 elif isinstance(f, ast.Attribute):
                     r = ast.unparse(f.value)
                     if SA.is_client_recv(r, clients) and (f.attr in NB_SDK or (
                             f.attr in ("set", "update") and SA.resolve(r, cmap).endswith(".permissions"))):
                         k = f"SDK {r}.{f.attr}"
-                    elif f.attr == "do" and any(r == f"{c}.api_client" for c in clients) and \
-                            SA.rest_method(ch) in SA.MUTATING_HTTP:
-                        k = f"API {SA.rest_method(ch)}"
-                elif isinstance(f, ast.Name) and f.id in aliases and SA.rest_method(ch, aliases) in SA.MUTATING_HTTP:
-                    k = f"API {SA.rest_method(ch, aliases)}"
                 if k:
                     out.append((ch.lineno, k, g or (f.id if isinstance(f, ast.Name) and f.id in NB_GUARDS else None), ch))
             visit(ch, g)
     visit(src.tree, None)
+    for node, what in SA.unknown_api_uses(src, cmap, aliases, _function_index(src)):
+        out.append((node.lineno, f"API use: {what}", None, node))      # fail-closed: never guarded, never documented
     return out
 
 
@@ -1291,6 +1326,79 @@ def test_g_guard_helpers_need_their_proof_before_the_change():
             assert (problems == []) == ok, (body, problems)
 
 
+def test_g_guard_reads_every_form_of_a_rest_write():
+    """Review reproductions: each of these writes, appended to a copy of 17_genai_setup.py, escaped the inventory."""
+    escapes = {
+        "keyword method": 'w.api_client.do(method="POST", path="/unlisted", body={})\n',
+        "keyword method, lower case": 'w.api_client.do(path="/unlisted", method="delete")\n',
+        "non-literal method": 'verb = "POST"\nw.api_client.do(verb, "/unlisted", body={})\n',
+        "method from an expression": 'w.api_client.do("PO" + "ST", "/unlisted")\n',
+        "no method at all": 'w.api_client.do(path="/unlisted")\n',
+        "api_client alias": 'client = w.api_client\nclient.do("POST", "/unlisted", body={})\n',
+        "alias of a client alias": 'ws = w\nc2 = ws.api_client\nc2.do("PATCH", "/unlisted", body={})\n',
+        "getattr for api_client": 'getattr(w, "api_client").do("POST", "/unlisted", body={})\n',
+        "getattr for do": 'getattr(w.api_client, "do")("PUT", "/unlisted", body={})\n',
+        "alias of do via getattr": 'client = w.api_client\nsend = getattr(client, "do")\nsend("DELETE", "/unlisted")\n',
+        "do passed to an unknown function": 'run_requests(w.api_client.do, "/unlisted")\n',
+        "do passed to a writing function": 'def send(api):\n    api("POST", "/unlisted")\nsend(w.api_client.do)\n',
+        "do alias passed on": 'call = w.api_client.do\nhelper(call)\n',
+        "do kept in a dict": 'ops = {"do": w.api_client.do}\nops["do"]("POST", "/unlisted")\n',
+        "api_client passed on": 'wrap(w.api_client)\n',
+        "api_client called": 'w.api_client("POST")\n',
+    }
+    nb = "17_genai_setup.py"
+    text = open(os.path.join(REPO, "src", "notebooks", nb)).read()
+    assert _fx(text, name=nb, sites=NOTEBOOK_SITES) == []              # the real notebook, as is: clean
+    for case, extra in escapes.items():
+        problems = _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES)
+        assert any("neither guarded nor documented" in p for p in problems), (case, problems)
+    # read-only uses stay quiet: a literal GET in any form, an alias that only GETs, a function that only GETs with it
+    quiet = {
+        "keyword GET": 'w.api_client.do(method="GET", path="/x")\n',
+        "alias GET": 'uc_api = w.api_client\nuc_api.do("GET", "/x")\n',
+        "a GET-only helper": 'def fetch(api, p):\n    return api("GET", p)\nfetch(w.api_client.do, "/x")\n',
+        "a GET-only helper by keyword": 'def fetch(p, api=None):\n    return api("GET", p)\nfetch("/x", api=w.api_client.do)\n',
+        "through two GET-only helpers": 'def a1(api):\n    return a2(api)\ndef a2(do):\n    return do("GET", "/x")\na1(w.api_client.do)\n',
+    }
+    for case, extra in quiet.items():
+        assert _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES) == [], case
+    # the library scan: keyword / non-literal methods, aliases, getattr and handed-out callables are call sites too
+    lib = {"keyword method": "        self.w.api_client.do(method='POST', path='/x')\n",
+           "non-literal method": "        self.w.api_client.do(verb, '/x')\n",
+           "api_client alias": "        c = self.w.api_client\n        c.do('DELETE', '/x')\n",
+           "getattr": "        getattr(self.w, 'api_client').do('PATCH', '/x')\n",
+           "handed out": "        self.later = self.w.api_client.do\n        queue(self.w.api_client.do)\n"}
+    for case, body in lib.items():
+        problems = _fx(FX_LIB + "    def other(self, verb):\n" + body, lib=True)
+        assert any("without a documented proof: ['Runner.other']" in p for p in problems), (case, problems)
+
+
+def test_g_proof_before_a_try_that_always_exits_does_not_reach_the_write():
+    src = SA.Source("def f(it):\n"
+                    "    try:\n"
+                    "        if not proven(it):\n"
+                    "            return\n"
+                    "    finally:\n"
+                    "        return\n"
+                    "    api('DELETE', '/x')\n"
+                    "def g(it):\n"
+                    "    try:\n"
+                    "        check(it)\n"
+                    "    finally:\n"
+                    "        raise Stop(it)\n"
+                    "    api('DELETE', '/x')\n"
+                    "def h(it):\n"
+                    "    try:\n"
+                    "        check(it)\n"
+                    "    finally:\n"
+                    "        log(it)\n"
+                    "    api('DELETE', '/x')\n")
+    f, g, h = [c for c in _calls(src.tree) if ast.unparse(c.func) == "api"]
+    for call, tok in ((f, "if not proven(it):"), (g, "check(it)")):
+        assert src.proof_distance(call, tok) is None and src.proof_distance(call, tok, every_path=True) is None
+    assert src.proof_distance(h, "check(it)") == 2                    # a finally that falls through: still reached
+
+
 def test_g_proof_rule_paths_and_distances():
     src = SA.Source("def f(x):\n"
                     "    a = 1\n"
@@ -1319,7 +1427,7 @@ def test_g_proof_rule_paths_and_distances():
 def test_g_inventory_covers_every_site_found_before_the_ast_rewrite():
     """The sites this rewrite started from (the old line-text matching) are all still found and documented."""
     lib = [(p, q, c) for p in SCANNED for _, q, c in scan(p) if not c.startswith(("shutil.", "os."))]
-    assert len(lib) == 53 and {q for _, q, _ in lib} == set(CALL_SITES)            # + lab_cli's 2 local rmtree
+    assert len(lib) == 54 and {q for _, q, _ in lib} == set(CALL_SITES)            # + lab_cli's 2 local rmtree
     import glob
     nb = []
     for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
