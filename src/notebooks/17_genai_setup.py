@@ -551,18 +551,50 @@ else:
 # MAGIC service without identities (the personas don't exist at deploy time), so this step adds what is missing (and
 # MAGIC verifies it). Outsiders never get EXECUTE. Nothing else in the service changes:
 # MAGIC the update sends only the rate limits (or, if the API needs the whole config, the config read just before).
+# MAGIC Each change only after proving the service is the lab's own: the live service ID must be the
+# MAGIC `model_services.lab_chat` ID of this deployment's sealed bundle inventory (passed by the runner) and its name
+# MAGIC `<catalog>.<schema>.<prefix>_chat`. Otherwise nothing is changed and G-01 … G-03 SKIP with the reason.
 
 # COMMAND ----------
 CHAT = f"{C}.{S}.{N['chat']}"
+dbutils.widgets.text("sealed_chat_service", "")
+SEALED_CHAT = dbutils.widgets.get("sealed_chat_service").strip()
+
+def chat_unproven():
+    """'' when the live model service CHAT is provably the lab's own (read now): its ID equals the sealed
+    inventory's model_services.lab_chat ID and its full name is CHAT (UC names: case-insensitive). Else why not.
+    The API returns name = "model-services/<catalog>.<schema>.<service>" (no full_name); a full_name, if present,
+    must agree with it."""
+    uc = lambda n: str(n or "").replace("`", "").strip().lower()
+    if not SEALED_CHAT:
+        return "has no sealed model_services.lab_chat ID for this deployment (run it with ./lab run)"
+    try:
+        svc = w.api_client.do("GET", f"{UCAPI}/model-services/{CHAT}") or {}
+    except Exception as e:
+        return f"couldn't be read ({first_line(e, 150)})"
+    raw = str(svc.get("name") or "")
+    named = raw[len("model-services/"):] if raw.startswith("model-services/") else ""
+    full = str(svc.get("full_name") or "") or named
+    if not full or (named and uc(named) != uc(full)):
+        return f"has no consistent name (name {raw or '(none)'}, full_name {svc.get('full_name') or '(none)'})"
+    if uc(full) != uc(SEALED_CHAT):
+        return f"has the live ID {full}, not the sealed {SEALED_CHAT}"
+    if uc(full) != uc(CHAT):
+        return f"has the full name {full}, not {CHAT}"
+    return ""
 
 def chat_grants():
     path = f"{UCAPI}/permissions/model_service/{CHAT}"
     def privs():
         r = w.api_client.do("GET", path) or {}
         return {(a.get("principal"), p) for a in r.get("privilege_assignments", []) or [] for p in a.get("privileges", []) or []}
+    if why := chat_unproven():              # first, even with nothing to grant: G-01 … G-03 then SKIP
+        return f"skip: manual review: model service {CHAT} {why}; EXECUTE not checked or granted"
     held = privs()
     add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]
     if add:
+        if again := chat_unproven():        # again, immediately before the grant: read live
+            return f"skip: manual review: model service {CHAT} {again}; EXECUTE not granted"
         w.api_client.do("PATCH", path, body={"changes": [{"principal": g, "add": ["EXECUTE"]} for g in add]})
     after = privs()
     if any((g, "EXECUTE") not in after for g in (G_CLIN, G_PII)):
@@ -572,6 +604,8 @@ def chat_grants():
     return f"ok (added {len(add)}, {2 - len(add)} already held)"
 
 def chat_rate_limit():
+    if why := chat_unproven():              # first, even with nothing to change: G-01 … G-03 then SKIP
+        return f"skip: manual review: model service {CHAT} {why}; rate limit not checked or changed"
     svc = w.api_client.do("GET", f"{UCAPI}/model-services/{CHAT}")
     cfg = svc.get("config") or {}
     limits = cfg.get("rate_limits") or []
@@ -584,6 +618,8 @@ def chat_rate_limit():
     errors = []
     for mask, body in (("config.rate_limits", {"config": {"rate_limits": want}}),
                        ("config", {"config": {**cfg, "rate_limits": want}})):
+        if again := chat_unproven():        # again, immediately before the update: read live
+            return f"skip: manual review: model service {CHAT} {again}; rate limit not changed"
         try:
             w.api_client.do("PATCH", f"{UCAPI}/model-services/{CHAT}", query={"update_mask": mask}, body=body)
         except Exception as e:

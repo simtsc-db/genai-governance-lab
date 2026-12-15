@@ -298,8 +298,20 @@ def pause_for_rate_limit():
     if RATE_LIMITED:
         print("waiting 65 s so the clinicians' 2-per-minute limit resets"); time.sleep(65)
 
-g1, ev1 = gateway("Reply with the single word OK.")
-rec.outcome("G-01", g1, {"service": SERVICE, **ev1, **({} if g1 == "allowed" else {"error": ev1.get("body", "")})}, what=SERVICE)
+def chat_setup_skip(setup):
+    """'' when setup proved the lab's sealed model service and set it up (chat_grants and chat_rate_limit both
+    'ok ...'); else the recorded reason (skip, error or not recorded): G-01 … G-03 then SKIP."""
+    return next((f"setup {k}: {setup.get(k) or 'not recorded'}" for k in ("chat_grants", "chat_rate_limit")
+                 if not str(setup.get(k) or "").startswith("ok")), "")
+
+CHAT_SKIP = "" if ENDPOINT else chat_setup_skip(setup)
+if CHAT_SKIP:
+    g1 = "skip"
+    for t in ("G-01", "G-02", "G-03"):
+        rec.record(t, "SKIP", CHAT_SKIP, {"service": SERVICE})
+else:
+    g1, ev1 = gateway("Reply with the single word OK.")
+    rec.outcome("G-01", g1, {"service": SERVICE, **ev1, **({} if g1 == "allowed" else {"error": ev1.get("body", "")})}, what=SERVICE)
 
 # COMMAND ----------
 # MAGIC %md ## AI Functions (F-01 … F-03)
@@ -357,7 +369,9 @@ pause_for_rate_limit()
 # MAGIC %md ## Guardrail and rate limit (G-02, G-03)
 
 # COMMAND ----------
-if g1 == "allowed":
+if CHAT_SKIP:
+    pass                                       # G-01 … G-03 recorded as SKIP above
+elif g1 == "allowed":
     g2, ev2 = gateway("Summarise: " + synthetic_sentence(), 60)   # fictional label, invalid NRIC, built at runtime
     if g2 == "blocked":
         rec.verdict("G-02", "blocked", ev2)
@@ -374,10 +388,12 @@ else:
     rec.outcome("G-02", g1 if g1 in ("unrelated", "other") else "other", {**ev1, "error": ev1.get("body", "")}, what=SERVICE)
 
 pause_for_rate_limit()
-calls = [gateway("Reply with OK.", 5) for _ in range(3)]
+calls = [] if CHAT_SKIP else [gateway("Reply with OK.", 5) for _ in range(3)]
 kinds = [k for k, _ in calls]
 ev3 = {"calls": kinds, "http": [e["http_status"] for _, e in calls], "gateway_requests": GATEWAY_REQUESTS}
-if P == "clinician":
+if CHAT_SKIP:
+    pass
+elif P == "clinician":
     g3 = "2 allowed then rate_limited" if kinds == ["allowed", "allowed", "rate_limited"] else ", ".join(kinds)
     rec.verdict("G-03", g3, ev3)
 elif all(k == "denied" for k in kinds):

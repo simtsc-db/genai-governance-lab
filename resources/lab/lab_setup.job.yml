@@ -16,6 +16,7 @@ targets:
             - {name: vs_endpoint, default: ""}
             - {name: agent_endpoint, default: ""}
             - {name: sealed_table_ids, default: "{}"}
+            - {name: sealed_chat_service, default: ""}
           tasks:
             - task_key: setup_data
               notebook_task:
