@@ -298,9 +298,13 @@ def pause_for_rate_limit():
     if RATE_LIMITED:
         print("waiting 65 s so the clinicians' 2-per-minute limit resets"); time.sleep(65)
 
-# setup changed nothing on a service it couldn't prove is the lab's sealed one: G-01 … G-03 SKIP with its reason
-CHAT_SKIP = "" if ENDPOINT else next((f"setup {k}: {setup[k]}" for k in ("chat_grants", "chat_rate_limit")
-                                      if str(setup.get(k) or "").startswith("skip")), "")
+def chat_setup_skip(setup):
+    """'' when setup proved the lab's sealed model service and set it up (chat_grants and chat_rate_limit both
+    'ok ...'); else the recorded reason (skip, error or not recorded): G-01 … G-03 then SKIP."""
+    return next((f"setup {k}: {setup.get(k) or 'not recorded'}" for k in ("chat_grants", "chat_rate_limit")
+                 if not str(setup.get(k) or "").startswith("ok")), "")
+
+CHAT_SKIP = "" if ENDPOINT else chat_setup_skip(setup)
 if CHAT_SKIP:
     g1 = "skip"
     for t in ("G-01", "G-02", "G-03"):
