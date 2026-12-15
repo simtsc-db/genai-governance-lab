@@ -14,6 +14,22 @@
 # MAGIC identities it holds creation receipts for, the dashboard, the jobs, the model service and the schemas.
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Bootstrap
+# MAGIC **Purpose**: Load pinned dependencies, restart Python, locate the sibling library, and read validated widget values.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity; the SDK uses its workspace credentials and SQL uses its Spark session.
+# MAGIC
+# MAGIC **What it removes**: Nothing; initializes the client, dry-run flag (true unless explicitly false), manifest groups and sealed IDs.
+# MAGIC
+# MAGIC **Ownership proof required**: None for initialization; widgets and resource names are configuration, never ownership proof.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: No object is deleted here. Later guards keep unproven objects for review; a missing library stops execution.
+# MAGIC
+# MAGIC **Order**: Dependencies and restart precede imports. The following shared code cell also defines helpers and checks prerequisites.
+# MAGIC
+
+# COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
 
 # COMMAND ----------
@@ -21,6 +37,38 @@
 
 # COMMAND ----------
 dbutils.library.restartPython()
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Dry-run and step helpers
+# MAGIC **Purpose**: Build a deletion plan and classify attempted operations as successful, already gone, or failed.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity through its workspace client and Spark session.
+# MAGIC
+# MAGIC **What it removes**: Only operations passed to step after the caller checks proof; dry-run records the plan without calling them.
+# MAGIC
+# MAGIC **Ownership proof required**: The caller supplies the manifest row and its section-specific proof; step itself does not establish ownership.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Callers skip unproven objects for manual review. Only structured not-found counts as gone; other errors enter failures, preserving evidence at later gates.
+# MAGIC
+# MAGIC **Order**: Defined before resource cleanup. Failures accumulate across resource steps; the table phase then stops before deleting evidence.
+# MAGIC
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Protected-table prerequisites
+# MAGIC **Purpose**: Read lab_manifest and check every recorded protected result table before any deletion.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity, using Spark for manifest reads and the SDK for live table IDs.
+# MAGIC
+# MAGIC **What it removes**: Nothing at this preflight; the protected-table helper receives a no-op drop callback.
+# MAGIC
+# MAGIC **Ownership proof required**: A table manifest row selects each protected name; its live immutable table ID must match the generation's sealed ID, not merely its name or manifest detail.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: All protected drops are withheld if any needs manual review. In a real run, preflight raises before cleanup and keeps evidence and manifest for recovery; dry-run reports it.
+# MAGIC
+# MAGIC **Order**: Preflight comes before workspace deletions; the same all-table decision is repeated immediately before protected drops to catch replacements.
+# MAGIC
 
 # COMMAND ----------
 import os, sys, json, re, time
@@ -103,6 +151,20 @@ if not DRY and initial_manual:
 
 # COMMAND ----------
 # MAGIC %md ## Workspace objects
+# MAGIC
+# MAGIC ## Workspace objects including the Genie space
+# MAGIC **Purpose**: Remove recorded workspace consumers before their backing schema objects.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity via the workspace SDK.
+# MAGIC
+# MAGIC **What it removes**: The shared Genie space (trash), vector index, optional serving endpoint and experiment.
+# MAGIC
+# MAGIC **Ownership proof required**: Manifest creation marker confirmed_absent_before=true, without unproven=true, plus: Genie live lab title/description pair or recorded creation title; index recorded endpoint and source table; serving endpoint recorded immutable endpoint_id; experiment recorded immutable ID still at its recorded path.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Objects failing these guards are kept and listed for manual review. Genie read errors enter failures; other ownership-read errors become manual entries. Manual entries alone do not universally preserve the manifest.
+# MAGIC
+# MAGIC **Order**: The serving endpoint precedes its registered model; the vector index precedes source tables. Schema and table cleanup follow.
+# MAGIC
 
 # COMMAND ----------
 # Genie spaces: trashed only with independent creation provenance (manifest row with creation proof, not marked
@@ -204,6 +266,20 @@ for it in by.get("experiment", []):
 # MAGIC Only names recorded by the collector (unique per-run names from the persona's own evidence, pattern-checked).
 # MAGIC Fixed-name probe objects from earlier lab versions carry no ownership proof: they are **listed for manual
 # MAGIC removal**, never deleted.
+# MAGIC
+# MAGIC ## Recorded probe objects
+# MAGIC **Purpose**: Clean up per-run probes without adopting old fixed names or unrecorded objects.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity via REST.
+# MAGIC
+# MAGIC **What it removes**: Recorded probe services, connections, models and serving endpoints whose names pass PROBE_RE.
+# MAGIC
+# MAGIC **Ownership proof required**: A probe_object manifest row with detail.source starting probe_log_, plus the exact persona/run-name pattern. This path checks log provenance and name shape, not an immutable ID.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Rows without log provenance and legacy fixed names are listed for manual review; pattern mismatches are printed and ignored. Unrecorded services are reported only. Existence/delete errors enter failures, keeping tables for a retry.
+# MAGIC
+# MAGIC **Order**: Probes precede shared connections and tables. DELETE is followed by polling for structured not-found so asynchronous deletion is verified.
+# MAGIC
 
 # COMMAND ----------
 PROBE_RE = re.compile(rf"^({re.escape(TOOLS)}\.probe_(clinician|pii_reader|outsider|facilitator)_[0-9a-f]{{8}}_(ms|provider|conn|mcp|mcpb)"
@@ -266,6 +342,22 @@ for kind in ("model-services", "model-provider-services", "mcp-services"):
             print(f"NOT deleted (not recorded by the lab): {kind} {n}")
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## A-09 fixture and receipted ACL cleanup
+# MAGIC **Purpose**: Undo recorded direct ACL additions before trashing the disposable attach agent.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity through permissions and Genie APIs.
+# MAGIC
+# MAGIC **What it removes**: Only recorded group/permission pairs from current direct ACLs, then the attach_agent fixture.
+# MAGIC
+# MAGIC **Ownership proof required**: acl_entry manifest rows need the before/after marker and group_identity_verdict against the recorded group_id, current name lookup and ID lookup. attach_agent needs the creation marker checked by delete_fixture; it is trashed by recorded space ID without an additional live-title check.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Unproven ACL rows or changed/unreadable group identities are kept and listed for review. Fixture proof errors become failed steps, retaining evidence and manifest for a retry.
+# MAGIC
+# MAGIC **Order**: Receipted ACL removal precedes fixture trashing; rebuilding the ACL retains other current direct entries and leaves inherited permissions to their parent.
+# MAGIC
+
+# COMMAND ----------
 # Remove receipted ACL entries before trashing the dedicated agent.
 from genie_attach import delete_fixture, intent_absent
 
@@ -280,6 +372,7 @@ def remove_acl_entries(obj_type, obj_id, entries):
     keep = []
     for a in perms.access_control_list or []:
         for p in a.all_permissions or []:
+            # why: inherited permissions belong to the parent, not this direct ACL rewrite.
             if p.inherited:
                 continue
             lvl = p.permission_level.value if p.permission_level else None
@@ -326,6 +419,22 @@ for item in by.get("attach_agent", []):
          lambda it=item: delete_fixture(w, it, "attach_agent"))
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Attachment connection blockers and unfinished intents
+# MAGIC **Purpose**: Resolve creation intents and remove attachment grants and MCP services before their source connections.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity via delete_fixture and intent_absent.
+# MAGIC
+# MAGIC **What it removes**: Receipted MCP EXECUTE grants and attachment MCP services; intent resolution itself deletes nothing.
+# MAGIC
+# MAGIC **Ownership proof required**: Manifest creation markers authorize fixture cleanup; MCP GET must still reference the recorded source connection, and post-delete GET must prove absence. Intents resolve through proven rows, resolved_absent records, exact GET not-found, or complete visible-space title listing for legacy title intents.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Unresolved intents enter manual review and failures, preserving the manifest and blocking any recorded source connection. Failed or changed MCP fixtures keep their connection blocker; teardown can resume after recovery.
+# MAGIC
+# MAGIC **Order**: Grant removal is verified before MCP removal. A connection is unblocked only after delete_fixture confirms the MCP service is gone.
+# MAGIC
+
+# COMMAND ----------
 # A-09 objects are separate from the shared lab agent. Its receipted ACL entries and agent were removed
 # above. Services go before their source connections.
 blocked_attach_connections = {json.loads(it.get("detail") or "{}").get("connection")
@@ -333,6 +442,7 @@ blocked_attach_connections = {json.loads(it.get("detail") or "{}").get("connecti
 def remove_attach(item, kind):
     delete_fixture(w, item, kind)
     if kind == "attach_mcp":
+        # why: release the source connection only after MCP absence has been verified.
         blocked_attach_connections.discard(json.loads(item["detail"])["connection"])
 
 # Intents make a crash between create and proof visible, but never authorize deletion by title/name alone.
@@ -366,6 +476,20 @@ for attach_kind in ("attach_grant", "attach_mcp"):
 # COMMAND ----------
 # MAGIC %md ## Connections and the grants the lab added on them
 # MAGIC After the probe objects, so no lab MCP service still depends on a connection.
+# MAGIC
+# MAGIC ## Connections and added grants
+# MAGIC **Purpose**: Undo only recorded connection grants and connections created by the lab.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity via UC REST.
+# MAGIC
+# MAGIC **What it removes**: Proven connection_grant privilege entries first, then proven connection rows not blocked by attachment cleanup.
+# MAGIC
+# MAGIC **Ownership proof required**: Each manifest row needs the before/after creation or grant marker. Connection deletion uses the recorded name, not a live immutable-ID comparison; grant absence and connection GET not-found are verified afterward.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Unproven rows, unrecorded lab-group grants and blocked connections are kept and listed for review. API or verification failures retain tables and manifest for retry; manual-only entries do not force retention.
+# MAGIC
+# MAGIC **Order**: After probes and attachment services, so a source connection is not removed while its recorded MCP consumer remains unresolved.
+# MAGIC
 
 # COMMAND ----------
 # Connections: first the USE CONNECTION grants the lab added (proven rows only; verified absent), then the
@@ -410,6 +534,7 @@ for it in by.get("connection", []):
         if not is_not_found(e):
             manual.append(f"connection {it['object_id']}: couldn't read grants ({first_line(e, 100)})")
 for it in by.get("connection", []):
+    # why: an unresolved MCP consumer still needs its source connection for recovery.
     if it["object_id"] in blocked_attach_connections:
         manual.append(f"connection {it['object_id']}: MCP absence not verified; kept")
         continue
@@ -428,6 +553,20 @@ for it in by.get("connection", []):
 
 # COMMAND ----------
 # MAGIC %md ## ACL entries and grants the lab added
+# MAGIC
+# MAGIC ## Other added ACL entries and catalog grants
+# MAGIC **Purpose**: Report unreceipted endpoint ACLs and revoke receipted catalog access.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity using permissions reads and Spark SQL.
+# MAGIC
+# MAGIC **What it removes**: Only USE CATALOG grants with proven catalog_grant rows; endpoint ACL removal already ran in the fixture section.
+# MAGIC
+# MAGIC **Ownership proof required**: Catalog rows require the before/after marker. Endpoint IDs from lab_setup_status support inspection only, not deletion authority; unrecorded direct lab-group entries are reported.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Unproven grants and unrecorded ACLs stay in place and enter manual review. Failed revocations preserve evidence for retry; manual reporting alone does not guarantee manifest retention.
+# MAGIC
+# MAGIC **Order**: Runs after connection cleanup and before schema drops; catalog-grant revocation follows workspace ACL handling.
+# MAGIC
 
 # COMMAND ----------
 # Lab-group entries on endpoints the setup used but that the manifest doesn't own: list for manual review.
@@ -465,6 +604,20 @@ for it in [x for x in by.get("catalog_grant", []) if proven(x)]:
 
 # COMMAND ----------
 # MAGIC %md ## Schema objects (policies, functions, tables) and the governed tag
+# MAGIC
+# MAGIC ## Schema policies, functions, tables and governed tag
+# MAGIC **Purpose**: Define guarded UC deletion and remove schema dependencies before tables.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity via Spark SQL and the UC SDK.
+# MAGIC
+# MAGIC **What it removes**: Policies, functions, registered model versions and their model; optionally the governed tag. Table deletion uses the same guard later.
+# MAGIC
+# MAGIC **Ownership proof required**: Policy/function/model/table rows require detail.uc_id equal to the live immutable UC ID; this guard does not additionally call has_proof. Tag rows instead require the creation marker and delete_governed_tag=true; no live tag-ID check is made.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Missing/mismatched/unreadable UC IDs enter kept_uc for manual review and later prevent manifest deletion. Unproven tags are listed only; failed drop steps preserve evidence for retry.
+# MAGIC
+# MAGIC **Order**: Policies precede functions; serving endpoints were removed before models, whose versions precede the model. Tables wait until the next phase.
+# MAGIC
 
 # COMMAND ----------
 kept_uc = []   # manifest policies / functions / tables whose live UC ID doesn't match the record: kept, manual review
@@ -510,6 +663,20 @@ if dbutils.widgets.get("delete_governed_tag") == "true":
 # MAGIC %md ## Tables last
 # MAGIC Data tables first, then the results / suite tables, then the manifest, and **only if every step above
 # MAGIC succeeded**, so a failed teardown keeps the evidence and the record of what is still to delete.
+# MAGIC
+# MAGIC ## Tables last and evidence preservation
+# MAGIC **Purpose**: Remove recorded tables in dependency order while retaining recovery evidence when guarded cleanup fails.
+# MAGIC
+# MAGIC **Runs as**: The uninstall task identity through Spark SQL with live SDK ID checks.
+# MAGIC
+# MAGIC **What it removes**: Data tables, staging result tables, protected results, then lab_manifest; no schema-wide drop occurs here.
+# MAGIC
+# MAGIC **Ownership proof required**: Ordinary table and manifest rows need a matching live immutable uc_id. Protected tables selected from manifest rows instead require matching sealed generation IDs, rechecked together before any protected drop.
+# MAGIC
+# MAGIC **If proof is missing or the object changed**: Failures before each phase stop later drops. Protected-ID issues keep protected tables and manifest; kept_uc issues prevent manifest deletion, although earlier table phases may already have run. Other manual entries alone do not block deletion. The final manifest drop is itself ID-guarded for resumable recovery.
+# MAGIC
+# MAGIC **Order**: Data precedes staging results, then protected evidence, then manifest. Named DROP TABLE statements avoid CASCADE so cleanup cannot sweep in unrecorded dependents.
+# MAGIC
 
 # COMMAND ----------
 tables = [it["object_id"] for it in by.get("table", []) if it["object_id"] != f"{C}.{S}.lab_manifest"]
@@ -517,6 +684,7 @@ data_t = [t for t in tables if t.split(".")[-1] not in RESULT_TABLES and not t.s
 result_t = [t for t in tables if t not in data_t]
 staging_result_t = [t for t in result_t if t not in protected_t]
 table_rows = {it["object_id"]: it for it in by.get("table", [])}
+# why: explicit guarded table drops, without CASCADE, keep unrecorded objects outside this plan.
 def drop_tables(ts):
     for t in ts:
         c, s_, tb = t.split(".")
