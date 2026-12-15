@@ -144,8 +144,8 @@ step("tool_grant", lambda: spark.sql(f"GRANT EXECUTE ON FUNCTION {TOOLS}.{q(TOOL
 # MAGIC
 # MAGIC **Purpose**: Supply the connection boundary for external MCP registration denial.
 # MAGIC **Runs as / prerequisites**: Facilitator with connection API access and tools-schema creation rights.
-# MAGIC **Control**: B-03/B-04 separate service creation from USE CONNECTION authority.
-# MAGIC **Outcomes**: `mcp_connection` is the full name on success or `error: ...`; an existing unproven connection is returned unchanged with a manual-review message, not a `skip` status. Probes still test its live permissions.
+# MAGIC **Control**: B-04 uses this connection, which nobody may use, to show that CREATE SERVICE without USE CONNECTION can't register an MCP service. B-03 tests CREATE CONNECTION with its own probe connection and doesn't use this one.
+# MAGIC **Outcomes**: `mcp_connection` records the full name either way; for an unproven connection a manual-review note is printed, and teardown lists it. Exceptions record `error: ...`; B-04 skips a missing/skip/error connection status and otherwise tests live registration permissions.
 # MAGIC **Creates / changes**: Creates an HTTP connection to a placeholder with dummy credentials; grants no USE CONNECTION. API calls manage metadata and do not contact the placeholder.
 # MAGIC **Safety**: GET not-found before POST and a successful GET after establish creation proof. Existing objects are not adopted; only a proven connection may have its comment patched. Older adopted rows are marked unproven.
 # MAGIC **Cleanup**: `99_teardown` drops only connections with creation proof; unproven collisions remain for manual review. Connections have no immutable-ID recheck here.
@@ -250,7 +250,7 @@ step("create_service_grant", lambda: spark.sql(f"GRANT CREATE SERVICE ON SCHEMA 
 # MAGIC **Runs as / prerequisites**: Facilitator with Python UC function creation rights and supported function environment; policy use needs compatible network settings.
 # MAGIC **Control**: M-04 manually attaches/tests the policy; this cell does not attach it.
 # MAGIC **Outcomes**: `nric_guard_py` records `ok` or `error: ...`; operators use the documented manual alternative when Python policies cannot run.
-# MAGIC **Creates / changes**: Replaces the policy function and records its UC ID. Its runtime dependencies/environment may require network access; no model invocation here.
+# MAGIC **Creates / changes**: Replaces the policy function and records its UC ID. Python service policies don't run where the serverless network policy restricts internet access (see below). No model is invoked here.
 # MAGIC **Safety**: Configured lab name and CREATE OR REPLACE, without prior ownership proof; the post-create ID is teardown evidence. The detector's pattern is defined in the function below.
 # MAGIC **Cleanup**: Remove manual policy attachments before cleanup as needed; `99_teardown` drops the recorded function only while its live UC ID matches.
 # MAGIC Built-in sensitive-data detection in service policies has no Singapore NRIC/FIN class. This Python policy
@@ -387,7 +387,7 @@ else:
 # MAGIC **Outcomes**: Records `trace_id` during creation and `experiment_id` on completion, or `error: ...` on failure. X-01 SKIPs for a missing/skip/error experiment ID; with a readable experiment it fails if the seeded trace is not returned, including when its ID is missing.
 # MAGIC **Creates / changes**: Creates or reuses the named experiment, emits a synthetic trace and updates PII readers' CAN_READ directly.
 # MAGIC **Safety**: Creation receipt requires absence by name before `set_experiment`; existing experiments can be reused without proof. Legacy status can produce an adopted row. This ACL update does not use only-if-absent receipts or a fresh ownership check.
-# MAGIC **Cleanup**: `99_teardown` deletes only creation-proven experiments still at the recorded path/ID (including their trace data); adopted or moved experiments remain for manual review.
+# MAGIC **Cleanup**: `99_teardown` deletes only creation-proven experiments still at the recorded path/ID (MLflow soft delete); adopted or moved experiments remain for manual review.
 # MAGIC One synthetic trace; its ID is stored so X-01 can check that the allowed persona gets exactly it back.
 
 # COMMAND ----------
@@ -419,9 +419,9 @@ step("experiment_id", make_experiment)
 # MAGIC
 # MAGIC **Purpose**: Isolate model EXECUTE from input-table SELECT and record exact expected predictions.
 # MAGIC **Runs as / prerequisites**: Facilitator with table/model creation and grants, MLflow registry access and installed training dependencies; optional serving requires endpoint creation rights.
-# MAGIC **Control**: B-13 through B-18 use the feature table, champion version, stored source/predictions and optional endpoint.
-# MAGIC **Outcomes**: Feature setup returns `ok`; model/endpoint success returns their names. Ownership ambiguity returns `skip: manual review: ...`; failures record `error: ...`. Feature failure/skip prevents model setup, and absent model/off toggle skips endpoint setup. Dependent model probes skip unavailable fixtures rather than treating setup as a test verdict.
-# MAGIC **Creates / changes**: Synthetic feature table and SELECT grants; small local tree training, UC model version/alias and clinicians EXECUTE. Optional Small scale-to-zero serving endpoint can take tens of minutes and incur serving cost.
+# MAGIC **Control**: B-14 and B-15 use the champion version and the stored model_source and model_expected (B-15 also reads the feature table). B-18 uses the optional endpoint. B-13, B-16 and B-17 don't depend on these fixtures.
+# MAGIC **Outcomes**: Feature setup returns `ok`; model/endpoint success returns their names. Ownership ambiguity returns `skip: manual review: ...`; failures record `error: ...`. Feature failure/skip prevents model setup, and absent model/off toggle skips endpoint setup. Only B-14, B-15 and B-18 skip for unavailable fixtures or manual review; setup is not a test verdict.
+# MAGIC **Creates / changes**: Synthetic feature table and SELECT grants; small local tree training, UC model version/alias and clinicians EXECUTE. Optional Small scale-to-zero serving endpoint grants clinicians CAN_QUERY and takes ~10+ min (setup waits up to 45 min), with serving cost.
 # MAGIC **Safety**: `reuse_decision` requires manifest creation proof plus matching immutable ID, or verified absence for plain creation. Recheck table ID immediately before each grant; recheck model ID before registration, alias and grant. Resuming an unaliased model requires all versions traceable to the lab experiment. Endpoint reuse and a fresh read immediately before ACL update must match the recorded endpoint ID. No foreign collision is adopted.
 # MAGIC **Cleanup**: `99_teardown` checks recorded live IDs before deleting the optional endpoint, model versions/model and feature table; replaced/unproven resources remain for manual review.
 # MAGIC What still works for ML models when nobody holds `CREATE MODEL` or `CREATE SERVICE` on the lab schema? The
@@ -432,7 +432,7 @@ step("experiment_id", make_experiment)
 # MAGIC The feature table, the model and the endpoint are each created only if absent (a plain create), recorded with
 # MAGIC their immutable ID at creation, and reused, granted on or changed only while the live ID is the recorded one
 # MAGIC (`checks.reuse_decision`). Anything else (foreign, adopted, replaced) is left alone for manual review and the
-# MAGIC tests that need it SKIP with the reason; teardown deletes them only while their ID matches.
+# MAGIC only B-14, B-15 and B-18 SKIP with the reason; teardown deletes them only while their ID matches.
 # MAGIC
 # MAGIC Optional (`model_serving_test=true`, default off: ~10+ min and serving cost): the serving endpoint
 # MAGIC `<prefix>-risk-model` (scale to zero) for that version, CAN QUERY for clinicians only (B-18).
@@ -457,7 +457,7 @@ def live_or_none(get):
 FEATURES_FULL = f"{C}.{S}.model_features"
 def model_features():
     # Created only if absent (plain CREATE: fails if the name appears meanwhile), reused only while its live table ID is
-    # the one recorded at creation; anything else is left alone (no grants) and B-13 … B-18's model setup SKIPs.
+    # the one recorded at creation; anything else is left alone (no grants); only B-14, B-15 and B-18 skip for this fixture.
     act, why = reuse_decision(manifest_row("table", FEATURES_FULL), uc_object_id(w, "table", FEATURES_FULL))
     if act == "manual":
         return f"skip: manual review: {FEATURES_FULL} {why}; not changed or granted"
@@ -625,8 +625,8 @@ else:
 # MAGIC
 # MAGIC **Purpose**: Bind runtime persona identities to the bundle-managed chat service after group creation.
 # MAGIC **Runs as / prerequisites**: Facilitator with service grant/config authority, deployed bundle service and runner-supplied `sealed_chat_service` from sealed inventory.
-# MAGIC **Control**: G-01 through G-03 rely on `chat_grants` and `chat_rate_limit`; unsuccessful/missing setup status makes those probes SKIP with the reason.
-# MAGIC **Outcomes**: `ok (...)` describes grants added/already held or a rate limit added/already set. Unproven ownership returns `skip: manual review: ...`; verification/API failures yield `error: ...`. These are setup readiness records, not PASS/FAIL.
+# MAGIC **Control**: G-01 through G-03 rely on `chat_grants` and `chat_rate_limit`; unsuccessful/missing setup status makes those probes SKIP with the reason (unless the probe is given `gateway_endpoint`).
+# MAGIC **Outcomes**: `ok (...)` describes grants added/already held or a rate limit added/already set. Unproven or unreadable ownership returns `skip: manual review: ...`; verification/API failures outside the ownership check yield `error: ...`. These are setup readiness records, not PASS/FAIL.
 # MAGIC **Creates / changes**: Adds missing EXECUTE for the intended groups and a missing clinicians rate limit via metadata APIs. Does not create the service or invoke a model; later inference may cost money. The fallback config update preserves the just-read config fields.
 # MAGIC **Safety**: `chat_unproven` reads live metadata even if no change is needed, normalizes UC case/quoting, requires consistent API name/full_name, and matches both sealed `model_services.lab_chat` ID and configured full name. It repeats immediately before each grant/update attempt. Existing grants/limits remain; outsider EXECUTE is reported as error, not revoked. These bundle-owned changes have no separate only-if-absent teardown receipts.
 # MAGIC **Cleanup**: Bundle-managed service removal follows the sealed bundle lifecycle; `99_teardown` does not independently undo these identity bindings using manifest receipts.
@@ -636,7 +636,7 @@ else:
 # MAGIC the update sends only the rate limits (or, if the API needs the whole config, the config read just before).
 # MAGIC Each change only after proving the service is the lab's own: the live service ID must be the
 # MAGIC `model_services.lab_chat` ID of this deployment's sealed bundle inventory (passed by the runner) and its name
-# MAGIC `<catalog>.<schema>.<prefix>_chat`. Otherwise nothing is changed and G-01 … G-03 SKIP with the reason.
+# MAGIC `<catalog>.<schema>.<prefix>_chat`. Otherwise nothing is changed and G-01 … G-03 SKIP with the reason (unless the probe is given `gateway_endpoint`).
 
 # COMMAND ----------
 CHAT = f"{C}.{S}.{N['chat']}"
@@ -776,7 +776,7 @@ step("attach_fixture", attach_fixture)  # registration/discovery/preview failure
 # MAGIC **Runs as / prerequisites**: Facilitator with access to the existing status table and sealed table inventory.
 # MAGIC **Control**: Dependent persona notebooks read these readiness keys before running their own assertions.
 # MAGIC **Outcomes**: Merges current strings (`ok`, object IDs/names, `skip: ...`, `skip: manual review: ...`, `error: ...` and section-specific detail) over prior rows. Each consumer decides whether its fixture is usable; this table is not PASS/FAIL. Write/display failures propagate outside `step`.
-# MAGIC **Creates / changes**: Refreshes rows in `lab_setup_status` and displays it; no new status-table replacement.
+# MAGIC **Creates / changes**: Rows are overwritten in place with the merged set (compatible columns may be added); the table ID is unchanged. Displays `lab_setup_status` afterward.
 # MAGIC **Safety**: `refresh_rows` uses the sealed inventory and workspace client to retain/check the same table ID. Only keys produced in `status` replace their prior values.
 # MAGIC **Cleanup**: `99_teardown` removes status/results tables through its protected-table ID checks, after resource cleanup; unresolved cleanup keeps evidence for retry.
 
