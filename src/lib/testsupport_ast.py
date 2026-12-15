@@ -10,6 +10,12 @@ write). Deliberately obfuscated code is OUT OF SCOPE and not claimed: eval / exe
 attribute names built at run time (getattr with a non-literal name, vars() / __dict__ / globals() lookups),
 monkey-patching, a client reached through a container or a return value the scan doesn't follow, and code outside
 the scanned files. Code review covers those.
+Follow-up (not scanned yet): src/lib/inventory.py. The runner hands it whole clients (inventory.AccountInventory(
+self.account, ...)); its api_client use is GET-only by construction (inventory.ReadOnly) and covered by its own tests
+(test_inventory.py), but the guard scan doesn't read inventory.py itself. Add it to SCANNED with its call sites.
+Callee names resolve through the call's lexical scope chain (FunctionIndex._lookup): a name shadowed in an enclosing
+function (parameter, assignment, import, a second def), rebound at module level (two bindings, or `global` from a
+function) or rebound through `nonlocal` is unresolved, so a write.
 
   canon(text)        a canonical form of a code fragment: ' and " are the same character; whitespace is dropped,
                      except one space between two identifier / number characters ("if not x" stays, "( a ,b )" is
@@ -574,59 +580,118 @@ class FunctionIndex:
         self.modules = {}
         for s in self.sources:
             self.modules.setdefault(_module_name(s.name), s)
-        self._imp = {}
         self.where = {}                           # id(def) -> Source
         for s in self.sources:
             for n in ast.walk(s.tree):
                 if isinstance(n, (*_FUNCS, ast.ClassDef)):
                     self.where[id(n)] = s
 
-    def _imports(self, src) -> dict:
-        """{local name: ("module", m) | ("name", m, name)} of the file's imports (anywhere in it); a name imported
-        two different ways is left out (ambiguous)."""
-        if id(src) not in self._imp:
-            seen = {}
-            for n in ast.walk(src.tree):
-                if isinstance(n, ast.Import):
-                    for a in n.names:
-                        seen.setdefault(a.asname or a.name.split(".")[0], set()).add(
-                            ("module", a.name) if a.asname or "." not in a.name else ("package", a.name))
-                elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
-                    for a in n.names:
-                        seen.setdefault(a.asname or a.name, set()).add(("name", n.module, a.name))
-            self._imp[id(src)] = {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
-        return self._imp[id(src)]
-
+    # ------------------------------------------------------------------ lexical name resolution
     @staticmethod
-    def _top(src, name):
-        found = [n for n in src.tree.body if isinstance(n, (*_FUNCS, ast.ClassDef)) and n.name == name]
+    def _bindings(scope, name):
+        """(bindings of `name` made in `scope` itself, declared global, declared nonlocal). A binding is
+        ("def", node) for a def / class of that name, ("import", node, alias), or ("other", node) for a parameter, an
+        assignment target (incl. for / with / except / walrus / comprehension variables, conservatively), a del.
+        Nested function / class / lambda bodies are scopes of their own and not looked into."""
+        out, glob, nonloc = [], False, False
+        if isinstance(scope, (*_FUNCS, ast.Lambda)):
+            a = scope.args
+            for p in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+                if p.arg == name:
+                    out.append(("other", p))
+
+        def walk(node):
+            for ch in ast.iter_child_nodes(node):
+                if isinstance(ch, (*_FUNCS, ast.ClassDef)):
+                    if ch.name == name:
+                        out.append(("def", ch))
+                    continue
+                if isinstance(ch, ast.Lambda):
+                    continue
+                if isinstance(ch, ast.Name) and ch.id == name and isinstance(ch.ctx, (ast.Store, ast.Del)):
+                    out.append(("other", ch))
+                elif isinstance(ch, ast.ExceptHandler) and ch.name == name:
+                    out.append(("other", ch))
+                elif isinstance(ch, (ast.Import, ast.ImportFrom)):
+                    for al in ch.names:
+                        if (al.asname or al.name.split(".")[0]) == name:
+                            out.append(("import", ch, al))
+                elif isinstance(ch, ast.Global) and name in ch.names:
+                    nonlocal glob
+                    glob = True
+                elif isinstance(ch, ast.Nonlocal) and name in ch.names:
+                    nonlocal nonloc
+                    nonloc = True
+                elif type(ch).__name__ in ("MatchAs", "MatchStar") and getattr(ch, "name", None) == name:
+                    out.append(("other", ch))
+                walk(ch)
+        for st in scope.body if isinstance(scope, (*_FUNCS, ast.Module, ast.ClassDef)) else [scope.body]:
+            walk(ast.Module(body=[st], type_ignores=[])) if isinstance(st, ast.stmt) else walk(st)
+            if isinstance(st, (*_FUNCS, ast.ClassDef)) and st.name == name and not any(b[1] is st for b in out):
+                out.append(("def", st))
+        return out, glob, nonloc
+
+    def _module_binding(self, src, name):
+        """The one module-level binding of `name` in src: also counting `global name` rebindings inside functions.
+        None if there are none or more than one."""
+        found, _, _ = self._bindings(src.tree, name)
+        for fn in ast.walk(src.tree):
+            if isinstance(fn, _FUNCS):
+                b, glob, _ = self._bindings(fn, name)
+                if glob:
+                    found += b
         return found[0] if len(found) == 1 else None
 
-    def _named(self, src, name):
-        """The one top-level def / class `name` stands for in src (defined there or imported), with its Source."""
-        d = self._top(src, name)
-        if d is not None:
-            return d, src
-        imp = self._imports(src).get(name)
-        if imp and imp[0] == "name" and imp[1] in self.modules:
-            other = self.modules[imp[1]]
-            d = self._top(other, imp[2])
-            if d is not None:
-                return d, other
-        return None, None
+    def _lookup(self, src, name, at, depth=0):
+        """What `name` stands for at node `at`, by Python's scope chain (enclosing functions, then the module):
+        ("def", def / class node, its Source) or ("module", Source); None (unresolved, a write) when the name is
+        bound in an enclosing function to anything but exactly one def / class, bound more than once (or by
+        `global` from a function) at module level, not bound at all (a builtin, an unknown), or imported from a
+        module outside the index."""
+        scopes, p = [], src.parent.get(at)
+        while p is not None:
+            if isinstance(p, (*_FUNCS, ast.Lambda)):
+                scopes.append(p)
+            p = src.parent.get(p)
+        for sc in scopes:
+            b, glob, nonloc = self._bindings(sc, name)
+            if glob:
+                break
+            if nonloc and b:
+                return None                        # rebinds an enclosing function's name: not a single def
+            if nonloc or not b:
+                continue
+            if len(b) == 1 and b[0][0] == "def":
+                return "def", b[0][1], src
+            return None
+        b = self._module_binding(src, name)
+        if b is None or depth > 3:
+            return None
+        if b[0] == "def":
+            return "def", b[1], src
+        if b[0] == "import":
+            node, al = b[1], b[2]
+            if isinstance(node, ast.Import):
+                mod = self.modules.get(al.name) if (al.asname or "." not in al.name) else None
+                return ("module", mod) if mod is not None else None
+            if node.module and not node.level and node.module in self.modules:
+                other = self.modules[node.module]
+                return self._lookup(other, al.name, other.tree, depth + 1)
+        return None
+
+    def _def_named(self, src, expr):
+        """The def / class an expression names at its place (`f`, `C`, or `module.f` / `module.C`), with its Source."""
+        if isinstance(expr, ast.Name):
+            got = self._lookup(src, expr.id, expr)
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            mod = self._lookup(src, expr.value.id, expr)
+            got = self._lookup(mod[1], expr.attr, mod[1].tree) if mod and mod[0] == "module" else None
+        else:
+            got = None
+        return (got[1], got[2]) if got and got[0] == "def" else (None, None)
 
     def _class_of(self, src, expr):
-        """The ClassDef an expression names (C or module.C), with its Source."""
-        if isinstance(expr, ast.Name):
-            d, s = self._named(src, expr.id)
-        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
-            imp = self._imports(src).get(expr.value.id)
-            if not (imp and imp[0] == "module" and imp[1] in self.modules):
-                return None, None
-            s = self.modules[imp[1]]
-            d = self._top(s, expr.attr)
-        else:
-            return None, None
+        d, s = self._def_named(src, expr)
         return (d, s) if isinstance(d, ast.ClassDef) else (None, None)
 
     @staticmethod
@@ -644,24 +709,17 @@ class FunctionIndex:
     def resolve(self, src, call):
         """(function, its Source, parameters skipped, its class or None) of the callee of `call`, or None."""
         f = call.func
-        if isinstance(f, ast.Name) or (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and
-                                       (self._imports(src).get(f.value.id) or ("",))[0] == "module"):
-            if isinstance(f, ast.Name):
-                d, s = self._named(src, f.id)
-            else:
-                mod = self.modules.get(self._imports(src)[f.value.id][1])
-                d, s = (self._top(mod, f.attr), mod) if mod else (None, None)
-            if isinstance(d, _FUNCS):
-                return (d, s, 0, None) if self._kind(d) == "plain" else None
-            if isinstance(d, ast.ClassDef):
-                init = self._method(d, "__init__")
-                return (init, s, 1, d) if init is not None and self._kind(init) == "plain" else None
-            return None
+        d, s = self._def_named(src, f) if isinstance(f, (ast.Name, ast.Attribute)) else (None, None)
+        if isinstance(d, _FUNCS):
+            return (d, s, 0, None) if self._kind(d) == "plain" else None
+        if isinstance(d, ast.ClassDef):
+            init = self._method(d, "__init__")
+            return (init, s, 1, d) if init is not None and self._kind(init) == "plain" else None
         if not isinstance(f, ast.Attribute):
             return None
         recv, bound = f.value, True
         if isinstance(recv, ast.Name) and recv.id in ("self", "cls"):
-            cls, s = self._enclosing_class(src, call), src
+            cls, s = self._self_class(src, call, recv.id), src
         elif isinstance(recv, ast.Call) and not recv.args and not recv.keywords:
             cls, s = self._class_of(src, recv.func)
         else:
@@ -677,6 +735,19 @@ class FunctionIndex:
             return None
         skip = 0 if kind == "static" else 1 if (kind == "class" or bound) else 0
         return m, s, skip, cls
+
+    def _self_class(self, src, node, name):
+        """The class of `self` / `cls` at node: the method directly in a class whose first parameter it is, never
+        rebound in it; else None."""
+        fn = src.parent.get(node)
+        while fn is not None and not isinstance(fn, (*_FUNCS, ast.Lambda)):
+            fn = src.parent.get(fn)
+        cls = src.parent.get(fn) if fn is not None else None
+        if not isinstance(fn, _FUNCS) or not isinstance(cls, ast.ClassDef):
+            return None
+        first = (fn.args.posonlyargs + fn.args.args)[:1]
+        b, _, _ = self._bindings(fn, name)
+        return cls if first and first[0].arg == name and len(b) == 1 else None
 
     @staticmethod
     def _enclosing_class(src, node):

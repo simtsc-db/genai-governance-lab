@@ -1432,6 +1432,50 @@ def test_g_guard_knows_the_runners_account_client():
     assert all(_function_index(src).read_only_arg(src, c, 0, None, as_do=False) for c in calls)
 
 
+def test_g_guard_resolves_callees_by_lexical_scope():
+    """Review reproduction (round 4): a GET-only top-level fetch is shadowed where the call is made. The name is
+    resolved through the call's scope chain; a shadowed or rebound name is a write (fail-closed)."""
+    top = "def fetch_lx(send):\n    return send('GET', '/x')\n"
+    post = "send('POST', '/unlisted', body={})"
+    escapes = {
+        "shadowed by a nested def (the reproduction)": top + "def work_lx():\n    def fetch_lx(send):\n        return "
+                                                       + post + "\n    fetch_lx(w.api_client.do)\n",
+        "shadowed by a parameter": top + "def work_lx(fetch_lx):\n    fetch_lx(w.api_client.do)\n",
+        "shadowed by an assignment": top + "def work_lx():\n    fetch_lx = make_sender()\n    fetch_lx(w.api_client.do)\n",
+        "shadowed by an import inside the function": top + "def work_lx():\n    from elsewhere import fetch_lx\n"
+                                                    "    fetch_lx(w.api_client.do)\n",
+        "shadowed in an enclosing function": top + "def outer_lx(fetch_lx):\n    def work_lx():\n"
+                                              "        fetch_lx(w.api_client.do)\n    work_lx()\n",
+        "rebound at module level by a second def": top + "def fetch_lx(send):\n    return " + post + "\n"
+                                                    "fetch_lx(w.api_client.do)\n",
+        "rebound at module level by an assignment": top + "fetch_lx = make_sender()\nfetch_lx(w.api_client.do)\n",
+        "rebound from a function by global": top + "def rebind_lx():\n    global fetch_lx\n    fetch_lx = make_sender()\n"
+                                              "fetch_lx(w.api_client.do)\n",
+        "a class shadowed by a local": "class Getter_lx:\n    def __init__(self, api):\n        api('GET', '/x')\n"
+                                       "def work_lx(Getter_lx):\n    Getter_lx(w.api_client.do)\n",
+        "rebound through nonlocal": "def outer_lx():\n    def fetch_lx(send):\n        return send('GET', '/x')\n"
+                                    "    def work_lx():\n        nonlocal fetch_lx\n        fetch_lx = make_sender()\n"
+                                    "        fetch_lx(w.api_client.do)\n    work_lx()\n",
+        "self rebound in the method": "class Holder_lx:\n    def get(self, api):\n        return api('GET', '/x')\n"
+                                      "    def go(self):\n        self = make_other()\n        self.get(w.api_client.do)\n",
+    }
+    nb = "17_genai_setup.py"
+    text = open(os.path.join(REPO, "src", "notebooks", nb)).read()
+    for case, extra in escapes.items():
+        problems = _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES)
+        assert any("neither guarded nor documented" in p for p in problems), (case, problems)
+    quiet = {
+        "the top-level def, called from a function": top + "def work_lx():\n    fetch_lx(w.api_client.do)\n",
+        "a GET-only nested def": "def work_lx():\n    def fetch_lx(send):\n        return send('GET', '/x')\n"
+                                 "    fetch_lx(w.api_client.do)\n",
+        "nonlocal to an enclosing GET-only def": "def outer_lx():\n    def fetch_lx(send):\n        return send('GET', '/x')\n"
+                                                 "    def work_lx():\n        nonlocal fetch_lx\n"
+                                                 "        fetch_lx(w.api_client.do)\n    work_lx()\n",
+    }
+    for case, extra in quiet.items():
+        assert _fx(text + "\n" + extra, name=nb, sites=NOTEBOOK_SITES) == [], case
+
+
 def test_g_proof_before_a_try_that_always_exits_does_not_reach_the_write():
     src = SA.Source("def f(it):\n"
                     "    try:\n"
