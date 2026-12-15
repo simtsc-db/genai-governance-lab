@@ -16,7 +16,7 @@
 # COMMAND ----------
 # MAGIC %md
 # MAGIC ## Bootstrap
-# MAGIC **Purpose**: Load pinned dependencies, restart Python, locate the sibling library, and read validated widget values.
+# MAGIC **Purpose**: Load pinned dependencies, restart Python, locate the sibling library, and read widget values (names validated; dry_run is true unless exactly false).
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity; the SDK uses its workspace credentials and SQL uses its Spark session.
 # MAGIC
@@ -152,7 +152,7 @@ if not DRY and initial_manual:
 # COMMAND ----------
 # MAGIC %md ## Workspace objects
 # MAGIC
-# MAGIC ## Workspace objects including the Genie space
+# MAGIC ### Workspace objects including the Genie space
 # MAGIC **Purpose**: Remove recorded workspace consumers before their backing schema objects.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity via the workspace SDK.
@@ -267,7 +267,7 @@ for it in by.get("experiment", []):
 # MAGIC Fixed-name probe objects from earlier lab versions carry no ownership proof: they are **listed for manual
 # MAGIC removal**, never deleted.
 # MAGIC
-# MAGIC ## Recorded probe objects
+# MAGIC ### Recorded probe objects
 # MAGIC **Purpose**: Clean up per-run probes without adopting old fixed names or unrecorded objects.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity via REST.
@@ -431,7 +431,7 @@ for item in by.get("attach_agent", []):
 # MAGIC
 # MAGIC **If proof is missing or the object changed**: Unresolved intents enter manual review and failures, preserving the manifest and blocking any recorded source connection. Failed or changed MCP fixtures keep their connection blocker; teardown can resume after recovery.
 # MAGIC
-# MAGIC **Order**: Grant removal is verified before MCP removal. A connection is unblocked only after delete_fixture confirms the MCP service is gone.
+# MAGIC **Order**: Grant removal (with verification) runs before MCP removal; a failed grant step is recorded but does not stop MCP removal. A connection is unblocked only after delete_fixture confirms the MCP service is gone.
 # MAGIC
 
 # COMMAND ----------
@@ -477,7 +477,7 @@ for attach_kind in ("attach_grant", "attach_mcp"):
 # MAGIC %md ## Connections and the grants the lab added on them
 # MAGIC After the probe objects, so no lab MCP service still depends on a connection.
 # MAGIC
-# MAGIC ## Connections and added grants
+# MAGIC ### Connections and added grants
 # MAGIC **Purpose**: Undo only recorded connection grants and connections created by the lab.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity via UC REST.
@@ -486,7 +486,7 @@ for attach_kind in ("attach_grant", "attach_mcp"):
 # MAGIC
 # MAGIC **Ownership proof required**: Each manifest row needs the before/after creation or grant marker. Connection deletion uses the recorded name, not a live immutable-ID comparison; grant absence and connection GET not-found are verified afterward.
 # MAGIC
-# MAGIC **If proof is missing or the object changed**: Unproven rows, unrecorded lab-group grants and blocked connections are kept and listed for review. API or verification failures retain tables and manifest for retry; manual-only entries do not force retention.
+# MAGIC **If proof is missing or the object changed**: Unproven rows, unrecorded lab-group grants and blocked connections are kept and listed for review. Revoke/drop step failures retain tables and manifest for retry; manual-only entries do not force retention.
 # MAGIC
 # MAGIC **Order**: After probes and attachment services, so a source connection is not removed while its recorded MCP consumer remains unresolved.
 # MAGIC
@@ -554,7 +554,7 @@ for it in by.get("connection", []):
 # COMMAND ----------
 # MAGIC %md ## ACL entries and grants the lab added
 # MAGIC
-# MAGIC ## Other added ACL entries and catalog grants
+# MAGIC ### Other added ACL entries and catalog grants
 # MAGIC **Purpose**: Report unreceipted endpoint ACLs and revoke receipted catalog access.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity using permissions reads and Spark SQL.
@@ -605,7 +605,7 @@ for it in [x for x in by.get("catalog_grant", []) if proven(x)]:
 # COMMAND ----------
 # MAGIC %md ## Schema objects (policies, functions, tables) and the governed tag
 # MAGIC
-# MAGIC ## Schema policies, functions, tables and governed tag
+# MAGIC ### Schema policies, functions, tables and governed tag
 # MAGIC **Purpose**: Define guarded UC deletion and remove schema dependencies before tables.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity via Spark SQL and the UC SDK.
@@ -664,7 +664,7 @@ if dbutils.widgets.get("delete_governed_tag") == "true":
 # MAGIC Data tables first, then the results / suite tables, then the manifest, and **only if every step above
 # MAGIC succeeded**, so a failed teardown keeps the evidence and the record of what is still to delete.
 # MAGIC
-# MAGIC ## Tables last and evidence preservation
+# MAGIC ### Tables last and evidence preservation
 # MAGIC **Purpose**: Remove recorded tables in dependency order while retaining recovery evidence when guarded cleanup fails.
 # MAGIC
 # MAGIC **Runs as**: The uninstall task identity through Spark SQL with live SDK ID checks.
@@ -675,7 +675,7 @@ if dbutils.widgets.get("delete_governed_tag") == "true":
 # MAGIC
 # MAGIC **If proof is missing or the object changed**: Failures before each phase stop later drops. Protected-ID issues keep protected tables and manifest; kept_uc issues prevent manifest deletion, although earlier table phases may already have run. Other manual entries alone do not block deletion. The final manifest drop is itself ID-guarded for resumable recovery.
 # MAGIC
-# MAGIC **Order**: Data precedes staging results, then protected evidence, then manifest. Named DROP TABLE statements avoid CASCADE so cleanup cannot sweep in unrecorded dependents.
+# MAGIC **Order**: Data precedes staging results, then protected evidence, then manifest. Each table is dropped by name only after its ID guard; no schema-level CASCADE drop happens here.
 # MAGIC
 
 # COMMAND ----------
@@ -684,7 +684,7 @@ data_t = [t for t in tables if t.split(".")[-1] not in RESULT_TABLES and not t.s
 result_t = [t for t in tables if t not in data_t]
 staging_result_t = [t for t in result_t if t not in protected_t]
 table_rows = {it["object_id"]: it for it in by.get("table", [])}
-# why: explicit guarded table drops, without CASCADE, keep unrecorded objects outside this plan.
+# why: Each table is dropped by name only after its ID guard; no schema-level CASCADE drop happens here.
 def drop_tables(ts):
     for t in ts:
         c, s_, tb = t.split(".")
