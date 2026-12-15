@@ -242,7 +242,7 @@ the embedded warehouse credential grants compute access only.
 ---
 
 ## 3 · Models, Unity Gateway and AI Functions (deck: Layer 3)
-**Show** Unity Gateway > Models > `<prefix>_chat` (default `lab_chat`; a bundle resource, `resources/demo/lab_chat.model_service.yml`):
+**Show** Unity Gateway > Models > `<prefix>_chat` (default `lab_chat`; a bundle resource, `resources/lab/lab_chat.model_service.yml`, deployed without identities; `17_genai_setup` adds the grants and the rate limit at run time):
 * **Permissions:** EXECUTE for clinicians and PII readers only.
 * **Rate limits:** 2 requests/min for the clinicians group.
 * **Inference table:** `<prefix>_chat_payload` in the lab schema.
