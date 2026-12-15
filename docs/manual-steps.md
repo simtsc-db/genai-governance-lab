@@ -61,7 +61,7 @@ roles. Example demo outcomes follow from the lab's sandbox configuration. See th
 
 ## M-05 · Rate limits
 * **Where:** Unity Gateway > *your model service* > Rate limits.
-* **Do:** record the configured limit and scope. The sandbox's `<prefix>_chat` sets 2 requests per minute for the clinicians group in `resources/demo/lab_chat.model_service.yml`.
+* **Do:** record the configured limit and scope. The sandbox's `<prefix>_chat` (a bundle resource, `resources/lab/lab_chat.model_service.yml`) gets 2 requests per minute for the clinicians group at run time (`17_genai_setup`; the personas don't exist at deploy time).
 * **Check:** G-03 makes three calls after a reset. With the sandbox grants and limits, the sequence is *allowed, allowed, rate_limited* for clinicians (HTTP 429), all allowed for PII readers and all denied for outsiders. A 429 for another role is recorded separately from the example group limit.
 * [Rate limits](https://docs.databricks.com/aws/en/ai-gateway/rate-limits)
 

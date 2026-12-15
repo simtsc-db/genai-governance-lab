@@ -1,11 +1,12 @@
 """Every destructive or modifying call the lab makes, and the ownership proof it needs.
 
-CALL_SITES is the complete inventory: test_g_every_change_is_guarded scans runner.py, notebook_steps.py, lab_cli.py
-and the three Git-folder notebooks (AST) for every call that deletes, trashes, drops, updates, sets permissions on,
-creates, writes or runs something, and fails if a site is missing from CALL_SITES or if its proof isn't checked in
-that function BEFORE the call. Raw bundle state is never a proof on its own: bundle resources must also be in the
-SEALED inventory (Runner.require_sealed / own_job), identities need this run's proof (require_identity, from a
-receipt, the lab marker or the verified manual fallback), tables their sealed IDs / creation record / marker.
+CALL_SITES is the complete inventory: test_g_every_change_is_guarded scans runner.py, notebook_steps.py, lab_cli.py,
+genie_attach.py and the four Git-folder notebooks RUN, RUN_AUDIT, UNINSTALL and EVIDENCE (AST; see SCANNED) for every
+call that deletes, trashes, drops, updates, sets permissions on, creates, writes or runs something, and fails if a site
+is missing from CALL_SITES or if its proof isn't checked in that function BEFORE the call. Raw bundle state is never a
+proof on its own: bundle resources must also be in the SEALED inventory (Runner.require_sealed / own_job), identities
+need this run's proof (require_identity, from a receipt, the lab marker or the verified manual fallback), tables their
+sealed IDs / creation record / marker.
 Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
 import ast
 import json
