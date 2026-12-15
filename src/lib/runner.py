@@ -1632,6 +1632,12 @@ def same_principal(a, b) -> bool:
     return bool(a) and bool(b) and str(a).strip().casefold() == str(b).strip().casefold()
 
 
+# The platform creates a model service's inference table while it creates the service and stamps the service's
+# create_time only when that finishes (seen live on ai-lab: the table 2.0 s earlier). The ownership proof accepts
+# a table created at most this long before create_time; anything earlier is manual review.
+INFERENCE_PROVISION_SKEW_MS = 60_000
+
+
 def inference_ownership_decision(table: str, sealed_service: str, sealed_schema: str, deployer: str | None,
                                  service: dict | None, info, generation_start=None) -> tuple[str, str]:
     """Pure: ('drop', proof) if the model service's inference table provably belongs to the lab's service although no
@@ -1640,7 +1646,9 @@ def inference_ownership_decision(table: str, sealed_service: str, sealed_schema:
     before the decision. ALL must hold: (a) the live service ID equals the sealed one; (b) the table is exactly the one
     the service's own inference-table configuration names; (c) it is in the sealed lab schema; (d) its owner is the
     deployer (who created the sealed generation record); (e) it was created no earlier than the service (its
-    create_time; only if the service has NO create_time, the generation start; present but unreadable: manual).
+    create_time, less INFERENCE_PROVISION_SKEW_MS: the platform creates the table while it creates the service and
+    stamps create_time when that finishes, seen live 2 s later; only if the service has NO create_time, the generation
+    start, strictly; present but unreadable: manual).
     Names compare per UC rules (no backticks, case-insensitive), owners case-insensitively. Anything missing or
     different: 'manual'; never an exception. The drop itself rechecks the table (inference_drop_recheck)."""
     svc = service or {}
@@ -1662,15 +1670,19 @@ def inference_ownership_decision(table: str, sealed_service: str, sealed_schema:
         return "manual", f"its owner {owner or '(unknown)'} is not the deployer {deployer or '(not recorded)'}"
     created = epoch_ms(getattr(info, "created_at", None))
     raw = svc.get("create_time")
+    skew = 0
     if raw is None or raw == "":                  # missing only: the generation start instead (said in the proof)
         basis, since = "the generation start (the service exposes no create_time)", epoch_ms(generation_start)
     else:
         basis, since = "the model service's create_time", epoch_ms(raw)
+        skew = INFERENCE_PROVISION_SKEW_MS        # the table is created during the service's creation, before it
+        if since is not None:
+            basis += f" less {skew // 1000} s (the table is created while the service is)"
     if created is None or since is None:
         return "manual", (f"creation time unreadable (table {getattr(info, 'created_at', None)}, {basis} "
                           f"{raw if raw not in (None, '') else generation_start})")
-    if created < since:
-        return "manual", f"the table was created ({created}) before {basis} ({since})"
+    if created < since - skew:
+        return "manual", f"the table was created ({created}) before {basis} ({since - skew})"
     return "drop", (f"ownership: named by the sealed service {live_id}'s own inference-table configuration, in the "
                     f"sealed schema, owned by the deployer {deployer}, created no earlier than {basis}")
 
