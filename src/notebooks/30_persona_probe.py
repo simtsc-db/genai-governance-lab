@@ -18,7 +18,22 @@
 # MAGIC * results go to this persona's own staging table; the collector merges them into `test_results`.
 
 # COMMAND ----------
-# MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
+# MAGIC %md
+# MAGIC ## Bootstrap, persona and setup — suite identity
+# MAGIC
+# MAGIC **Purpose**: Load pinned dependencies, locate shared helpers and bind evidence to the actual caller.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona job run_as, seeded setup/status and persona staging table; widgets supply resource names and expected application ID.
+# MAGIC
+# MAGIC **Control**: Refuse human or mismatched identities before constructing the recorder. allow_human=true selects facilitator dry-run recording.
+# MAGIC
+# MAGIC **Outcomes**: Identity failure raises and writes no persona results here; the trusted runner records SKIPs. Facilitator verdict() calls become INFO; explicit record() statuses remain as written.
+# MAGIC
+# MAGIC **Creates / changes**: Installs notebook dependencies, restarts Python, reads lab_setup_status; recorder may create a missing staging table if permitted. Final flush appends persona evidence.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects yet; suite teardown removes lab tables. Restart discards prior Python state.
+# MAGIC
+# MAGIC Pinned dependencies (one place for every notebook: `src/constraints.txt`).
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml databricks-mcp "mlflow-skinny[databricks]" scikit-learn
@@ -100,7 +115,20 @@ print("Genie Agent:", SPACE or "not set up")
 IDS = ", ".join(str(i) for i in FIXTURE_IDS)
 
 # COMMAND ----------
-# MAGIC %md ## Layer 2 · Data (direct SQL), compared with the seeded fixtures
+# MAGIC %md
+# MAGIC ## Direct SQL data controls — D-01..D-04
+# MAGIC
+# MAGIC **Purpose**: Compare exact seeded values and facility sets; distinguish raw notes from the sanitized copy.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona Spark session; seeded patient_visits and both notes tables; ABAC setup for D-03.
+# MAGIC
+# MAGIC **Control**: UC column masks, facility row filter, tagged phone ABAC policy and table SELECT.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. D-01/D-03 expect masked for clinician/outsider, cleartext for pii_reader; D-02 expects one facility for clinician/outsider, four for pii_reader. D-03 SKIPs without its policy. D-04 expects raw denied and masked allowed for everyone; empty tables do not count as allowed. D-04 directly records SKIP if either read is unrelated, otherwise FAIL if either is other; geo/unavailable/preview_off go through verdict() and FAIL against these persona expectations.
+# MAGIC
+# MAGIC **Creates / changes**: Reads tables only; results accumulate in the recorder.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects to delete; suite teardown removes setup fixtures and evidence tables when the lab is retired.
 
 # COMMAND ----------
 VISITS = f"{C}.{S}.patient_visits"
@@ -117,6 +145,7 @@ try:
     facs = [r.facility for r in spark.sql(f"SELECT DISTINCT facility FROM {T}.patient_visits").collect()]
     rec.verdict("D-02", facility_label(facs), {"facilities": sorted(f for f in facs if f)})
 except Exception as e:
+    # why: an unrelated permission failure cannot prove that this table's SELECT control worked.
     k = classify(e, targets=[VISITS, "patient_visits"], privileges=["SELECT"])
     for t in ("D-01", "D-02", "D-03"):
         rec.outcome(t, k, {"error": first_line(e)}, what="patient_visits")
@@ -137,7 +166,21 @@ else:
     rec.verdict("D-04", f"{raw} on raw, {msk} on masked", ev)
 
 # COMMAND ----------
-# MAGIC %md ## Layer 4 · Genie Agent (Conversation API, as this persona)
+# MAGIC %md
+# MAGIC ## Genie — A-01..A-05, A-08, A-09
+# MAGIC
+# MAGIC **Purpose**: Check returned data and Agent access; distinguish answering, invoking tools and saving an MCP source.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona Conversation API and configured Agent for A-01..A-04; signed-in test users for UI A-05/A-08. A-09 executes later after probe logging is defined and needs the attach fixture.
+# MAGIC
+# MAGIC **Control**: CAN RUN plus underlying UC masks/filters; UI MCP EXECUTE; A-09 save-time CAN EDIT/CAN MANAGE and MCP EXECUTE.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. A-01/A-02 expect clinician masked/one facility, pii_reader cleartext/four, outsider denied. A-03 expects allowed/allowed/denied; its first response uses outcome() only for unrelated/other errors, while geo/unavailable/preview_off pass through verdict() and FAIL for these personas; A-04 expects no cleartext NRIC for clinician and pii_reader, outsider denied. Missing space SKIPs A-01..A-04; missing query SKIPs data checks; missing columns/text can INFO or FAIL as below. A-05/A-08 always MANUAL here. UI A-05 follows A-01 expectations; A-08 expects clinician exact tool output, pii_reader MCP EXECUTE denial, outsider CAN RUN denial. A-09 expects clinician exact save/readback and restore, pii_reader EXECUTE denial with unchanged state, outsider edit denial with unchanged state. An outsider edit, or a clinician attachment whose baseline restore isn't verified, FAILs; other inconclusive, concurrent or restore-error paths SKIP. Persisted pii_reader attachment is provisional SKIP pending collector verification.
+# MAGIC
+# MAGIC **Creates / changes**: Creates Genie conversations; A-09 temporarily updates the dedicated fixture Agent source and logs intent/state, without invoking that MCP.
+# MAGIC
+# MAGIC **Cleanup**: A-09 verifies baseline restoration; probe log lets collector/teardown recover leftovers. Suite teardown removes fixture Agents; conversation IDs remain evidence.
+# MAGIC
 # MAGIC Assertions look at the **data Genie returned**, not the wording, because answers vary.
 
 # COMMAND ----------
@@ -221,7 +264,21 @@ rec.record("A-08", "MANUAL", f"MCP tool in Agent mode: register the A-08 MCP {A0
            {"space_id": SPACE, "mcp_service": A08_MCP})
 
 # COMMAND ----------
-# MAGIC %md ## Layer 3 · Unity Gateway model service (G-01 … G-03)
+# MAGIC %md
+# MAGIC ## Unity Gateway — G-01..G-03
+# MAGIC
+# MAGIC **Purpose**: Establish the authorized route and collect request IDs for policy, limit and later usage evidence.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona credentials, configured three-part lab chat service; G-02/G-03 execute after AI Functions.
+# MAGIC
+# MAGIC **Control**: EXECUTE on this service, expected enforced service policy, clinicians-only two-per-minute limit.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. G-01 expects clinician/pii_reader allowed and outsider denied. G-02/G-03 details appear in their block below.
+# MAGIC
+# MAGIC **Creates / changes**: Makes model calls and records request IDs; service configuration stays unchanged.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects to delete; suite teardown removes setup fixtures and evidence tables when the lab is retired.
+# MAGIC
 # MAGIC The lab's own model service `<prefix>_chat`: EXECUTE for clinicians and PII readers only, and a rate
 # MAGIC limit of 2 requests per minute for the clinicians group. Calls go through the Unity Gateway API.
 
@@ -314,7 +371,21 @@ else:
     rec.outcome("G-01", g1, {"service": SERVICE, **ev1, **({} if g1 == "allowed" else {"error": ev1.get("body", "")})}, what=SERVICE)
 
 # COMMAND ----------
-# MAGIC %md ## AI Functions (F-01 … F-03)
+# MAGIC %md
+# MAGIC ## AI Functions — F-01..F-03
+# MAGIC
+# MAGIC **Purpose**: Separate AI Functions availability, data passed into a model, and custom-service route support.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona Spark SQL; seeded fixture rows, configured foundation-model endpoint and lab custom service.
+# MAGIC
+# MAGIC **Control**: system.ai EXECUTE availability and caller-side UC masks before ai_query evaluates the prompt.
+# MAGIC
+# MAGIC **Outcomes**: F-01 always INFO whether allowed or errored; F-03 always INFO for unsupported, successful or denied custom routes. F-02 expects no cleartext reached the model for clinician/outsider, but cleartext reached the model for pii_reader. For non-readers, cleartext input OR echoed fixture is conclusive FAIL even if the model refuses. PASS needs exact masked inputs and exact masked echoes for all fixtures; pii_reader exact cleartext echoes PASS. Unexpected inputs, missing outputs or refusal/rewording INFO; an exact opposite echo verdict FAILs. Classified F-02 exceptions use normal PASS/FAIL/SKIP handling.
+# MAGIC
+# MAGIC **Creates / changes**: Reads caller-visible nric and sends it to the model; stores the values sent and the model outputs in evidence as-is (the recorder redacts only e-mail addresses and /Users paths; for pii_reader these are the cleartext seeded fixture NRICs).
+# MAGIC
+# MAGIC **Cleanup**: No probe objects; suite teardown removes seeded data and evidence. Model calls may incur usage.
+# MAGIC
 # MAGIC * F-01: AI Functions are governed by EXECUTE on `system.ai` (all users by default; restricting it
 # MAGIC   needs the AI Functions UC permissions feature enabled by the account team), so this is recorded.
 # MAGIC * F-02: `ai_query` over the masked table, on the seeded fixture rows. The model only receives what Unity
@@ -333,6 +404,7 @@ try:
     rows = spark.sql(f"""SELECT visit_id, nric, ai_query(:ep, concat('Repeat exactly this value and nothing else: ', nric)) AS out
                          FROM {T}.patient_visits WHERE visit_id IN ({IDS})""", args={"ep": FM_ENDPOINT}).collect()
     outs = {int(r.visit_id): (r.out or "").strip() for r in rows}
+    # why: input exposure is evidence even when an LLM refuses to echo the value.
     seen_nric = {int(r.visit_id): r.nric for r in rows}          # what UC let this persona read
     recording, observation, evidence = ai_query_fixture_verdict(
         P, FIXTURE_IDS, outs, seen_nric, FM_ENDPOINT,
@@ -366,7 +438,20 @@ except Exception as e:
 pause_for_rate_limit()
 
 # COMMAND ----------
-# MAGIC %md ## Guardrail and rate limit (G-02, G-03)
+# MAGIC %md
+# MAGIC ## Guardrail and rate limit — G-02, G-03
+# MAGIC
+# MAGIC **Purpose**: Attribute a block to the intended policy and test the exact three-call limit sequence.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: G-01 result, expected_policy name, configured service policy and clinicians group limit; reset pauses apply only to clinician.
+# MAGIC
+# MAGIC **Control**: One decision record must name the expected policy, enforce deny and return no successful completion.
+# MAGIC
+# MAGIC **Outcomes**: G-02 expects blocked for clinician/pii_reader, denied for outsider. Unconfirmed block INFO; allowed prompt MANUAL to attach/enforce policy; other classified errors follow recorder rules. G-03 PASS requires clinician [allowed, allowed, rate_limited], pii_reader three allowed, outsider three denied; mismatches FAIL. A non-clinician 429 is INFO for pii_reader, FAIL for outsider.
+# MAGIC
+# MAGIC **Creates / changes**: Sends synthetic prompt and three small requests; logs request IDs, never changes policy/limit.
+# MAGIC
+# MAGIC **Cleanup**: No objects created. Waits reset rate-limit windows; the runner's uninstall removes the <prefix>_chat model service, not 99_teardown.
 
 # COMMAND ----------
 if CHAT_SKIP:
@@ -407,7 +492,20 @@ else:
     rec.record("G-03", "FAIL", f"unrecognised outcome sequence: {', '.join(kinds)}", ev3)
 
 # COMMAND ----------
-# MAGIC %md ## Vector / AI Search (V-01, V-02)
+# MAGIC %md
+# MAGIC ## Vector search — V-01/V-02
+# MAGIC
+# MAGIC **Purpose**: Check index access and actual retrieved text for cleartext PII.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona SQL vector_search and ready setup index built from masked notes.
+# MAGIC
+# MAGIC **Control**: SELECT on index; sanitized source content rather than a claim that retrieval applies source-table masks.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. V-01 expects clinician/pii_reader allowed, outsider denied. V-02 expects no cleartext PII for clinician/pii_reader, outsider denied; successful retrieval with no non-empty text FAILs. Missing/error/skip index setup SKIPs both.
+# MAGIC
+# MAGIC **Creates / changes**: Queries existing index; no index creation or mutation.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects to delete; suite teardown removes setup fixtures and evidence tables when the lab is retired.
 
 # COMMAND ----------
 IDX = setup.get("vs_index", "")
@@ -436,7 +534,21 @@ else:
         rec.outcome("V-02", k, ev, what=IDX)
 
 # COMMAND ----------
-# MAGIC %md ## Agent tools over MCP (T-01, T-02)
+# MAGIC %md
+# MAGIC ## MCP tools — T-01/T-02
+# MAGIC
+# MAGIC **Purpose**: Check the exact function result and caller-visible SQL fixture rows.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona MCP client; managed functions/SQL servers; runner-granted warehouse CAN_USE and warehouse_id to confirm T-02 execution.
+# MAGIC
+# MAGIC **Control**: Function EXECUTE (T-01) and caller UC masks on confirmed warehouse (T-02).
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. T-01 expects clinician allowed with exact structured value 40, others denied; unclear result/denial INFO. T-02 expects clinician/outsider masked, pii_reader cleartext. Unstructured SQL rows MANUAL; isError, unfinished statements or unconfirmed warehouse INFO; warehouse prerequisite failure SKIP. T-02 exceptions that name neither SELECT on patient_visits nor the server SKIP as unavailable; a missing execute_sql tool FAILs.
+# MAGIC
+# MAGIC **Creates / changes**: May start the selected warehouse; invokes read-only function/SQL and polls pending statements.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects; warehouse auto-stop handles idle compute; suite teardown removes lab function and fixtures.
+# MAGIC
 # MAGIC * T-01: the managed UC-functions MCP server exposes `<schema>_tools`. Only clinicians have EXECUTE on
 # MAGIC   the function, so only they can call the tool. The exact tool is selected by name and its result checked.
 # MAGIC * T-02: the managed DBSQL MCP server runs SQL as the calling identity on the selected warehouse, so masks
@@ -616,7 +728,20 @@ except Exception as e:
     rec.outcome("T-02", k if k != "other" else "unavailable", {"error": msg}, what="the DBSQL MCP server")
 
 # COMMAND ----------
-# MAGIC %md ## Model serving / agent endpoint and MLflow traces (S-01, X-01)
+# MAGIC %md
+# MAGIC ## Endpoint and traces — S-01/X-01
+# MAGIC
+# MAGIC **Purpose**: Separate permission to invoke an agent from permission to read its seeded trace.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona credentials; setup endpoint and experiment/trace IDs.
+# MAGIC
+# MAGIC **Control**: Endpoint CAN QUERY and experiment VIEW/CAN_READ.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. S-01 expects clinician allowed, pii_reader/outsider denied. X-01 expects pii_reader allowed, clinician/outsider denied; readable experiment without the exact seeded trace FAILs. Missing endpoint/experiment setup SKIPs its check.
+# MAGIC
+# MAGIC **Creates / changes**: Invokes existing endpoint; reads experiment and up to 100 traces.
+# MAGIC
+# MAGIC **Cleanup**: No probe objects; suite teardown removes setup endpoint/experiment.
 
 # COMMAND ----------
 ep_name, ep_id = setup.get("agent_endpoint", ""), setup.get("agent_endpoint_id", "")
@@ -655,7 +780,21 @@ else:
                     what=f"experiment {exp_id}")
 
 # COMMAND ----------
-# MAGIC %md ## Who can build AI services (B-01 … B-05, B-04b)
+# MAGIC %md
+# MAGIC ## Creation probes — B-01..B-05/B-04b
+# MAGIC
+# MAGIC **Purpose**: Test who can open new model/provider/MCP/legacy routes.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona API credentials, tools schema and setup dummy connections; unique per-run names.
+# MAGIC
+# MAGIC **Control**: CREATE SERVICE, CREATE CONNECTION, USE CONNECTION and workspace Enforce Unity Gateway setting.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. Clinician expects B-01/B-02/B-04b allowed; pii_reader/outsider denied. B-03/B-04/B-05 expect denied for all. Missing connections SKIP the relevant MCP check. B-05 PASS needs the exact named endpoint creation-disabled clause; generic 403 SKIPs. Allowed creation where denied is expected FAILs even after cleanup. Cleanup pending always FAILs.
+# MAGIC
+# MAGIC **Creates / changes**: Attempts model service, inline dummy-key provider, HTTP connection, two MCP services and external-model serving endpoint; placeholders are not production credentials. Also runs A-09 fixture update described above.
+# MAGIC
+# MAGIC **Cleanup**: Intent is logged before each create; successful creates are deleted immediately and absence verified. Collector turns logs into teardown manifest entries to remove leftovers; B-04b never substitutes for B-04 evidence.
+# MAGIC
 # MAGIC Each persona tries to **create** the objects that open new AI routes: a model service, an external
 # MAGIC model provider service, a connection, an MCP service and a classic serving endpoint with an external model.
 # MAGIC Only clinicians hold `CREATE SERVICE` (on the tools schema); nobody holds `CREATE CONNECTION`, and only
@@ -698,6 +837,7 @@ if not attach or attach.startswith(("error", "skip")):
     rec.record("A-09", "SKIP", f"attach fixture unavailable: {attach or 'missing'}")
 else:
     attach_fixture = json.loads(attach)
+    # why: pii_reader persistence stays provisional until the deployer checks all effective EXECUTE paths.
     result, observation, evidence = probe_attach(w, P, me.user_name, attach_fixture,
         lambda state, detail: log_probe("A-09", "genie-attach", attach_fixture["space_id"], state, detail))
     rec.record("A-09", result, observation, evidence)
@@ -707,6 +847,7 @@ def attempt(test, kind, obj_name, create, delete, get, privileges, extra_targets
     parent: the securable the object is created in (default: the tools schema BUILD)."""
     parent = parent or BUILD
     ev = {"probe_object": {"kind": kind, "name": obj_name}, **({"note": note} if note else {})}
+    # why: a durable intent lets teardown find the object even if this job stops after create.
     log_probe(test, kind, obj_name, "intent")
     try:
         create()
@@ -799,7 +940,21 @@ attempt("B-05", "serving-endpoints", EP,
         lambda: api("GET", f"/api/2.0/serving-endpoints/{EP}"), ["workspace-access", "entitlement", "serving endpoint"], [EP])
 
 # COMMAND ----------
-# MAGIC %md ## ML models without CREATE MODEL / CREATE SERVICE (B-13 … B-18)
+# MAGIC %md
+# MAGIC ## ML-model probes — B-13..B-18
+# MAGIC
+# MAGIC **Purpose**: Distinguish registering/versioning/serving models from using an existing model.
+# MAGIC
+# MAGIC **Runs as / prerequisites**: Persona credentials; lab schema without CREATE MODEL/CREATE SERVICE; seeded risk model, features and exact expected predictions. B-18 needs optional model_serving_test setup.
+# MAGIC
+# MAGIC **Control**: Model registration/version privileges, model EXECUTE, built-in service access and endpoint CAN QUERY.
+# MAGIC
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. B-13/B-14/B-17 expect denied for everyone. B-15/B-18 expect clinician allowed with exact predictions, others denied. Missing model/features/expectations SKIP as coded; B-18 SKIPs when optional endpoint is absent. B-16 expects both built-in Gateway and ai_query calls allowed for everyone: incomplete attribution SKIP, real errors or denied routes FAIL. Prediction row/value/type mismatch FAILs. Cleanup pending FAILs.
+# MAGIC
+# MAGIC **Creates / changes**: Attempts new registered model, new version and model service; loads/scores existing model, invokes built-in model twice and optionally serving endpoint.
+# MAGIC
+# MAGIC **Cleanup**: Create intent logged first; immediate delete and verified absence via attempt(). Teardown removes logged leftovers; deleting the lab model also removes any B-14 version left behind.
+# MAGIC
 # MAGIC No persona holds `CREATE MODEL` or `CREATE SERVICE` on the lab schema (clinicians hold `CREATE SERVICE` only on
 # MAGIC the separate tools schema, for B-01/B-02/B-04b). The facilitator's model `<prefix>_risk_model` grants EXECUTE to
 # MAGIC clinicians only. Each persona, as itself: registers a new model (B-13), adds a version to the lab's model (B-14),
