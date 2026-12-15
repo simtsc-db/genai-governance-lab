@@ -4,15 +4,16 @@ catalog, prefix, warehouse or confirm setting (the one exception: a `target` wid
 Run all runs only what the preflight cell showed, and the uninstall cell removes nothing unless the UNINSTALL notebook's
 `confirm` widget (default false) is true.
 Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
+import ast
 import json
 import os
-import re
 import sys
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import notebook_steps as S  # noqa: E402
 import runner as R  # noqa: E402
+import testsupport_ast as SA  # noqa: E402 - formatting-proof AST matching
 from testsupport_fakes import ROOT, NotFound, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
 from testsupport_notebooks import USER, World, _detect, _job, _state, _stops  # noqa: E402 - notebook fakes
 
@@ -176,6 +177,19 @@ def _cells(nb: str) -> list:
 
 
 CONFIRM_CELL = 'dbutils.widgets.dropdown("confirm", "false", ["false", "true"], "confirm: true = remove what the plan cell shows")'
+UNINSTALL_CELL = 'UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutils), dbutils=dbutils)'
+
+
+def _same_code(cell_or_stmt, source: str) -> bool:
+    """The parsed code (a cell's text or one statement) is exactly `source`: same calls, arguments, assignments and
+    statements in the same order, however it is formatted or commented (ast.dump ignores positions)."""
+    got = ast.parse(cell_or_stmt).body if isinstance(cell_or_stmt, str) else [cell_or_stmt]
+    return [ast.dump(n) for n in got] == [ast.dump(n) for n in ast.parse(source).body]
+
+
+def _cell_code(cell: str) -> str:
+    """A cell's canonical code text (testsupport_ast.code_text): no comments, no formatting."""
+    return SA.code_text(ast.parse(cell))
 
 
 def test_nb_notebooks_have_no_action_or_target_widget_and_only_uninstall_has_confirm():
@@ -188,12 +202,18 @@ def test_nb_notebooks_have_no_action_or_target_widget_and_only_uninstall_has_con
             assert "widgets." not in text, nb                  # RUN and EVIDENCE: no widget of their own
     # UNINSTALL: exactly one widget call, in its first code cell: the confirm dropdown, default false
     text = open(os.path.join(REPO, "UNINSTALL.py")).read()
-    assert text.count("dbutils.widgets.") == 1 and _cells("UNINSTALL.py")[0].splitlines()[-1] == CONFIRM_CELL
+    widget_calls = [n for n in ast.walk(ast.parse(text)) if isinstance(n, ast.Call) and
+                    ast.unparse(n.func).startswith("dbutils.widgets.")]
+    assert len(widget_calls) == 1 and text.count("dbutils.widgets.") == 1
+    first = ast.parse(_cells("UNINSTALL.py")[0]).body
+    assert len(first) == 1 and _same_code(first[-1], CONFIRM_CELL)   # the first code cell: exactly the confirm widget
     assert (S.CONFIRM_WIDGET, S.CONFIRM_CHOICES, S.CONFIRM_LABEL) == (
         "confirm", ("false", "true"), "confirm: true = remove what the plan cell shows")      # the same widget
     assert S.CONFIRM_CHOICES[0] == "false"                     # the default
     src = open(os.path.join(REPO, "src", "lib", "notebook_steps.py")).read()
-    made = re.findall(r"dbutils\.widgets\.(text|dropdown)\(\s*([A-Z_]+|k)", src)
+    made = [(n.func.attr, n.args[0].id) for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call) and
+            isinstance(n.func, ast.Attribute) and ast.unparse(n.func.value) == "dbutils.widgets" and
+            n.func.attr in ("text", "dropdown") and n.args and isinstance(n.args[0], ast.Name)]
     assert sorted(made) == [("dropdown", "CONFIRM_WIDGET"), ("dropdown", "TARGET_WIDGET"), ("text", "ACCOUNT_WIDGET"),
                             ("text", "k")], made
     assert S.MANUAL_WIDGETS == ("manual_app_ids", "manual_groups") and S.TARGET_WIDGET == "target"
@@ -203,11 +223,16 @@ def test_nb_notebooks_have_no_action_or_target_widget_and_only_uninstall_has_con
                               "steps.confirmed(dbutils)", "steps.confirm_widget(dbutils)", "exit"],
              "EVIDENCE.py": ["steps.detect(", "steps.evidence_check(", "steps.evidence(", "exit"]}
     for nb, want in order.items():
-        cells = _cells(nb)
-        pos = [next(i for i, c in enumerate(cells) if w in c) for w in want]
+        cells = [_cell_code(c) for c in _cells(nb)]
+        pos = [next(i for i, c in enumerate(cells) if SA.has(c, w)) for w in want]
         assert pos == sorted(pos), (nb, pos)
-    cell = next(c for c in _cells("UNINSTALL.py") if "steps.uninstall(" in c)
-    assert cell == 'UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutils), dbutils=dbutils)'
+    # the uninstall cell: exactly the one assignment of steps.uninstall(...), its arguments, right after the plan cell
+    cells = _cells("UNINSTALL.py")
+    at = [i for i, c in enumerate(cells) if SA.has(_cell_code(c), "steps.uninstall(")]
+    assert len(at) == 1 and _same_code(cells[at[0]], UNINSTALL_CELL), cells[at[0]] if at else at
+    plan = next(i for i, c in enumerate(cells) if SA.has(_cell_code(c), "steps.uninstall_plan("))
+    widget = next(i for i, c in enumerate(cells) if SA.has(_cell_code(c), "steps.confirm_widget(dbutils)"))
+    assert plan + 1 == at[0] and at[0] + 1 == widget                 # plan, uninstall, confirm widget: in that order
     assert "uninstall" not in " ".join(_cells("RUN.py")) and "evidence" not in " ".join(_cells("RUN.py"))
 
 
@@ -569,9 +594,12 @@ def _raises_any(fn):
 
 def test_nb_shell_records_and_binds_the_install_root():
     import lab_cli as CLI
-    src = open(os.path.join(REPO, "src", "lib", "lab_cli.py")).read()
-    assert 's["root"] = bundle_root(me.user_name, target)' in src
-    assert src.count("bound_root=") == 3 and 'bound_root=s.get("root") or None' in src
+    tree = ast.parse(open(os.path.join(REPO, "src", "lib", "lab_cli.py")).read())
+    assert SA.norm_token('s["root"] = bundle_root(me.user_name, target)') in [
+        SA.code_text(n) for n in ast.walk(tree) if isinstance(n, ast.Assign)]
+    bound = [SA.code_text(k.value) for n in ast.walk(tree) if isinstance(n, ast.Call) for k in n.keywords
+             if k.arg == "bound_root"]
+    assert len(bound) == 3 and SA.norm_token('s.get("root") or None') in bound
     args = CLI.parse_args(["run"])
     assert CLI.merged_settings(args, {"catalog": "c", "root": "/Workspace/Users/u/.bundle/x/lab"})["root"] == \
         "/Workspace/Users/u/.bundle/x/lab"
@@ -668,12 +696,18 @@ def test_nb_own_jobs_still_work():
     assert jobs.writes[2] == ("delete", (), {"job_id": int(persona)}) and seen["n"] == 1
 
 
+def _job_api_calls(tree) -> list:
+    """Calls of <x>.jobs.update / reset / run_now / delete / submit / set_permissions / update_permissions."""
+    ops = ("update", "reset", "run_now", "delete", "submit", "set_permissions", "update_permissions")
+    return [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and
+            n.func.attr in ops and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "jobs"]
+
+
 def test_nb_every_job_write_goes_through_own_job():
     """Grep-style: every jobs.update / reset / run_now / delete / submit call in the runner is inside job_write, and
     every job_write call site and job permission change is preceded by the root proof."""
-    import ast
-    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
-    tree = ast.parse(src)
+    src = SA.Source.file(os.path.join(REPO, "src", "lib", "runner.py"))
+    tree = src.tree
     owner = {}
     for fn in ast.walk(tree):
         if isinstance(fn, ast.FunctionDef):
@@ -689,18 +723,18 @@ def test_nb_every_job_write_goes_through_own_job():
             if f.attr in ("set", "update") and isinstance(base, ast.Attribute) and base.attr == "permissions":
                 perm_calls.append((node.lineno, owner.get(id(node))))
     assert writes == [], f"direct job writes outside job_write: {writes}"
-    assert "return getattr(self.w.jobs, op)(job_id=int(job_id), **kw)" in src
-    body = src.split("    def job_write(", 1)[1].split("\n    def ", 1)[0]
-    assert body.index("self.own_job(job_id)") < body.index("getattr(self.w.jobs, op)")
-    assert not re.search(r"\.jobs\.(update|reset|run_now|delete|submit|set_permissions|update_permissions)\(", src)
+    job_write = src.function("job_write")
+    ret = [n for n in ast.walk(job_write) if isinstance(n, ast.Return) and
+           src.own_text(n) == SA.norm_token("return getattr(self.w.jobs, op)(job_id=int(job_id), **kw)")]
+    assert len(ret) == 1 and src.proof_distance(ret[0].value, "self.own_job(job_id)") is not None
+    assert not _job_api_calls(tree)
     # job ACLs: none are changed today; the ACL helpers prove a 'jobs' object before any change
     for fn in ("grant_source_read", "_remove_acl_entry"):
-        body = src.split(f"    def {fn}(", 1)[1].split("\n    def ", 1)[0]
-        assert 'if otype == "jobs":\n            self.own_job(oid)' in body, fn
+        assert [n for n in ast.walk(src.function(fn)) if isinstance(n, ast.If) and
+                src.own_text(n) == SA.norm_token('if otype == "jobs":') and
+                src.own_text(n.body[0]) == SA.norm_token("self.own_job(oid)")], fn
     assert {f for _, f in perm_calls} <= {"grant_warehouse_use", "grant_source_read", "_remove_acl_entry"}, perm_calls
     assert R.JOB_WRITES == ("update", "reset", "run_now", "delete", "submit")
     for other in ("lab_cli.py", "notebook_steps.py", "checks.py"):     # no other module writes to a job at all
-        text = open(os.path.join(REPO, "src", "lib", other)).read()
-        assert not re.search(r"\.jobs\.(update|reset|run_now|delete|submit|set_permissions|update_permissions)\(",
-                             text), other
+        assert not _job_api_calls(ast.parse(open(os.path.join(REPO, "src", "lib", other)).read())), other
     assert issubclass(R.ForeignJob, R.Stop)

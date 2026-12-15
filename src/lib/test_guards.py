@@ -3,10 +3,12 @@
 CALL_SITES is the complete inventory: test_g_every_change_is_guarded scans runner.py, notebook_steps.py, lab_cli.py,
 genie_attach.py and the four Git-folder notebooks RUN, RUN_AUDIT, UNINSTALL and EVIDENCE (AST; see SCANNED) for every
 call that deletes, trashes, drops, updates, sets permissions on, creates, writes or runs something, and fails if a site
-is missing from CALL_SITES or if its proof isn't checked in that function BEFORE the call. Raw bundle state is never a
-proof on its own: bundle resources must also be in the SEALED inventory (Runner.require_sealed / own_job), identities
-need this run's proof (require_identity, from a receipt, the lab marker or the verified manual fallback), tables their
-sealed IDs / creation record / marker.
+is missing from CALL_SITES or if its proof isn't checked in that function BEFORE the call. NOTEBOOK_SITES and
+MODEL_SITES do the same for the job notebooks. All matching is on the AST (testsupport_ast.py: canonical code text and
+the proof rule, its docstring), so reformatting never changes a result; the test_g_guard_* tests pin that down.
+Raw bundle state is never a proof on its own: bundle resources must also be in the SEALED inventory
+(Runner.require_sealed / own_job), identities need this run's proof (require_identity, from a receipt, the lab marker
+or the verified manual fallback), tables their sealed IDs / creation record / marker.
 Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
 import ast
 import json
@@ -17,6 +19,7 @@ from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner as R  # noqa: E402
+import testsupport_ast as SA  # noqa: E402 - formatting-proof AST matching and the proof rule
 from testsupport_fakes import ROOT, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -142,21 +145,24 @@ WRITE_ATTRS = {"delete", "trash", "create", "patch", "update", "set", "put", "ru
                "mkdirs", "create_space", "trash_space", "update_rule_set", "drop", "insert", "cancel_run", "import_", "update_permissions",
                "set_permissions", "start", "stop", "edit", "update_rule_set", "rmtree", "remove", "unlink",
                "add_columns", "insert_many"}
+# receivers by name (the runner's own helpers and the local file modules); WorkspaceClient / AccountClient receivers
+# are also found by assignment and annotation (testsupport_ast.Source.client_names)
 RECV = re.compile(r"^(self\.)?(r\.)?(w|tables|acp|shutil|os)(\.|$)")
 SQL_W = re.compile(r"^\s*(DROP|CREATE|INSERT|UPDATE|DELETE|MERGE|GRANT|REVOKE|ALTER|TRUNCATE)\b", re.I)
+_lit = SA.literal
 
 
-def _lit(n):
-    if isinstance(n, ast.Constant) and isinstance(n.value, str):
-        return n.value
-    if isinstance(n, ast.JoinedStr):
-        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in n.values)
-    return None
+def _source(path_or_src):
+    if isinstance(path_or_src, SA.Source):
+        return path_or_src
+    return SA.Source.file(path_or_src if os.path.isabs(path_or_src) else os.path.join(REPO, path_or_src))
 
 
-def scan(path: str) -> list:
-    """[(line, Class.method (outermost method), call)] of every destructive / modifying call in a file."""
-    tree = ast.parse(open(os.path.join(REPO, path)).read())
+def scan_nodes(path_or_src) -> list:
+    """[(line, Class.method (outermost method), call, Call node)] of every destructive / modifying call in a file."""
+    src = _source(path_or_src)
+    clients = src.client_names()
+    aliases = {"api"} | src.do_aliases(clients)
     out = []
 
     def visit(node, stack):
@@ -164,40 +170,50 @@ def scan(path: str) -> list:
             st = stack + [ch.name] if isinstance(ch, (ast.FunctionDef, ast.ClassDef)) else stack
             if isinstance(ch, ast.Call):
                 f, kind = ch.func, None
+                method = SA.rest_method(ch, aliases)
                 if isinstance(f, ast.Attribute):
                     recv = ast.unparse(f.value)
-                    if f.attr in WRITE_ATTRS and RECV.search(recv):
+                    if f.attr in WRITE_ATTRS and (RECV.search(recv) or SA.is_client_recv(recv, clients)):
                         kind = f"{recv}.{f.attr}"
-                    elif f.attr in ("api", "do") and ch.args and _lit(ch.args[0]) in ("POST", "PUT", "PATCH", "DELETE"):
-                        kind = f"{recv}.{f.attr}({_lit(ch.args[0])})"
+                    elif method in SA.MUTATING_HTTP:
+                        kind = f"{recv}.{f.attr}({method})"
                     elif f.attr in ("run", "sql") and ch.args and _lit(ch.args[0]) and SQL_W.match(_lit(ch.args[0])):
                         kind = f"{recv}.{f.attr}({SQL_W.match(_lit(ch.args[0])).group(1).upper()})"
+                elif isinstance(f, ast.Name) and method in SA.MUTATING_HTTP:
+                    kind = f"{f.id}({method})"
                 elif isinstance(f, ast.Call) and isinstance(f.func, ast.Name) and f.func.id == "getattr" and \
                         f.args and ast.unparse(f.args[0]).endswith(".jobs"):
                     kind = f"getattr({ast.unparse(f.args[0])}, op)"
                 if kind:
                     cls = next((s for s in st if s[0].isupper()), "")
                     meth = next((s for s in st if not s[0].isupper()), "<module>")
-                    out.append((ch.lineno, f"{cls}.{meth}" if cls else meth, kind))
+                    out.append((ch.lineno, f"{cls}.{meth}" if cls else meth, kind, ch))
             visit(ch, st)
-    visit(tree, [])
+    visit(src.tree, [])
     return out
 
 
-def _function_source(path: str, qual: str) -> tuple:
-    """(first line, source lines) of Class.method in path."""
+def scan(path: str) -> list:
+    """[(line, Class.method (outermost method), call)] of every destructive / modifying call in a file."""
+    return [s[:3] for s in scan_nodes(path)]
+
+
+def _function_node(path_or_src, qual: str):
+    """The FunctionDef of Class.method (or a top-level function) in a file: top level first, never a nested name."""
     cls, meth = qual.split(".") if "." in qual else ("", qual)
-    tree = ast.parse(open(os.path.join(REPO, path)).read())
-    for node in tree.body:
+    for node in _source(path_or_src).tree.body:
         if not cls and isinstance(node, ast.FunctionDef) and node.name == meth:
-            lines = open(os.path.join(REPO, path)).read().splitlines()
-            return node.lineno, lines[node.lineno - 1:node.end_lineno]
+            return node
         if isinstance(node, ast.ClassDef) and node.name == cls:
             for f in node.body:
                 if isinstance(f, ast.FunctionDef) and f.name == meth:
-                    lines = open(os.path.join(REPO, path)).read().splitlines()
-                    return f.lineno, lines[f.lineno - 1:f.end_lineno]
-    raise AssertionError(f"{qual} not found in {path}")
+                    return f
+    raise AssertionError(f"{qual} not found in {path_or_src}")
+
+
+def _calls(node, text=None) -> list:
+    """The calls under node, optionally only those whose canonical text has `text`."""
+    return [c for c in ast.walk(node) if isinstance(c, ast.Call) and (text is None or SA.has(SA.code_text(c), text))]
 
 
 def call_site_table() -> list:
@@ -212,36 +228,55 @@ def call_site_table() -> list:
     return rows
 
 
-def test_g_every_change_is_guarded():
-    found = {}
-    for path in SCANNED:
-        for line, qual, call in scan(path):
+def unproven_tokens(src, node, tokens, max_distance=None) -> list:
+    """The tokens not checked before the call `node` (testsupport_ast proof rule), with their distance if too far."""
+    bad = []
+    for tok in tokens:
+        d = src.proof_distance(node, tok)
+        if d is None or (max_distance is not None and d > max_distance):
+            bad.append((tok, d))
+    return bad
+
+
+def check_call_sites(paths=SCANNED, sites=None) -> list:
+    """Problems of the library / Git-folder notebook inventory: undocumented and stale sites, proofs not checked before
+    the call in its function (any distance: the function is the scope). [] = all guarded."""
+    sites = CALL_SITES if sites is None else sites
+    found, problems = {}, []
+    for path in paths:
+        src = _source(path)
+        for line, qual, call, node in scan_nodes(src):
             if not call.startswith(("shutil.", "os.")):          # lab_cli's local files: checked at the end
-                found.setdefault(qual, []).append((path, line, call))
-    undocumented = sorted(set(found) - set(CALL_SITES))
-    assert not undocumented, f"destructive/modifying calls without a documented proof: {undocumented}"
-    stale = sorted(set(CALL_SITES) - set(found))
-    assert not stale, f"documented call sites that no longer exist: {stale}"
-    for qual, sites in found.items():
-        for path, line, call in sites:
-            tokens = CALL_SITES[qual][2]
+                found.setdefault(qual, []).append((src, line, call, node))
+    undocumented = sorted(set(found) - set(sites))
+    if undocumented:
+        problems.append(f"destructive/modifying calls without a documented proof: {undocumented}")
+    stale = sorted(set(sites) - set(found))
+    if stale:
+        problems.append(f"documented call sites that no longer exist: {stale}")
+    for qual, at in found.items():
+        if qual not in sites:
+            continue
+        for src, line, call, node in at:
+            tokens = sites[qual][2]
             if isinstance(tokens, dict):              # per call: {part of the call: tokens}
                 tokens = next(v for k, v in tokens.items() if k in call)
-            start, src = _function_source(path, qual)
-            before = "\n".join(src[:line - start])
-            for tok in tokens:
-                assert tok in before, f"{path}:{line} {qual} {call}: proof {tok!r} is not checked before the call"
+            for tok, _ in unproven_tokens(src, node, tokens):
+                problems.append(f"{src.name}:{line} {qual} {call}: proof {tok!r} is not checked before the call")
+    return problems
+
+
+def test_g_every_change_is_guarded():
+    problems = check_call_sites()
+    assert not problems, "\n".join(problems)
     # the primitives are reached only through documented callers
-    for path in SCANNED:
-        text = open(os.path.join(REPO, path)).read()
-        if path != "src/lib/runner.py":
-            continue
-        for prim in ("tables.create(", "tables.insert(", "tables.update(", "tables.drop(", "tables.add_columns(",
-                     "tables.insert_many("):
-            for m in re.finditer(re.escape(prim), text):
-                line = text.count("\n", 0, m.start()) + 1
-                qual = next((q for ln, q, _ in scan(path) if ln == line), None)
-                assert qual in CALL_SITES, f"{path}:{line}: {prim} outside a documented call site"
+    rsrc = _source("src/lib/runner.py")
+    sited = {id(n): q for _, q, _, n in scan_nodes(rsrc)}
+    prims = ("create", "insert", "update", "drop", "add_columns", "insert_many")
+    for c in _calls(rsrc.tree):
+        if isinstance(c.func, ast.Attribute) and c.func.attr in prims and \
+                ast.unparse(c.func.value).split(".")[-1] == "tables":
+            assert sited.get(id(c)) in CALL_SITES, f"runner.py:{c.lineno}: {ast.unparse(c.func)} outside a documented call site"
     # the Git-folder notebooks, notebook_steps and lab_cli make no API change themselves
     for path in SCANNED:
         if path in ("src/lib/runner.py", "src/lib/genie_attach.py"):
@@ -250,9 +285,12 @@ def test_g_every_change_is_guarded():
     # lab_cli's only side effects: the confirmed `bundle validate/deploy` and its own local files
     cli = scan("src/lib/lab_cli.py")
     assert {(q, c) for _, q, c in cli} == {("install", "shutil.rmtree"), ("main", "shutil.rmtree")}, cli
-    src = open(os.path.join(REPO, "src", "lib", "lab_cli.py")).read()
-    assert src.count("shutil.rmtree(") == 2 and src.count('os.path.join(root, ".databricks", "bundle", target)') == 2
-    assert "run(cmd, cwd=root)" in src and 'confirmer(args)(f"deploy the {target} target as shown above?")' in src
+    tree = _source("src/lib/lab_cli.py").tree
+    texts = [SA.code_text(c) for c in _calls(tree)]
+    assert sum(1 for c in _calls(tree) if SA.code_text(c.func) == "shutil.rmtree") == 2
+    assert texts.count(SA.canon('os.path.join(root, ".databricks", "bundle", target)')) == 2
+    assert SA.canon("run(cmd, cwd=root)") in texts
+    assert SA.canon('confirmer(args)(f"deploy the {target} target as shown above?")') in texts
 
 
 def _sealed_lab(**kinds):
@@ -453,8 +491,7 @@ def test_g_inference_table_that_existed_before_or_has_no_record_is_kept():
         cp["deployment"] = r._dep.as_dict()
         assert "kept for manual review" in raises(lambda: r._drop_inference_table(cp)) and full in tables.t
     # and the model service step no longer queues anything from the service's live configuration
-    src = open(os.path.join(REPO, "src", "lib", "runner.py")).read()
-    body = src.split("    def _destroy_model_service(", 1)[1].split("\n    def ", 1)[0]
+    body = SA.code_text(_function_node("src/lib/runner.py", "Runner._destroy_model_service"))
     assert "inference_tables" not in body and "table_name_prefix" not in body
 
 
@@ -824,11 +861,13 @@ def test_g_teardown_notebook_drops_only_objects_with_their_recorded_id():
     drop_owned("table", row("c.s.t", "t1"), lambda: None)               # already gone: nothing, nothing kept
     assert not steps and not kept
     # the notebook keeps the manifest and fails (resumable) when anything was kept; its drops all go through drop_owned
-    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
-    assert src.index("if not DRY and kept_uc:") < src.index('drop_owned("table", man_row')
+    src = _source("src/notebooks/99_teardown.py")
+    man_drop = _calls(src.tree, 'drop_owned("table", man_row')
+    assert len(man_drop) == 1 and src.proof_distance(man_drop[0], "if not DRY and kept_uc:") is not None
+    sites = notebook_site_nodes(src)
     for stmt in ("DROP POLICY", "DROP FUNCTION", "DROP TABLE {q(c)}.{q(s_)}.{q(tb)}", "DROP TABLE {MAN}"):
-        line = next(ln for ln in src.splitlines() if stmt in ln and not ln.lstrip().startswith("#"))
-        assert "drop_owned(" in line, line
+        drops = [s for s in sites if SA.has(SA.code_text(s[3]), stmt)]
+        assert drops and all(g == "drop_owned" for _, _, g, _ in drops), (stmt, drops)
 
 
 def test_g_teardown_notebook_index_and_experiment_need_creation_proof():
@@ -855,12 +894,19 @@ def test_g_teardown_notebook_index_and_experiment_need_creation_proof():
 # ---------------------------------------------------------------------------------------------- notebook call sites
 NB_SQL = re.compile(r"^\s*(DROP|REVOKE|DELETE|TRUNCATE|ALTER\b[\s\S]*?\b(SET|UNSET|DROP)\b)", re.I)
 NB_SDK = {"delete", "trash", "delete_index", "delete_tag_policy", "trash_space", "delete_experiment", "delete_endpoint"}
-# helpers that carry the proof themselves (their bodies are checked below): a call inside them is guarded
+# helpers that carry the proof themselves (their bodies are checked below): a call inside them is guarded, and so is a
+# call inside a local function that is only ever passed to one of them (e.g. a probe's create function for attempt)
 NB_GUARDS = {"drop_owned": ("99_teardown.py", "uc_drop_decision(", "step("),
              "attempt": ("30_persona_probe.py", "create()", "delete()"),
              "guarded_sql_write": ("src/lib/checks.py", "verify_sealed_table_id(", "spark.sql(")}
-# every other destructive / modifying notebook call: (file, text on its line) -> (proof, tokens checked within the
-# 40 lines before it, up to the end of its statement)
+# The largest statement distance (testsupport_ast: the call's statement number minus the proof statement's, in source
+# pre-order within the function or module) allowed between a notebook / model-section change and each of its proof
+# tokens; it replaces the old window of 40 physical lines. Calibrated on the code as it is: the farthest current
+# proof, genie_space_owned( for the space ACL in 16_genie_agent.py, is 24 statements before it; a proof farther away
+# fails (moving a proof farther needs a deliberate change here).
+PROOF_DISTANCE = 24
+# every other destructive / modifying notebook call: (file, part of the call's canonical text) -> (proof, tokens
+# checked before it: testsupport_ast proof rule, at most PROOF_DISTANCE statements before it)
 NOTEBOOK_SITES = {
     ("10_uc_policies.py", "ALTER COLUMN nric SET MASK"): ("the lab's sandbox table, (re)created in this suite; its "
                                                          "mask function created just above", ("MASK_FN",)),
@@ -887,10 +933,33 @@ NOTEBOOK_SITES = {
         "its own manifest: only adopted (unproven) claims", ("adopted_from",)),
     ("17_genai_setup.py", "ALTER TABLE {T}.clinical_notes_masked SET TBLPROPERTIES"): (
         "the lab's validated masked table (UC ID in the manifest)", ("clinical_notes_masked",)),
-    ("17_genai_setup.py", 'lambda entries: w.permissions.update("genie", sid'): (
+    ("17_genai_setup.py", 'w.permissions.update("genie", sid'): (
         "new disposable agent; ACL entries absent before and recorded after", ('man.proven("attach_agent", sid)', 'add_acl_entries("genie", sid')),
     ("17_genai_setup.py", 'w.permissions.update("vector-search-endpoints"'): (
         "only entries absent before, each recorded with before/after proof (add_acl_entries)", ("add_acl_entries(",)),
+    # api_client.do writes (found since the scanner reads REST calls through any WorkspaceClient, not only api())
+    ("17_genai_setup.py", 'w.api_client.do("PATCH", f"{UCAPI}/connections/{full}"'): (
+        "the comment of a connection with creation proof (manifest), only when it differs",
+        ('owned = man.proven("connection", full)', 'if owned and c.get("comment") != comment:')),
+    ("17_genai_setup.py", 'w.api_client.do("POST", f"{UCAPI}/connections"'): (
+        "create only after a structured 404 for the name (GET); recorded after it is visible",
+        ("if not is_not_found(e):",)),
+    ("17_genai_setup.py", 'w.api_client.do("PATCH", f"{UCAPI}/permissions/connection/{full}"'): (
+        "USE CONNECTION for the builders group on the builders connection: only one with creation proof (else its "
+        "status is skip), only while absent before; read back and recorded after",
+        ('if not full or full.startswith(("skip", "error")):', 'if (G_CLIN, "USE_CONNECTION") in conn_privs(full):')),
+    ("17_genai_setup.py", 'w.api_client.do("POST", f"{UCAPI}/models"'): (
+        "create the lab model only when absent (reuse_decision: structured 404, no manifest row)",
+        ('act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))',
+         'if act == "manual":', 'if act == "reuse":')),
+    ("17_genai_setup.py", 'w.api_client.do("PATCH", path, body={"changes": [{"principal": g, "add": ["EXECUTE"]}'): (
+        "EXECUTE on the bundle's model service (lab_chat) for the clinician and PII groups, only those not holding "
+        "it; read back after. No ownership check of the service here (bundle-deployed; sealed by the runner)",
+        ('add = [g for g in (G_CLIN, G_PII) if (g, "EXECUTE") not in held]', "if add:")),
+    ("17_genai_setup.py", 'w.api_client.do("PATCH", f"{UCAPI}/model-services/{CHAT}"'): (
+        "the clinicians' rate limit on the bundle's model service (lab_chat), only while missing; sends only the rate "
+        "limits (or the config read just before). No ownership check of the service here (bundle-deployed)",
+        ("if has_limit(limits):",)),
     ("99_teardown.py", "w.genie.trash_space"): ("creation-proof row + lab title/description (genie_space_owned)",
                                                 ("genie_space_owned(",)),
     ("99_teardown.py", "w.vector_search_indexes.delete_index"): (
@@ -914,20 +983,33 @@ NOTEBOOK_SITES = {
     ("99_teardown.py", "DROP TABLE {'.'.join(q(x) for x in table.split('.'))}"): (
         "protected results tables: exact sealed UC table ID (drop_sealed_tables)", ("protected_table_decisions(",)),
 }
+_nb_lit = SA.literal
 
 
-def _nb_lit(n):
-    if isinstance(n, ast.Constant) and isinstance(n.value, str):
-        return n.value
-    if isinstance(n, ast.JoinedStr):
-        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in n.values)
-    return None
+def _guard_only_functions(src) -> dict:
+    """{name: guard} of the local functions only ever passed, as an argument, to one NB_GUARDS helper (never called or
+    used otherwise, one definition): their calls run under that guard."""
+    names = {n.name for n in ast.walk(src.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    uses = {}
+    for node in ast.walk(src.tree):
+        if isinstance(node, ast.Name) and node.id in names:
+            p = src.parent[node]
+            call = src.parent[p] if isinstance(p, ast.keyword) else p
+            arg = isinstance(p, ast.keyword) or (isinstance(p, ast.Call) and any(a is node for a in p.args))
+            ok = arg and isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in NB_GUARDS
+            uses.setdefault(node.id, []).append(call.func.id if ok else None)
+    return {n: g[0] for n, g in uses.items() if None not in g and len(set(g)) == 1 and len(src.functions(n)) == 1}
 
 
-def notebook_sites(path: str) -> list:
-    """[(line, call, guarded-by)] of every destructive / modifying call in a job notebook: SQL it executes (spark.sql,
-    run, guarded_sql_write), SDK deletes / trashes / ACL changes, REST DELETE / PATCH / PUT."""
-    tree = ast.parse(open(path).read())
+def notebook_site_nodes(path_or_src) -> list:
+    """[(line, call, guarded-by, Call node)] of every destructive / modifying call in a job notebook: SQL it executes
+    (spark.sql, run, guarded_sql_write), SDK deletes / trashes / ACL changes on any WorkspaceClient, REST POST / PUT /
+    PATCH / DELETE (api(...) aliases and <client>.api_client.do)."""
+    src = _source(path_or_src)
+    cmap = src.client_map()
+    clients = set(cmap)
+    aliases = {"api"} | src.do_aliases(clients)
+    passed = _guard_only_functions(src)
     out = []
 
     def visit(node, guard):
@@ -935,6 +1017,8 @@ def notebook_sites(path: str) -> list:
             g = guard
             if isinstance(ch, ast.Call) and isinstance(ch.func, ast.Name) and ch.func.id in NB_GUARDS:
                 g = ch.func.id
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)) and ch.name in passed:
+                g = g or passed[ch.name]
             if isinstance(ch, ast.Call):
                 f, k, sql = ch.func, None, None
                 if isinstance(f, ast.Attribute) and f.attr == "sql" and ast.unparse(f.value) == "spark" and ch.args:
@@ -947,43 +1031,89 @@ def notebook_sites(path: str) -> list:
                     k = "SQL " + " ".join(_nb_lit(sql).split()[:2]).upper()
                 elif isinstance(f, ast.Attribute):
                     r = ast.unparse(f.value)
-                    if (r == "w" or r.startswith("w.")) and (f.attr in NB_SDK or (r == "w.permissions" and
-                                                                                 f.attr in ("set", "update"))):
+                    if SA.is_client_recv(r, clients) and (f.attr in NB_SDK or (
+                            f.attr in ("set", "update") and SA.resolve(r, cmap).endswith(".permissions"))):
                         k = f"SDK {r}.{f.attr}"
-                elif isinstance(f, ast.Name) and f.id == "api" and ch.args and _nb_lit(ch.args[0]) in ("DELETE", "PATCH",
-                                                                                                      "PUT"):
-                    k = f"API {_nb_lit(ch.args[0])}"
+                    elif f.attr == "do" and any(r == f"{c}.api_client" for c in clients) and \
+                            SA.rest_method(ch) in SA.MUTATING_HTTP:
+                        k = f"API {SA.rest_method(ch)}"
+                elif isinstance(f, ast.Name) and f.id in aliases and SA.rest_method(ch, aliases) in SA.MUTATING_HTTP:
+                    k = f"API {SA.rest_method(ch, aliases)}"
                 if k:
-                    out.append((ch.lineno, k, g or (f.id if isinstance(f, ast.Name) and f.id in NB_GUARDS else None)))
+                    out.append((ch.lineno, k, g or (f.id if isinstance(f, ast.Name) and f.id in NB_GUARDS else None), ch))
             visit(ch, g)
-    visit(tree, None)
+    visit(src.tree, None)
     return out
 
 
-def test_g_every_notebook_change_is_guarded_or_documented():
+def notebook_sites(path: str) -> list:
+    """[(line, call, guarded-by)] of every destructive / modifying call in a job notebook (notebook_site_nodes)."""
+    return [s[:3] for s in notebook_site_nodes(path)]
+
+
+def _site_key(sites, nb, node) -> list:
+    text = SA.code_text(node)
+    return [key for key in sites if key[0] == nb and SA.has(text, key[1])]
+
+
+def check_notebook_sites(paths=None, sites=None, max_distance=None, distances=None) -> list:
+    """Problems of the notebook inventory: a change neither guarded nor documented, or documented ambiguously; a proof
+    token not checked before its change (testsupport_ast proof rule) or more than max_distance statements before it;
+    a documented site that no longer exists. distances: filled with {(nb, line, token): distance}."""
     import glob
-    used = set()
-    for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
-        nb = os.path.basename(path)
-        lines = open(path).read().splitlines()
-        for line, call, guard in notebook_sites(path):
+    sites = NOTEBOOK_SITES if sites is None else sites
+    max_distance = PROOF_DISTANCE if max_distance is None else max_distance
+    paths = paths if paths is not None else sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py")))
+    used, problems = set(), []
+    for path in paths:
+        nb, src = os.path.basename(path), _source(path)
+        for line, call, guard, node in notebook_site_nodes(src):
             if guard:
                 continue
-            text = lines[line - 1]
-            hits = [key for key in NOTEBOOK_SITES if key[0] == nb and key[1] in text]
-            assert len(hits) == 1, f"{nb}:{line} {call} is neither guarded nor documented ({text.strip()[:100]})"
+            hits = _site_key(sites, nb, node)
+            if len(hits) != 1:
+                problems.append(f"{nb}:{line} {call} is neither guarded nor documented ({ast.unparse(node)[:100]})"
+                                if not hits else f"{nb}:{line} {call} matches {len(hits)} documented sites: {hits}")
+                continue
             used.add(hits[0])
-            window = "\n".join(lines[max(0, line - 41):line + 2])       # up to the statement's continuation
-            for tok in NOTEBOOK_SITES[hits[0]][1]:
-                assert tok in window, f"{nb}:{line}: proof {tok!r} not checked before {call}"
-    assert used == set(NOTEBOOK_SITES), f"documented notebook sites that no longer exist: {set(NOTEBOOK_SITES) - used}"
+            for tok in sites[hits[0]][1]:
+                d = src.proof_distance(node, tok)
+                if distances is not None:
+                    distances[(nb, line, tok)] = d
+                if d is None:
+                    problems.append(f"{nb}:{line}: proof {tok!r} not checked before {call}")
+                elif d > max_distance:
+                    problems.append(f"{nb}:{line}: proof {tok!r} is {d} statements before {call} (> {max_distance})")
+    stale = {k for k in set(sites) - used if any(os.path.basename(p) == k[0] for p in paths)}
+    if stale:
+        problems.append(f"documented notebook sites that no longer exist: {sorted(stale)}")
+    return problems
+
+
+def check_guard_helpers(guards=None) -> list:
+    """Problems of the NB_GUARDS helpers: every change call in the helper (a call whose text starts with `change`)
+    needs its proof checked before it (testsupport_ast proof rule, the helper is the scope)."""
+    problems = []
+    for fn, (where, proof, change) in (NB_GUARDS if guards is None else guards).items():
+        path = where if os.path.isabs(where) else os.path.join(REPO, where if "/" in where else
+                                                                os.path.join("src", "notebooks", where))
+        src = _source(path)
+        node = src.function(fn)
+        changes = [c for c in _calls(node) if SA.code_text(c).startswith(SA.norm_token(change))]
+        if not changes:
+            problems.append(f"{fn}: no {change!r} call in it")
+        for c in changes:
+            if src.proof_distance(c, proof) is None:
+                problems.append(f"{fn}:{c.lineno}: {proof!r} is not checked before {ast.unparse(c)[:60]}")
+    return problems
+
+
+def test_g_every_notebook_change_is_guarded_or_documented():
+    problems = check_notebook_sites()
+    assert not problems, "\n".join(problems)
     # the guard helpers carry their proof before the change
-    for fn, (where, proof, change) in NB_GUARDS.items():
-        path = os.path.join(REPO, where if "/" in where else os.path.join("src", "notebooks", where))
-        src = open(path).read()
-        body = src[src.index(f"def {fn}("):]
-        body = body[:body.index("\ndef ", 1)] if "\ndef " in body[1:] else body
-        assert proof in body and body.index(proof) < body.index(change), (fn, proof, change)
+    problems = check_guard_helpers()
+    assert not problems, "\n".join(problems)
     # the policy / function / table drops of the teardown are all inside drop_owned
     td = [s for s in notebook_sites(os.path.join(REPO, "src", "notebooks", "99_teardown.py"))
           if s[1].startswith(("SQL DROP POLICY", "SQL DROP FUNCTION", "SQL DROP TABLE"))]
@@ -995,34 +1125,207 @@ def notebook_site_table() -> list:
     rows = []
     for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
         nb = os.path.basename(path)
-        lines = open(path).read().splitlines()
-        for line, call, guard in notebook_sites(path):
+        for line, call, guard, node in notebook_site_nodes(path):
             if guard:
                 rows.append((f"src/notebooks/{nb}:{line}", call, f"guarded by {guard}()"))
                 continue
-            key = next(k for k in NOTEBOOK_SITES if k[0] == nb and k[1] in lines[line - 1])
-            rows.append((f"src/notebooks/{nb}:{line}", call, NOTEBOOK_SITES[key][0]))
+            rows.append((f"src/notebooks/{nb}:{line}", call, NOTEBOOK_SITES[_site_key(NOTEBOOK_SITES, nb, node)[0]][0]))
     return rows
 
 
 def test_g_function_source_chooses_top_level_over_nested_name():
-    import tempfile
-    with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, "fixture.py")
-        with open(path, "w") as out:
-            out.write("def outer():\n    def target():\n        return 'nested'\ndef target():\n    return 'top'\n")
-        line, source = _function_source(path, "target")
-        assert line == 4 and "return 'top'" in "\n".join(source)
+    src = SA.Source("def outer():\n    def target():\n        return 'nested'\ndef target():\n    return 'top'\n")
+    node = _function_node(src, "target")
+    assert node.lineno == 4 and SA.has(SA.code_text(node), "return 'top'")
 
 
 def test_g_teardown_connection_grant_revoke_is_resumable_after_the_connection_is_gone():
     """A partly failed teardown may already have dropped the connection; the rerun must not PATCH grants on it
     (live: 'Path resolution failed'), and only a structured 404 (conn_exists) counts as gone."""
-    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
-    body = src[src.index("    def revoke_conn_grant("):src.index('    step(f"revoke {priv} on connection')]
-    assert body.index("if not conn_exists(c):") < body.index('api("PATCH", f"{UC}/permissions/connection/{c}"')
-    exists = src[src.index("def conn_exists("):src.index("owned_conn_grants = set()")]
-    assert "if is_not_found(e):" in exists and "raise" in exists
+    src = _source("src/notebooks/99_teardown.py")
+    patches = _calls(src.function("revoke_conn_grant"), 'api("PATCH", f"{UC}/permissions/connection/{c}"')
+    assert len(patches) == 1 and src.proof_distance(patches[0], "if not conn_exists(c):") is not None
+    exists = src.function("conn_exists")
+    assert [s for s in ast.walk(exists) if isinstance(s, ast.If) and src.own_text(s) == SA.norm_token(
+        "if is_not_found(e):")] and [s for s in ast.walk(exists) if isinstance(s, ast.Raise)]
+
+
+# ---------------------------------------------------------------------------------------------- the guards themselves
+# Regression tests of the scanners and the proof rule on small fixtures: reformatting is accepted, a weaker guard is
+# not. A fixture notebook is fx.py with one documented site; a fixture library file has one class Runner.
+FX_NB = '''w = WorkspaceClient()
+UC = "/api/2.1/unity-catalog"
+for it in items:
+    if not proven(it):
+        why = "no creation proof"
+        manual.append(why)
+        continue
+    api("DELETE", f"{UC}/connections/{it}")
+'''
+FX_NB_SITES = {("fx.py", 'api("DELETE", f"{UC}/connections/{it}")'): ("a connection with creation proof",
+                                                                       ("if not proven(it):",))}
+FX_LIB = '''class Runner:
+    def drop_job(self, job_id):
+        self.own_job(job_id)
+        self.w.jobs.delete(job_id)
+'''
+FX_LIB_SITES = {"Runner.drop_job": ("job", "own_job", ("self.own_job(job_id)",))}
+
+
+def _fx(text, name="fx.py", sites=None, lib=False, max_distance=None):
+    """The problems the notebook (or library) check reports for one fixture file."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, name)
+        with open(path, "w") as f:
+            f.write(text)
+        if lib:
+            return check_call_sites(paths=[path], sites=FX_LIB_SITES if sites is None else sites)
+        return check_notebook_sites(paths=[path], sites=FX_NB_SITES if sites is None else sites,
+                                    max_distance=max_distance)
+
+
+def test_g_guard_fixtures_pass_as_written():
+    assert _fx(FX_NB) == [] and _fx(FX_LIB, lib=True) == []
+
+
+def test_g_guard_accepts_comments_blank_lines_wrapping_and_renamed_locals():
+    variants = {
+        "comments and blank lines": FX_NB.replace("    api(", "\n    # the connection is the lab's: delete it\n\n    api("),
+        "wrapped call, single quotes, trailing comma": FX_NB.replace(
+            'api("DELETE", f"{UC}/connections/{it}")', "api(\n        'DELETE',\n        f'{UC}/connections/{it}',\n    )"),
+        "wrapped proof test": FX_NB.replace("if not proven(it):", "if not proven(\n        it\n    ):  # proof"),
+        "renamed local in the proof block": FX_NB.replace("why", "reason"),
+        "elif / else-if spelling": FX_NB.replace("    if not proven(it):", "    if False:\n        pass\n    elif not proven(it):"),
+        "wrapped implicit string concatenation": FX_NB.replace('f"{UC}/connections/{it}"', '(f"{UC}/connections/"\n        f"{it}")'),
+    }
+    for case, text in variants.items():
+        assert _fx(text) == [], (case, _fx(text))
+    lib = {
+        "comments and wrapping": FX_LIB.replace("        self.own_job(job_id)\n",
+                                                "        # proof first\n\n        self.own_job(\n            job_id,\n        )\n"),
+        "a proof helper call around the change": FX_LIB.replace("self.w.jobs.delete(job_id)",
+                                                                "self.retry(lambda: self.w.jobs.delete(job_id))"),
+    }
+    for case, text in lib.items():
+        assert _fx(text, lib=True) == [], (case, _fx(text, lib=True))
+
+
+def test_g_guard_rejects_a_removed_late_or_misplaced_proof():
+    head = 'w = WorkspaceClient()\nUC = "/api/2.1/unity-catalog"\nfor it in items:\n'
+    write = '    api("DELETE", f"{UC}/connections/{it}")\n'
+    fails = {
+        "proof removed": head + "    manual.append(it)\n" + write,
+        "proof after the write": head + write + "    if not proven(it):\n        continue\n",
+        "proof in an unrelated branch": head + "    if mode == 'check':\n        if not proven(it):\n"
+                                        "            continue\n    else:\n" + "    " + write,
+        "proof only in a comment": head + "    # if not proven(it):\n    #     continue\n" + write,
+        "proof followed by an unconditional exit": head + "    if mode:\n        if not proven(it):\n"
+                                                   "            pass\n        continue\n" + write,
+        "proof in another function": "def check(it):\n    if not proven(it):\n        return False\n" + head + write,
+    }
+    for case, text in fails.items():
+        problems = _fx(text)
+        assert problems and any("not checked before" in p for p in problems), (case, problems)
+    # the lib check: removed, after the write, in the sibling branch
+    lib_fails = {
+        "proof removed": FX_LIB.replace("        self.own_job(job_id)\n", ""),
+        "proof after the write": FX_LIB.replace("        self.own_job(job_id)\n        self.w.jobs.delete(job_id)\n",
+                                                "        self.w.jobs.delete(job_id)\n        self.own_job(job_id)\n"),
+        "proof in an unrelated branch": FX_LIB.replace(
+            "        self.own_job(job_id)\n        self.w.jobs.delete(job_id)\n",
+            "        if dry:\n            self.own_job(job_id)\n        else:\n            self.w.jobs.delete(job_id)\n"),
+    }
+    for case, text in lib_fails.items():
+        assert any("is not checked before" in p for p in _fx(text, lib=True)), (case, _fx(text, lib=True))
+
+
+def test_g_guard_rejects_a_proof_farther_than_the_calibrated_distance():
+    base = int(_fx(FX_NB, max_distance=0)[0].split(" is ")[1].split()[0])       # the fixture's own distance (4)
+    padded = FX_NB.replace("    api(", "".join(f"    n{i} = {i}\n" for i in range(PROOF_DISTANCE - base)) + "    api(")
+    assert _fx(padded) == []                                   # exactly PROOF_DISTANCE statements in between: fine
+    farther = padded.replace("    api(", "    n_last = 0\n    api(")
+    assert any(f"(> {PROOF_DISTANCE})" in p for p in _fx(farther)), _fx(farther)
+
+
+def test_g_guard_rejects_unlisted_writes_and_finds_any_workspace_client():
+    unlisted = {
+        "another REST delete": FX_NB + 'api("DELETE", f"{UC}/schemas/{x}")\n',
+        "api_client.do PATCH": FX_NB + 'w.api_client.do("PATCH", f"{UC}/connections/{x}", body={})\n',
+        "api_client.do POST": FX_NB + 'w.api_client.do("POST", f"{UC}/connections", body={})\n',
+        "a renamed client": FX_NB + "admin = WorkspaceClient()\nadmin.serving_endpoints.delete(name)\n",
+        "a client by annotation": FX_NB + "def f(ws: WorkspaceClient):\n    ws.experiments.delete_experiment(i)\n",
+        "a client through an alias": FX_NB + "perms = w.permissions\nperms.set('genie', sid, access_control_list=[])\n",
+        "an api_client.do alias": FX_NB + "call = w.api_client.do\ncall('PUT', f'{UC}/x', body={})\n",
+    }
+    for case, text in unlisted.items():
+        assert any("neither guarded nor documented" in p for p in _fx(text)), (case, _fx(text))
+    # documented, but the api_client.do write has no proof before it
+    sites = {**FX_NB_SITES, ("fx.py", 'w.api_client.do("PATCH", f"{UC}/connections/{x}"'): (
+        "a connection with creation proof", ("if not proven(x):",))}
+    no_proof = FX_NB + 'w.api_client.do("PATCH", f"{UC}/connections/{x}", body={})\n'
+    assert any("'if not proven(x):' not checked before API PATCH" in p for p in _fx(no_proof, sites=sites))
+    assert _fx(FX_NB + 'if not proven(x):\n    raise Stop(x)\n' +
+               'w.api_client.do(\n    "PATCH",\n    f"{UC}/connections/{x}",\n    body={},\n)\n', sites=sites) == []
+    # library files: a write through a renamed client or an alias is a call site too
+    for case, extra in {"renamed client": "    def other(self):\n        c = WorkspaceClient()\n        c.jobs.delete(1)\n",
+                        "alias": "    def other(self):\n        acl = self.w.permissions\n        acl.set('jobs', 1)\n",
+                        "api_client.do": "    def other(self):\n        self.w.api_client.do('DELETE', '/x')\n"}.items():
+        assert any("without a documented proof: ['Runner.other']" in p for p in _fx(FX_LIB + extra, lib=True)), case
+    # a guard helper's local function: guarded only while it is passed to the helper and never called directly
+    probe = 'def create_it():\n    api("POST", f"{UC}/x", body={})\nattempt("T", "x", "n", create_it, None, None, [])\n'
+    assert _fx(probe, sites={}) == []
+    assert any("neither guarded" in p for p in _fx(probe + "create_it()\n", sites={}))
+
+
+def test_g_guard_helpers_need_their_proof_before_the_change():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "helper.py")
+        for body, ok in (("    if uc_drop_decision(x)[0] != 'drop':\n        return\n    step('drop', fn)\n", True),
+                         ("    step('drop', fn)\n    uc_drop_decision(x)\n", False),
+                         ("    if dry:\n        uc_drop_decision(x)\n    else:\n        step('drop', fn)\n", False)):
+            with open(path, "w") as f:
+                f.write("def drop_owned(x, fn):\n" + body)
+            problems = check_guard_helpers({"drop_owned": (path, "uc_drop_decision(", "step(")})
+            assert (problems == []) == ok, (body, problems)
+
+
+def test_g_proof_rule_paths_and_distances():
+    src = SA.Source("def f(x):\n"
+                    "    a = 1\n"
+                    "    try:\n"
+                    "        r = get(x)\n"
+                    "    except Exception as e:\n"
+                    "        if not is_not_found(e):\n"
+                    "            raise\n"
+                    "    else:\n"
+                    "        return r\n"
+                    "    post(x)\n"
+                    "    if cond:\n"
+                    "        check(x)\n"
+                    "    put(x)\n")
+    post, put = [c for c in _calls(src.tree) if ast.unparse(c.func) in ("post", "put")]
+    assert src.proof_distance(post, "if not is_not_found(e):") == 3          # through the except handler
+    assert src.proof_distance(post, "if not is_not_found(e):", every_path=True) == 3   # the else path returns
+    assert src.proof_distance(put, "check(x)") == 1                           # reachable from the if-body
+    assert src.proof_distance(put, "check(x)", every_path=True) is None       # not on the path without it
+    assert src.proof_distance(post, "check(x)") is None and src.proof_distance(post, "a = 2") is None
+    assert src.proof_distance(put, "a = 1") == 9 and src.proof_distance(put, "put(x)") == 0
+    assert SA.norm_token("if not a and not b:") == SA.Source("if not a and not b: pass").own_text(
+        SA.Source("if not a and not b: pass").tree.body[0])                 # unparse's own parentheses on both sides
+
+
+def test_g_inventory_covers_every_site_found_before_the_ast_rewrite():
+    """The sites this rewrite started from (the old line-text matching) are all still found and documented."""
+    lib = [(p, q, c) for p in SCANNED for _, q, c in scan(p) if not c.startswith(("shutil.", "os."))]
+    assert len(lib) == 53 and {q for _, q, _ in lib} == set(CALL_SITES)            # + lab_cli's 2 local rmtree
+    import glob
+    nb = []
+    for path in sorted(glob.glob(os.path.join(REPO, "src", "notebooks", "*.py"))):
+        nb += [(os.path.basename(path), call, guard) for _, call, guard in notebook_sites(path)]
+    assert len(nb) == 57 and sum(1 for *_, g in nb if g) == 25 and len(NOTEBOOK_SITES) == 32
+    assert len(model_section_sites()) == 4 and len(MODEL_SITES) == 4
 
 
 # ---------------------------------------------------------------------------------------------- ML models (B-13 … B-18)
@@ -1038,9 +1341,12 @@ def test_g_model_probes_and_teardown():
     assert C.expected_probe_name("models", "outsider", "0123abcd", tools, "B-01", "p-probe", lab) is None
     assert C.expected_probe_name("model-services", "clinician", "0123abcd", tools, "B-01") == \
         f"{tools}.probe_clinician_0123abcd_ms"
-    src = open(os.path.join(REPO, "src", "notebooks", "99_teardown.py")).read()
-    rx = re.search(r'PROBE_RE = re\.compile\((rf"[\s\S]*?)\)\n', src).group(1)
-    probe_re = re.compile(eval("(" + rx + ")", {"re": re, "TOOLS": tools, "C": "c", "S": "p_genai_lab", "PROBE_EP": "p-probe"}))
+    src = _source("src/notebooks/99_teardown.py")
+    rx = [n.value for n in src.tree.body if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["PROBE_RE"]]
+    assert len(rx) == 1 and SA.code_text(rx[0].func) == "re.compile" and len(rx[0].args) == 1 and not rx[0].keywords
+    pattern = eval(compile(ast.Expression(rx[0].args[0]), "PROBE_RE", "eval"),
+                   {"re": re, "TOOLS": tools, "C": "c", "S": "p_genai_lab", "PROBE_EP": "p-probe"})
+    probe_re = re.compile(pattern)
     assert probe_re.fullmatch(m) and probe_re.fullmatch(s)
     assert not probe_re.fullmatch(f"{lab}.p_risk_model") and not probe_re.fullmatch(f"{lab}.probe_outsider_0123abcd_ms")
     # the lab model is dropped only while its live UC id matches the recorded one
@@ -1220,14 +1526,18 @@ def test_g_predictions_compared_exactly_with_the_setup_record():
             return list(self)
     assert plain_values(Arr([1, 0])) == [1, 0] and plain_values((1, 0)) == [1, 0]
     # the probe uses the verdict for both B-15 and B-18, with no int() coercion of predictions or IDs
-    src = open(os.path.join(REPO, "src", "notebooks", "30_persona_probe.py")).read()
-    body = src[src.index("def score_result("):src.index("# B-18 (optional)")]
-    assert body.count('score_result("B-15"') == 1 and "int(" not in body.split("def score_result(")[1].split("\n\n")[0]
-    assert src.count("score_result(\"B-18\"") == 1 and "int(p)" not in src and "int(i)" not in src
+    src = _source("src/notebooks/30_persona_probe.py")
+
+    def calls_of(name, first=None):
+        return [c for c in _calls(src.tree) if isinstance(c.func, ast.Name) and c.func.id == name and
+                (first is None or (c.args and _nb_lit(c.args[0]) == first))]
+    assert len(calls_of("score_result", "B-15")) == 1 and len(calls_of("score_result", "B-18")) == 1
+    assert not [c for c in _calls(src.function("score_result")) if isinstance(c.func, ast.Name) and c.func.id == "int"]
+    assert not [c for c in calls_of("int") if any(isinstance(a, ast.Name) and a.id in ("p", "i") for a in c.args)]
 
 
 # B-13 … B-18 setup: every grant and serving-endpoint change in the model section, with the proof checked before it
-# (within the 40 lines before the call): text on its line -> (proof, tokens)
+# (testsupport_ast proof rule, at most PROOF_DISTANCE statements before it): part of the call's text -> (proof, tokens)
 MODEL_SITES = {
     "GRANT SELECT ON TABLE {FEATURES}": (
         "only while the live feature table ID is the recorded one, rechecked right before each grant",
@@ -1246,40 +1556,54 @@ MODEL_SITES = {
 }
 
 
-def model_section_sites() -> list:
-    """[(line, text)] of every SQL GRANT, serving endpoint create and serving endpoint ACL change in 17_genai_setup's
-    model section (B-13 … B-18)."""
-    path = os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")
-    src = open(path).read()
-    lo = src[:src.index("## Classic ML model (B-13")].count("\n") + 1
-    hi = src[:src.index("## Unity Gateway model service: identity bindings")].count("\n") + 1
+def model_section_sites(path_or_src=None) -> list:
+    """[(line, Call node)] of every SQL GRANT, serving endpoint create and serving endpoint ACL change in
+    17_genai_setup's model section (B-13 … B-18: from its "## Classic ML model (B-13" heading to the "## Unity Gateway
+    model service: identity bindings" heading)."""
+    src = _source(path_or_src or "src/notebooks/17_genai_setup.py")
+    lo = src.text[:src.text.index("## Classic ML model (B-13")].count("\n") + 1
+    hi = src.text[:src.text.index("## Unity Gateway model service: identity bindings")].count("\n") + 1
     out = []
-    for node in ast.walk(ast.parse(src)):
-        if not isinstance(node, ast.Call) or not lo <= node.lineno <= hi:
+    for node in _calls(src.tree):
+        if not lo <= node.lineno <= hi:
             continue
         f = node.func
         sql = node.args[0] if (isinstance(f, ast.Attribute) and f.attr == "sql" and node.args) else None
         if sql is not None and (_nb_lit(sql) or "").lstrip().upper().startswith("GRANT"):
-            out.append(node.lineno)
+            out.append(node)
         elif isinstance(f, ast.Attribute) and ast.unparse(f.value) == "w.serving_endpoints" and \
                 f.attr in ("create", "update_permissions", "set_permissions", "delete", "update_config"):
-            out.append(node.lineno)
-    lines = src.splitlines()
-    return [(n, lines[n - 1]) for n in sorted(set(out))]
+            out.append(node)
+    return sorted(((n.lineno, n) for n in out), key=lambda x: (x[0], x[1].col_offset))
+
+
+def check_model_sites(path_or_src=None, sites=None, max_distance=None, distances=None) -> list:
+    src = _source(path_or_src or "src/notebooks/17_genai_setup.py")
+    sites = MODEL_SITES if sites is None else sites
+    max_distance = PROOF_DISTANCE if max_distance is None else max_distance
+    used, problems = set(), []
+    for n, node in model_section_sites(src):
+        text = SA.code_text(node)
+        hits = [k for k in sites if SA.has(text, k)]
+        if len(hits) != 1:
+            problems.append(f"17_genai_setup.py:{n} not inventoried: {ast.unparse(node)[:100]}")
+            continue
+        used.add(hits[0])
+        for tok in sites[hits[0]][1]:
+            d = src.proof_distance(node, tok)
+            if distances is not None:
+                distances[("17_genai_setup.py", n, tok)] = d
+            if d is None or d > max_distance:
+                problems.append(f"17_genai_setup.py:{n}: proof {tok!r} not checked before it (distance {d})")
+    if used != set(sites):
+        problems.append(f"documented model-section sites that no longer exist: {sorted(set(sites) - used)}")
+    return problems
 
 
 def test_g_model_section_grants_and_endpoint_changes_are_inventoried_with_their_proof():
-    lines = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read().splitlines()
-    sites, used = model_section_sites(), set()
-    assert len(sites) == 4, sites
-    for n, text in sites:
-        hits = [k for k in MODEL_SITES if k in text]
-        assert len(hits) == 1, f"17_genai_setup.py:{n} not inventoried: {text.strip()[:100]}"
-        used.add(hits[0])
-        window = "\n".join(lines[max(0, n - 41):n])
-        for tok in MODEL_SITES[hits[0]][1]:
-            assert tok in window, f"17_genai_setup.py:{n}: proof {tok!r} not checked before it"
-    assert used == set(MODEL_SITES), set(MODEL_SITES) - used
+    assert len(model_section_sites()) == 4, model_section_sites()
+    problems = check_model_sites()
+    assert not problems, "\n".join(problems)
 
 
 class _Pdf:
@@ -1350,11 +1674,16 @@ def test_g_lab_model_rechecks_the_live_id_immediately_before_the_grant():
     out, env, sqls, _, _ = _lab_model_run(["m-1", "m-1"], proof)
     assert out == "c.s.p_risk_model" and sqls == ["GRANT EXECUTE ON FUNCTION `c`.`s`.`p_risk_model` TO `g_c`"]
     # source: the recheck is the statement right before the GRANT
-    src = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read()
-    body = src[src.index("def lab_model():"):src.index('if step("model_features", model_features)')]
-    before = body[:body.index('spark.sql(f"GRANT EXECUTE ON FUNCTION')].rstrip().splitlines()[-4:]
-    assert 'act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))' in before[0]
-    assert before[1].strip() == 'if act != "reuse":'
+    src = _source("src/notebooks/17_genai_setup.py")
+    grants = _calls(src.function("lab_model"), 'spark.sql(f"GRANT EXECUTE ON FUNCTION')
+    assert len(grants) == 1
+    _, block = src.parent_stmt(src.stmt_of(grants[0]))
+    i = next(k for k, st in enumerate(block) if st is src.stmt_of(grants[0]))
+    recheck, stop = block[i - 2], block[i - 1]                 # the two statements right before the GRANT
+    assert isinstance(recheck, ast.Assign) and src.own_text(recheck) == SA.norm_token(
+        'act, why = reuse_decision(manifest_row("registered_model", MODEL), live_or_none(model_id))')
+    assert isinstance(stop, ast.If) and src.own_text(stop) == SA.norm_token('if act != "reuse":')
+    assert not stop.orelse and not SA.falls_through(stop.body)   # it returns: no GRANT unless the ID is the recorded one
 
 
 def test_g_lab_model_resumes_an_owned_model_left_without_its_alias():
@@ -1462,10 +1791,18 @@ def test_g_feature_table_id_rechecked_before_each_grant():
     env, sqls, _, _ = _model_env(live_table="t-1", row=proof)
     assert env["model_features"]() == "ok" and len(sqls) == 3
     # source: inside the loop, the recheck is the statement right before the grant
-    src = open(os.path.join(REPO, "src", "notebooks", "17_genai_setup.py")).read()
-    loop = src[src.index("    for g in (G_CLIN, G_PII, G_OUT):\n        # immediately before EACH grant"):]
-    loop = loop[:loop.index('    return "ok"')]
-    assert loop.index("act, why = reuse_decision(") < loop.index('if act != "reuse":') < loop.index("GRANT SELECT")
+    src = _source("src/notebooks/17_genai_setup.py")
+    loops = [st for st in ast.walk(src.function("model_features")) if isinstance(st, ast.For) and
+             src.own_text(st) == SA.norm_token("for g in (G_CLIN, G_PII, G_OUT):")]
+    assert len(loops) == 1
+    body = loops[0].body
+
+    def first(pred):
+        return next(k for k, st in enumerate(body) if pred(st))
+    recheck = first(lambda st: SA.has(src.own_text(st), "act, why = reuse_decision("))
+    stop = first(lambda st: isinstance(st, ast.If) and src.own_text(st) == SA.norm_token('if act != "reuse":'))
+    grant = first(lambda st: SA.has(SA.code_text(st), "GRANT SELECT"))
+    assert recheck < stop < grant and not SA.falls_through(body[stop].body)
 
 
 def test_g_endpoint_acl_uses_a_fresh_verified_id_right_before_the_change():
