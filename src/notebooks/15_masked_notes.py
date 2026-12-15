@@ -125,10 +125,10 @@ print("masking check:", check)
 # MAGIC **Purpose:** only a validated copy becomes `clinical_notes_masked` and gets readers.
 # MAGIC
 # MAGIC **Creates / changes:**
-# MAGIC * `check == "ok"`: `clinical_notes_masked` is replaced from the candidate (new UC ID, recorded) and every
-# MAGIC   principal with `SELECT` on `patient_visits` (granted in 10_uc_policies) gets `SELECT` on it.
-# MAGIC * otherwise, if an older `clinical_notes_masked` exists, those principals' `SELECT` on it is revoked, so no
-# MAGIC   unvalidated copy stays readable.
+# MAGIC * `check == "ok"`: creates or replaces `clinical_notes_masked` from the candidate and records its live UC table
+# MAGIC   ID; then every principal with `SELECT` on `patient_visits` (granted in 10_uc_policies) gets `SELECT` on it.
+# MAGIC * otherwise, if an older `clinical_notes_masked` exists, it revokes `SELECT` from the principals collected from
+# MAGIC   `patient_visits`; this does not establish that no other or inherited access exists.
 # MAGIC * `lab_setup_status` keys `notes_masking` (the method) and `notes_masking_check` (`ok` or the error), each write
 # MAGIC   after the sealed-ID check of that table.
 # MAGIC

@@ -86,9 +86,10 @@ PLAN = steps.uninstall_plan(lab)
 # MAGIC if the deployment changed since the plan, it stops and removes nothing (run the plan cell again). With
 # MAGIC `confirm` = `false` it prints the plan again and removes nothing.
 # MAGIC
-# MAGIC **Cleanup, in this order:** export the results, then what the plan listed: the personas (lab target), grants, the
-# MAGIC scheduled next-day run, the dashboard, jobs, schemas, the lab's own SQL warehouse if Deploy created one, and the
-# MAGIC bundle folder. Objects the lab can't prove it created are never removed; they stay listed for manual review.
+# MAGIC **Cleanup, in this order** (only what the plan listed): export results; remove the evidence schedule; run
+# MAGIC manifest teardown (or audit-results cleanup); remove receipt-backed ACLs and identities; then remove bundle
+# MAGIC resources: model services, dashboard, runner tables, schemas, jobs, the lab-created warehouse, and bundle folder.
+# MAGIC Objects the lab can't prove it created are never removed; they stay listed for manual review.
 
 # COMMAND ----------
 UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutils), dbutils=dbutils)

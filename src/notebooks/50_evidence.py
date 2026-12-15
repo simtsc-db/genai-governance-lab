@@ -40,11 +40,13 @@ dbutils.library.restartPython()
 # MAGIC **What it does:** the suite is `evidence_run_id`, else the latest LAB / demo suite with persona results. The time
 # MAGIC window runs from 5 minutes before the suite started to 15 minutes after its last persona result. From that
 # MAGIC suite's latest A-05 and G-03 rows it reads each persona's Genie conversation IDs and successful gateway request
-# MAGIC IDs (and the G-01 request); every later query matches on these exact IDs, this workspace and these identities.
+# MAGIC IDs (and the G-01 request). Allowed-persona audit and usage queries match recorded IDs. Outsider audit queries
+# MAGIC match the agent and identity within the workspace and window. Inference queries use the configured service's
+# MAGIC table: allowed requests match request ID and requester; outsider rows match requester and window.
 # MAGIC
 # MAGIC **Outcomes:** without a suite, or without all three application IDs, all four tests are SKIP and the task ends.
-# MAGIC `missing()` is the one rule for absent evidence: PENDING while any persona concerned had its last result less
-# MAGIC than `log_latency_hours` ago, FAIL once that has passed for all of them.
+# MAGIC `missing()` is the one rule for absent evidence: PENDING when any concerned persona has no last-result timestamp
+# MAGIC or its last result is younger than `log_latency_hours`; otherwise FAIL.
 
 # COMMAND ----------
 import os, sys, json, datetime as dt

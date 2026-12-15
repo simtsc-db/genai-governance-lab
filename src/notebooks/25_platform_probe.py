@@ -97,7 +97,8 @@ except Exception as e:
 # MAGIC for in-Geo enforcement (a cross-Geo-only feature must be refused with the Geography reason).
 # MAGIC
 # MAGIC **Outcomes:**
-# MAGIC * CSP on (`csp_enabled` from 20): D-07 SKIP (2.0 isn't offered on CSP workspaces), P-07 MANUAL (use M-03).
+# MAGIC * CSP on (`lab_setup_status` key `csp_enabled`; its writer task: `resources/lab_audit.job.yml`): D-07 SKIP
+# MAGIC   (2.0 isn't offered on CSP workspaces), P-07 MANUAL (use M-03).
 # MAGIC * 2.0 runs: D-07 PASS or FAIL by the same leak rule as D-06; P-07 INFO (no refusal, so nothing proven).
 # MAGIC * refused, message names Geography / cross-Geo / Designated Services: D-07 PASS and P-07 PASS.
 # MAGIC * refused as not available in this region: D-07 PASS, P-07 INFO (the message doesn't prove the setting).
@@ -365,7 +366,8 @@ def coverage(policy, full_table, tag, value):
     to = {str(x).lower() for x in (policy.get("to_principals") or [])}
     exc = set(policy.get("except_principals") or [])
     if to != {"account users"} or not exc <= CLEARTEXT:
-        return None                                   # why None, not False: an audience this rule can't judge is MANUAL, not uncovered
+        # why None, not False: an audience this rule can't judge is MANUAL, not uncovered
+        return None
     alias = (policy.get("column_mask") or {}).get("on_column")
     conds = [m.get("condition", "") for m in (policy.get("match_columns") or []) if m.get("alias") == alias]
     if len(conds) != 1:

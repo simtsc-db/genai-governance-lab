@@ -48,7 +48,7 @@ TOOLS = f"{C}.{S}_tools"
 # MAGIC %md
 # MAGIC ## Merge staging results and record probe objects — all persona tests
 # MAGIC **Purpose:** move the personas' results into the one table the dashboard reads, without trusting the personas.
-# MAGIC **Runs as:** the deployer, the only identity that can write `test_results`.
+# MAGIC **Runs as:** the deployer; persona groups are not granted write access to the shared results table.
 # MAGIC
 # MAGIC **Outcomes:** no verdict of its own; the statuses (PASS, FAIL, SKIP, ...) are copied as each persona recorded them.
 # MAGIC Per staging table (the three personas, plus `facilitator` if that table exists): rows whose `persona` column
@@ -104,7 +104,8 @@ for p in PERSONAS + ("facilitator",):
 # MAGIC `pending_facilitator_verification`. Only then the deployer re-checks it on the live grants and SCIM groups
 # MAGIC (`genie_attach.verify_pending`) against the attach fixture from `lab_setup_status` (`attach_fixture`).
 # MAGIC
-# MAGIC **Outcomes:** the status `verify_pending` returns, or SKIP when the attach fixture is missing; the row is
+# MAGIC **Outcomes:** FAIL only when verification finds no EXECUTE path for the PII reader now or at setup; otherwise
+# MAGIC SKIP, including verification errors and a missing attach fixture. The row is
 # MAGIC inserted as a new, later row (redacted evidence), which supersedes the provisional one because readers take the
 # MAGIC latest row per test and persona. **Creates / changes:** one `test_results` row, after the sealed-ID check.
 

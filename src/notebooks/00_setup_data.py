@@ -18,7 +18,7 @@
 # MAGIC
 # MAGIC **Where it runs:** the first task (`setup_data`) of the `<prefix>_setup` job, lab target only, started by the
 # MAGIC runner (`./lab run` or the RUN notebook). The job sets no `run_as`, so it runs as the job owner (the deploying
-# MAGIC user). The next tasks are 10 (UC policies), 15 (masked notes), then 16 (Genie Agent) and 17 (GenAI objects).
+# MAGIC user). The task order is defined in `resources/lab/lab_setup.job.yml`.
 # MAGIC This notebook records no test result: it only builds the data the persona probes test against.
 
 # COMMAND ----------
@@ -73,14 +73,14 @@ print("suite run:", RUN)
 # COMMAND ----------
 # MAGIC %md
 # MAGIC ## Synthetic tables and results tables — setup
-# MAGIC **Purpose:** the fixtures every data-layer and Genie test reads: `patient_visits` (2,000 rows, generated with
-# MAGIC `range()`, so every run produces the same values) and `clinical_notes_raw` (free-text notes for the first 200
-# MAGIC visits, with the visit's NRIC, patient label and phone embedded in the text).
+# MAGIC **Purpose:** the fixtures every data-layer and Genie test reads: `patient_visits` (generated with `range()`, so
+# MAGIC every run produces the same values) and `clinical_notes_raw` (free-text notes for a subset of the visits, with
+# MAGIC the visit's NRIC, patient label and phone embedded in the text). Row counts: the SQL below.
 # MAGIC
 # MAGIC **Runs as / prerequisites:** the job owner, with `CREATE TABLE` on the lab schema.
 # MAGIC
 # MAGIC **Creates / changes:**
-# MAGIC * `patient_visits`, `clinical_notes_raw`: `CREATE OR REPLACE` on every run (new UC table IDs). No grants here:
+# MAGIC * `patient_visits`, `clinical_notes_raw`: creates or replaces each table and records its live UC table ID. No grants here:
 # MAGIC   masks, the row filter and grants follow in 10_uc_policies; nobody is ever granted the raw notes.
 # MAGIC * `test_results_<persona>` and `probe_log_<persona>` for each persona (`CREATE ... IF NOT EXISTS`, kept across
 # MAGIC   runs): each persona job writes only its own staging table; the collector (40) merges them into `test_results`.

@@ -39,8 +39,9 @@ dbutils.library.restartPython()
 # MAGIC
 # MAGIC **What the cell does, in order:**
 # MAGIC 1. Data sources: `patient_visits`, plus `clinical_notes_masked` only when `notes_masking_check` is `ok`.
-# MAGIC 2. Ownership: walks the manifest's `genie_space` rows, newest first. A space is updated in place only if its row
-# MAGIC    has creation proof and its live title and description are a lab pair (or the title recorded at creation).
+# MAGIC 2. Ownership: walks the manifest's `genie_space` rows in reverse collection order; chronological order is not
+# MAGIC    guaranteed. A space is updated in place only if it passes `genie_space_owned`: it requires creation proof and
+# MAGIC    either a matching lab title/description pair or the exact title recorded at creation.
 # MAGIC    A recorded space that fails this is marked unproven, left untouched and listed for manual review at teardown.
 # MAGIC    A space ID named only in `lab_setup_status` is never adopted.
 # MAGIC 3. Update the owned space (same ID); if there is none, or the update fails, create a new space and record it as
@@ -50,7 +51,8 @@ dbutils.library.restartPython()
 # MAGIC
 # MAGIC **Creates / changes:** at most one Genie space, its ACL entries, one `lab_setup_status` key, manifest rows.
 # MAGIC
-# MAGIC **Cleanup:** teardown trashes the space only with the same proof (creation proof plus a lab title/description);
+# MAGIC **Cleanup:** teardown trashes the space only with the same proof: it requires creation proof and either a
+# MAGIC matching lab title/description pair or the exact title recorded at creation;
 # MAGIC anything else is listed for manual review.
 
 # COMMAND ----------

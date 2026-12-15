@@ -14,8 +14,7 @@
 # MAGIC **Where it runs:** task `inventory` of the `<prefix>_audit` job (both targets), after 20_audit_settings (which
 # MAGIC registered the suite run), as the job owner (the deploying user; no `run_as`). The checks themselves are in
 # MAGIC `src/lib/inventory.py`; the test IDs and descriptions are the `kind: inventory` entries of
-# MAGIC `expectations/controls.yml` (P-09 … P-16, A-06, A-07, G-05, T-03 … T-06, B-10 … B-12, S-02, S-03, V-03, R-02,
-# MAGIC C-03, C-04, O-04).
+# MAGIC `expectations/controls.yml`; the account-level ones are `inventory.ACCOUNT_CHECKS`.
 # MAGIC
 # MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
 # MAGIC installed versions are the ones imported; then find `src/lib` (next to this notebook, in a Git folder or in the
@@ -98,7 +97,8 @@ for tid, (records, headline) in results.items():
     rows += inv.detail_rows(RUN, tid, records, "notebook")
 if rows:
     frame = spark.createDataFrame(rows, StructType.fromDDL(inv.DETAIL_TABLE_COLS)).select(*inv.DETAIL_COLS)
-    verify_sealed_table_id(DETAIL, SEALED, w)      # why again: right before the write, not only before collecting
+    # why again: right before the write, not only before collecting
+    verify_sealed_table_id(DETAIL, SEALED, w)
     frame.write.mode("append").saveAsTable(DETAIL)
     print(f"Wrote {len(rows)} inventory detail rows to {DETAIL}")
 rec.flush()
