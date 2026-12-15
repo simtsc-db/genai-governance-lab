@@ -7,6 +7,14 @@
 # MAGIC staging table. From each persona's probe log (`probe_log_<persona>`, written BEFORE every B-probe create) it
 # MAGIC records every probe object whose deletion wasn't verified in `lab_manifest`, so teardown removes it. A name
 # MAGIC must equal the exact per-run name for that persona, kind and run ID, so a persona can't point teardown elsewhere.
+# MAGIC
+# MAGIC **Where it runs:** the `<prefix>_collect` job, which the runner starts after the three persona jobs, and again as
+# MAGIC the first task of `<prefix>_evidence`. Both jobs set no `run_as`: it runs as the job owner (the deployer). Running
+# MAGIC it twice is safe: the merge inserts only rows not yet in `test_results`.
+# MAGIC
+# MAGIC **Bootstrap:** the first cell finds `src/lib` (next to this notebook, in a Git folder or in the bundle's deployed
+# MAGIC files; no `%pip` cell here) and reads the widgets `catalog`, `schema`, `resource_prefix`, plus `suite_run_id`
+# MAGIC and `sealed_table_ids` from the runner.
 
 # COMMAND ----------
 import os, sys, json, re
@@ -37,6 +45,25 @@ man = Manifest(spark, C, S, "40_collect", RUN)
 TOOLS = f"{C}.{S}_tools"
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Merge staging results and record probe objects — all persona tests
+# MAGIC **Purpose:** move the personas' results into the one table the dashboard reads, without trusting the personas.
+# MAGIC **Runs as:** the deployer, the only identity that can write `test_results`.
+# MAGIC
+# MAGIC **Outcomes:** no verdict of its own; the statuses (PASS, FAIL, SKIP, ...) are copied as each persona recorded them.
+# MAGIC Per staging table (the three personas, plus `facilitator` if that table exists): rows whose `persona` column
+# MAGIC isn't the table's persona are counted as `rejected_wrong_persona` and not copied.
+# MAGIC
+# MAGIC **Creates / changes:**
+# MAGIC * `test_results`: `MERGE ... WHEN NOT MATCHED THEN INSERT` on (run, test, persona, timestamp), after the sealed-ID
+# MAGIC   check, so a rerun adds nothing twice and never overwrites a row.
+# MAGIC * `lab_manifest`: one `probe_object` row for each B-probe object whose latest log state isn't `deleted_verified`
+# MAGIC   or `create_failed` and whose name is exactly the expected per-run name. A-09 attach rows are skipped (the
+# MAGIC   facilitator's manifest row owns that fixture), and a B-14 version on the lab's own model goes with the model.
+# MAGIC
+# MAGIC **Cleanup:** teardown deletes the recorded probe objects by these checked names.
+
+# COMMAND ----------
 report = {}
 for p in PERSONAS + ("facilitator",):
     st = f"{T}.test_results_{p}"
@@ -62,12 +89,24 @@ for p in PERSONAS + ("facilitator",):
             if r.kind == "model-versions" and r.name == f"{C}.{S}.{N['model']}/versions/new":
                 # B-14: a version left on the lab's own model goes with that model (teardown deletes it, all versions)
                 print("probe model version pending: removed with the lab model", r.name); continue
+            # why the exact name: a persona writes its own log, so a free-form name could make teardown delete anything
             if r.name != expected_probe_name(r.kind, p, r.rid, TOOLS, r.test_id, N["probe_endpoint"], f"{C}.{S}"):
                 rejected += 1; print("REJECTED probe record (not this persona's per-run name):", p, r.kind, r.name)
                 continue
             man.add("probe_object", f"{r.kind}|{r.name}", {"source": f"probe_log_{p}", "state": r.state, "run_id": r.run_id})
             pending += 1
         report[p].update({"probe_objects_pending": pending, "probe_records_rejected": rejected})
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## A-09 · facilitator re-check of a provisional PII-reader result
+# MAGIC **Purpose:** the PII reader can't always read its own grants, so its A-09 result can arrive as SKIP marked
+# MAGIC `pending_facilitator_verification`. Only then the deployer re-checks it on the live grants and SCIM groups
+# MAGIC (`genie_attach.verify_pending`) against the attach fixture from `lab_setup_status` (`attach_fixture`).
+# MAGIC
+# MAGIC **Outcomes:** the status `verify_pending` returns, or SKIP when the attach fixture is missing; the row is
+# MAGIC inserted as a new, later row (redacted evidence), which supersedes the provisional one because readers take the
+# MAGIC latest row per test and persona. **Creates / changes:** one `test_results` row, after the sealed-ID check.
 
 # COMMAND ----------
 # A-09: a pii_reader attach that persisted while the persona couldn't read its own grants is provisional (SKIP,

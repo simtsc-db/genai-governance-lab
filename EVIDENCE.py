@@ -12,6 +12,18 @@
 # MAGIC | evidence | runs the evidence job for exactly the suite the check cell showed, then shows the results |
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ### Bootstrap — setup
+# MAGIC **Purpose:** three cells that prepare this notebook's Python. `%pip install` the `databricks-sdk` and `pyyaml`
+# MAGIC versions pinned in `src/constraints.txt` (the same pins as the job notebooks); `restartPython()` so those versions
+# MAGIC are the ones imported; then the setup cell finds this Git folder (the folder holding `src/lib/runner.py`, looked
+# MAGIC up from the working directory and from this notebook's workspace path) and imports `notebook_steps` from it.
+# MAGIC
+# MAGIC **Runs as:** you. Every later cell calls the workspace APIs with your identity (serverless notebook compute).
+# MAGIC
+# MAGIC **Creates / changes:** nothing in the workspace; the installs are local to this notebook's Python.
+
+# COMMAND ----------
 # MAGIC %pip install -q -c src/constraints.txt databricks-sdk pyyaml
 
 # COMMAND ----------
@@ -32,6 +44,7 @@ def _root():
             return d
     raise RuntimeError(f"src/lib/runner.py not found next to this notebook (looked in {here})")
 ROOT = _root()
+# why src/lib goes first on the path: the runner and its helpers are imported from this Git folder, not from site-packages
 sys.path.insert(0, os.path.join(ROOT, "src", "lib"))
 import notebook_steps as steps
 
@@ -55,9 +68,14 @@ CHECK = steps.evidence_check(lab)
 # MAGIC %md
 # MAGIC ### Evidence
 # MAGIC Runs the evidence job for exactly the suite the check cell showed in this session.
+# MAGIC
+# MAGIC **Creates / changes:** one run of the `<prefix>_evidence` job (40_collect, then 50_evidence), which appends the
+# MAGIC O-01, O-02, O-03 and G-04 rows for that suite. **Outcomes:** PASS, FAIL, SKIP, or PENDING while the logs haven't
+# MAGIC arrived (run this notebook again later); then the results are shown.
 
 # COMMAND ----------
 EVIDENCE = steps.evidence(lab, globals().get("CHECK"))
 
 # COMMAND ----------
+# The exit value (a job run's output): the deployment found plus each step's result, as JSON
 dbutils.notebook.exit(steps.exit_value(lab, evidence=EVIDENCE))

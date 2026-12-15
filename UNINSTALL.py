@@ -23,6 +23,18 @@
 dbutils.widgets.dropdown("confirm", "false", ["false", "true"], "confirm: true = remove what the plan cell shows")
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ### Bootstrap — setup
+# MAGIC **Purpose:** three cells that prepare this notebook's Python. `%pip install` the `databricks-sdk` and `pyyaml`
+# MAGIC versions pinned in `src/constraints.txt` (the same pins as the job notebooks); `restartPython()` so those versions
+# MAGIC are the ones imported; then the setup cell finds this Git folder (the folder holding `src/lib/runner.py`, looked
+# MAGIC up from the working directory and from this notebook's workspace path) and imports `notebook_steps` from it.
+# MAGIC
+# MAGIC **Runs as:** you. Every later cell calls the workspace APIs with your identity (serverless notebook compute).
+# MAGIC
+# MAGIC **Creates / changes:** nothing in the workspace; the installs are local to this notebook's Python.
+
+# COMMAND ----------
 # MAGIC %pip install -q -c src/constraints.txt databricks-sdk pyyaml
 
 # COMMAND ----------
@@ -43,6 +55,7 @@ def _root():
             return d
     raise RuntimeError(f"src/lib/runner.py not found next to this notebook (looked in {here})")
 ROOT = _root()
+# why src/lib goes first on the path: the runner and its helpers are imported from this Git folder, not from site-packages
 sys.path.insert(0, os.path.join(ROOT, "src", "lib"))
 import notebook_steps as steps
 
@@ -59,6 +72,9 @@ lab = steps.detect(dbutils, spark, display, ROOT, purpose="uninstall")
 # MAGIC %md
 # MAGIC ### Plan
 # MAGIC What the uninstall cell would remove. Changes nothing.
+# MAGIC
+# MAGIC **Purpose:** the dry run (teardown with `apply=False`): every object that would be removed and every one that
+# MAGIC would be kept for manual review because the lab has no proof it created it.
 
 # COMMAND ----------
 PLAN = steps.uninstall_plan(lab)
@@ -69,6 +85,10 @@ PLAN = steps.uninstall_plan(lab)
 # MAGIC Removes exactly what the plan cell above showed in this session, and only while the `confirm` widget is `true`;
 # MAGIC if the deployment changed since the plan, it stops and removes nothing (run the plan cell again). With
 # MAGIC `confirm` = `false` it prints the plan again and removes nothing.
+# MAGIC
+# MAGIC **Cleanup, in this order:** export the results, then what the plan listed: the personas (lab target), grants, the
+# MAGIC scheduled next-day run, the dashboard, jobs, schemas, the lab's own SQL warehouse if Deploy created one, and the
+# MAGIC bundle folder. Objects the lab can't prove it created are never removed; they stay listed for manual review.
 
 # COMMAND ----------
 UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutils), dbutils=dbutils)
@@ -78,4 +98,5 @@ UNINSTALLED = steps.uninstall(lab, globals().get("PLAN"), steps.confirmed(dbutil
 steps.confirm_widget(dbutils)
 
 # COMMAND ----------
+# The exit value (a job run's output): the deployment found plus each step's result, as JSON
 dbutils.notebook.exit(steps.exit_value(lab, uninstall=UNINSTALLED))

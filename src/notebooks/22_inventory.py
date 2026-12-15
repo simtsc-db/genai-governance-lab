@@ -10,6 +10,17 @@
 # MAGIC policies, budgets) need an account login: they are collected only from the shell,
 # MAGIC `./lab run --account-profile <profile>`. Without it they are recorded as `not_collected`.
 # MAGIC No user names or e-mail addresses are recorded: users appear only as their type.
+# MAGIC
+# MAGIC **Where it runs:** task `inventory` of the `<prefix>_audit` job (both targets), after 20_audit_settings (which
+# MAGIC registered the suite run), as the job owner (the deploying user; no `run_as`). The checks themselves are in
+# MAGIC `src/lib/inventory.py`; the test IDs and descriptions are the `kind: inventory` entries of
+# MAGIC `expectations/controls.yml` (P-09 … P-16, A-06, A-07, G-05, T-03 … T-06, B-10 … B-12, S-02, S-03, V-03, R-02,
+# MAGIC C-03, C-04, O-04).
+# MAGIC
+# MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
+# MAGIC installed versions are the ones imported; then find `src/lib` (next to this notebook, in a Git folder or in the
+# MAGIC bundle's deployed files), import `checks` and `inventory` and read the widgets (`catalog`, `schema`,
+# MAGIC `warehouse_id`, `account_inventory`).
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
@@ -50,6 +61,17 @@ DETAIL = f"{T}.{inv.DETAIL_TABLE}"
 verify_sealed_table_id(DETAIL, SEALED, w)          # before anything is collected: a replaced table stops the job
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Collect the workspace inventory — inventory (no verdict)
+# MAGIC **Purpose:** read every workspace inventory item with GET requests and SELECT statements only; nothing is
+# MAGIC changed. **Runs as:** the job owner; what it can't read is recorded with collection state `denied`,
+# MAGIC `not_exposed` or `partial` instead of a guess.
+# MAGIC
+# MAGIC Account items (`inventory.ACCOUNT_CHECKS`: account settings, OAuth app connections, account IP access lists,
+# MAGIC network policies, budgets) are not read here. With `account_inventory` = `shell` the runner collects them after
+# MAGIC this job with your account profile; otherwise they get `not_collected` records with the note why.
+
+# COMMAND ----------
 def sql(statement):
     return [r.asDict() for r in spark.sql(statement).collect()]
 
@@ -57,6 +79,15 @@ results = inv.WorkspaceInventory(w, sql, str(w.get_workspace_id()), WH).collect(
 if not ACCOUNT_BY_SHELL:
     for tid in inv.ACCOUNT_CHECKS:
         results[tid] = (inv.not_collected_records(tid), "account item: " + inv.ACCOUNT_NOTE)
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Write the inventory — inventory (no verdict)
+# MAGIC **Outcomes:** one **INFO** row per check in `test_results` (summary text and evidence), never PASS / FAIL.
+# MAGIC
+# MAGIC **Creates / changes:** the detail records appended to `test_results_detail` and the summary rows appended to
+# MAGIC `test_results`; each write comes right after a check that the table still has its sealed UC table ID (the
+# MAGIC detail table was also checked once before anything was collected).
 
 # COMMAND ----------
 from pyspark.sql.types import StructType
@@ -67,7 +98,7 @@ for tid, (records, headline) in results.items():
     rows += inv.detail_rows(RUN, tid, records, "notebook")
 if rows:
     frame = spark.createDataFrame(rows, StructType.fromDDL(inv.DETAIL_TABLE_COLS)).select(*inv.DETAIL_COLS)
-    verify_sealed_table_id(DETAIL, SEALED, w)
+    verify_sealed_table_id(DETAIL, SEALED, w)      # why again: right before the write, not only before collecting
     frame.write.mode("append").saveAsTable(DETAIL)
     print(f"Wrote {len(rows)} inventory detail rows to {DETAIL}")
 rec.flush()

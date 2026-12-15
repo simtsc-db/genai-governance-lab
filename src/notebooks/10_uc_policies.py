@@ -13,9 +13,21 @@
 # MAGIC
 # MAGIC Outcomes go to `lab_setup_status`, which the persona probes read to tell FAIL from "not set up".
 # MAGIC Everything created or granted is recorded in `lab_manifest`.
+# MAGIC
+# MAGIC **Where it runs:** task `uc_policies` of the `<prefix>_setup` job (lab target), after 00_setup_data; as the job
+# MAGIC owner (the deploying user; no `run_as`). It records no test result itself: each step writes `ok` or
+# MAGIC `error: <first line>` under its own key in `lab_setup_status`, and a failed step does not stop the others. The
+# MAGIC persona probes (30) read these keys, so a test whose setup step failed can be reported as SKIP with that reason
+# MAGIC (for example D-03 while `abac_policy` isn't `ok`) instead of a FAIL that would blame the control.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
+# MAGIC
+# MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
+# MAGIC freshly installed versions are the ones imported; then find `src/lib` (next to this notebook, in a Git folder or
+# MAGIC in the bundle's deployed files), import the helpers from `checks.py` and read the widgets. Group names are
+# MAGIC validated by `principal()`, catalog and schema by `name()`, and tag keys by `tag_key()` before they reach any
+# MAGIC SQL text. `run(key, sql)` runs one statement and records its outcome under `key`.
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
@@ -68,6 +80,8 @@ legacy = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
 status = {}
 
+# why keep going on errors: every setup step is reported separately, so one missing privilege skips only the tests
+# that need that step (SKIP with this reason) and not the whole suite
 def run(key, sql, args=None):
     try:
         spark.sql(sql, args=args) if args else spark.sql(sql)
@@ -78,7 +92,24 @@ def run(key, sql, args=None):
     return status[key] == "ok"
 
 # COMMAND ----------
-# MAGIC %md ## 1–2 · Column masks and row filter (classic UC functions)
+# MAGIC %md ## 1–2 · Column masks and row filter (classic UC functions) — D-01, D-02
+# MAGIC **Purpose:** the per-table controls the persona probes test. **Control:** the mask function returns the value
+# MAGIC in cleartext only to members of the PII readers group (`is_account_group_member`), otherwise `*****` plus the
+# MAGIC last character; it is set on `nric` and `patient_name`. The row filter keeps all four facilities for the
+# MAGIC all-facilities group and only `Polyclinic North` for everyone else.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner, who owns `patient_visits` (created by 00) and holds
+# MAGIC `CREATE FUNCTION` on the lab schema; the group widgets are set by the runner.
+# MAGIC
+# MAGIC **Outcomes:** `lab_setup_status` keys `mask_fn`, `filter_fn`, `mask_nric`, `mask_name`, `row_filter`. The
+# MAGIC verdicts (PASS/FAIL against `expectations/controls.yml`: D-01 masked for clinician and outsider, cleartext for
+# MAGIC the PII reader; D-02 one facility vs four) are written later by the persona probes.
+# MAGIC
+# MAGIC **Creates / changes:** two functions (`CREATE OR REPLACE`, recorded in `lab_manifest` with their new UC IDs only
+# MAGIC when the statement succeeded); a column mask on two columns and a row filter on `patient_visits`.
+# MAGIC
+# MAGIC **Cleanup:** teardown drops the functions while their UC IDs match the manifest; the masks and the filter go
+# MAGIC with the table.
 
 # COMMAND ----------
 if run("mask_fn", f"""CREATE OR REPLACE FUNCTION {T}.{q(MASK_FN)}(v STRING) RETURNS STRING
@@ -94,10 +125,28 @@ run("mask_name", f"ALTER TABLE {T}.patient_visits ALTER COLUMN patient_name SET 
 run("row_filter", f"ALTER TABLE {T}.patient_visits SET ROW FILTER {T}.{q(FILTER_FN)} ON (facility)")
 
 # COMMAND ----------
-# MAGIC %md ## 3 · ABAC: governed tag + one policy for every tagged column
+# MAGIC %md ## 3 · ABAC: governed tag + one policy for every tagged column — D-03
 # MAGIC Governed tags are account-level objects. If the lab can't create one (no permission, or the
 # MAGIC account's tag limit is reached), set the bundle variables `pii_tag_key` / `pii_tag_value` to an
 # MAGIC existing governed tag and rerun this task. System tags (`class.*`) are never created or deleted.
+# MAGIC
+# MAGIC **Purpose:** show that one schema-level policy masks a column because of its tag, with no mask on the table
+# MAGIC itself. **Control:** the policy `COLUMN MASK ... TO account users EXCEPT <PII readers> ... MATCH COLUMNS
+# MAGIC has_tag(<key>)` (or `has_tag_value` when `pii_tag_value` is set), applied to `phone` through the tag.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner; creating a non-system governed tag needs the account-level tag
+# MAGIC policy permission. The default key `class.phone_number` is a system tag, so nothing is created at account level.
+# MAGIC
+# MAGIC **Outcomes:** `lab_setup_status` keys `governed_tag`, `abac_mask_fn`, `tag_phone`, `abac_policy`; the D-03 verdict
+# MAGIC comes from the persona probes.
+# MAGIC
+# MAGIC **Creates / changes:** a governed tag policy only if the key isn't listed yet and isn't `class.*` (recorded as
+# MAGIC created, proof: absent in the list just before); the ABAC mask function; the tag on `patient_visits.phone`; the
+# MAGIC schema policy.
+# MAGIC
+# MAGIC **Cleanup:** teardown deletes the policy and function while their UC IDs match the manifest, and the governed tag
+# MAGIC only when its manifest row has the creation proof (and its `delete_governed_tag` widget is `true`, the default);
+# MAGIC a tag adopted from an earlier lab version's `lab_setup_status` is never deleted, only listed for manual review.
 
 # COMMAND ----------
 from databricks.sdk import WorkspaceClient
@@ -105,6 +154,7 @@ from databricks.sdk.service.tags import TagPolicy, Value
 w = WorkspaceClient()
 try:
     existing = {t.tag_key for t in w.tag_policies.list_tag_policies()}
+    # why list first: the listing is the proof that the tag was absent, so teardown may delete only a tag this run made
     if TAG not in existing and not TAG.startswith("class."):
         w.tag_policies.create_tag_policy(TagPolicy(tag_key=TAG, description="GenAI governance lab: PII class",
                                                    values=[Value(name=TAGV)] if TAGV else None))
@@ -140,6 +190,17 @@ if run("abac_policy", f"""CREATE OR REPLACE POLICY {q(N["abac_policy"])} ON SCHE
 # MAGIC hand, so the lab sets `class.sg_nric` **manually** on one column of a separate table,
 # MAGIC `sg_identifiers_simulated`, and labels it SIMULATED everywhere (table comment, manifest, D-08 evidence).
 # MAGIC If Unity Catalog refuses to set the system tag by hand, nothing is faked and D-08 reports that.
+# MAGIC
+# MAGIC **Control (D-08):** every column tagged with one of `nric_tag_keys` is covered by a schema mask policy, cleartext
+# MAGIC only for the PII readers group. **Outcomes:** `lab_setup_status` keys `abac_sg_policy` (and, on the per-tag
+# MAGIC fallback, `abac_sg_policy_combined` with the combined statement's error and `abac_sg_policy_<n>`), `sg_sim_table`,
+# MAGIC `sg_tag_simulated`. The D-08 verdict is written by 25_platform_probe (PASS when every tagged column is covered;
+# MAGIC INFO when classification isn't enabled or no tags exist).
+# MAGIC
+# MAGIC **Creates / changes:** one combined policy, or one policy per tag key when the combined `OR` match is refused;
+# MAGIC the table `sg_identifiers_simulated` (20 synthetic rows from `patient_visits`) and its hand-set tag, recorded
+# MAGIC with `simulated: true`. **Cleanup:** teardown deletes the policies and the table while their UC IDs match the
+# MAGIC manifest.
 
 # COMMAND ----------
 SG_MATCH = " OR ".join(f"has_tag('{t}')" for t in SG_TAGS)
@@ -153,6 +214,7 @@ sg_ok = run("abac_sg_policy", f"""CREATE OR REPLACE POLICY {q(N["sg_policy"])} O
 if sg_ok:
     man.record_uc("policy", f"{C}.{S}:{N['sg_policy']}", w, replaced_now=True)
 else:  # older runtimes: one policy per tag key
+    # why: keep the combined statement's error under its own key; abac_sg_policy is "ok" only if every per-tag one is
     status["abac_sg_policy_combined"] = status["abac_sg_policy"]
     oks = []
     for i, t in enumerate(SG_TAGS):
@@ -173,9 +235,26 @@ if run("sg_sim_table", f"""CREATE OR REPLACE TABLE {T}.sg_identifiers_simulated
         man.add("tag_assignment", f"{C}.{S}.sg_identifiers_simulated.nric", {"tag": SG_TAGS[0], "simulated": True})
 
 # COMMAND ----------
-# MAGIC %md ## 5 · Grants
+# MAGIC %md ## 5 · Grants — D-01, D-02, D-03, D-04 prerequisites
 # MAGIC `USE CATALOG` is granted only where a group doesn't already hold it, and recorded, so teardown revokes
 # MAGIC only what the lab added. Each persona gets SELECT + MODIFY on **its own** staging results table only.
+# MAGIC
+# MAGIC **Purpose:** give each persona group exactly the access the tests assume, and take back what earlier lab versions
+# MAGIC granted too widely. **Control (D-04, the raw half):** `clinical_notes_raw` is never granted to anyone; the
+# MAGIC masked copy is granted by 15_masked_notes only after it passes its leak check.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner, who can grant on the catalog, the lab and tools schemas and the lab
+# MAGIC tables; the persona group widgets.
+# MAGIC
+# MAGIC **Creates / changes:** for each persona group: `USE SCHEMA` on the lab and the tools schema (unless already held
+# MAGIC directly); `USE CATALOG` only if not held; `SELECT` on `patient_visits`; `SELECT, MODIFY` on its own
+# MAGIC `test_results_<persona>` and `probe_log_<persona>`; `REVOKE` of any access to the shared `test_results` and of
+# MAGIC `MODIFY` on the other personas' staging tables; finally `SELECT` on `lab_setup_status`. Then `lab_setup_status`
+# MAGIC is refreshed in place (same UC table ID) with every key of this run.
+# MAGIC
+# MAGIC **Cleanup:** teardown revokes a `USE CATALOG` grant only when its manifest row has the before/after proof; a
+# MAGIC lab group's `USE CATALOG` without that proof is kept and listed for manual review. Grants on the lab tables and
+# MAGIC schemas go when uninstall removes them.
 
 # COMMAND ----------
 def direct_privs(securable: str, obj: str) -> set:
@@ -199,6 +278,7 @@ cat_privs = direct_privs("CATALOG", q(C))
 for p, g in PERSONA_GROUP.items():
     held = {a for (pr, a) in cat_privs if pr == g}
     if not held & {"USE CATALOG", "ALL PRIVILEGES"}:
+        # why re-read the grants after the GRANT: only "absent before, present after" lets teardown revoke it later
         if run(f"use_catalog_{p}", f"GRANT USE CATALOG ON CATALOG {q(C)} TO {qp(g)}") and \
                 (g, "USE CATALOG") in direct_privs("CATALOG", q(C)):
             # proof: absent before this run's GRANT, present after
@@ -221,6 +301,7 @@ for p, g in PERSONA_GROUP.items():
 for k, v in legacy.items():
     if not k.startswith(("use_catalog_", "select_status_", "modify_results_", "select_setup_status_")):
         status.setdefault(k, v)
+# why last: the persona probes read this table, so it is written only after every step above has its outcome
 refresh_rows(spark, f"{T}.lab_setup_status", SETUP_STATUS_COLS,
              [(k, str(v)) for k, v in status.items()], SEALED)   # same table ID
 man.record_uc("table", f"{C}.{S}.lab_setup_status", w, replaced_now=False)   # refreshed in place, same ID

@@ -9,6 +9,23 @@
 # MAGIC table** first and checked for leftover NRICs, phone numbers, patient labels and empty text. Only a clean
 # MAGIC candidate replaces `clinical_notes_masked` and gets grants; otherwise nobody gets access, Genie doesn't attach
 # MAGIC the notes and the vector index isn't built (`notes_masking_check` in `lab_setup_status`).
+# MAGIC
+# MAGIC **Where it runs:** task `masked_notes` of the `<prefix>_setup` job (lab target), after 10_uc_policies, as the job
+# MAGIC owner (the deploying user; no `run_as`). 16_genie_agent and 17_genai_setup run after it and read its
+# MAGIC `notes_masking_check`. It records no test result: D-04 (raw notes denied, masked copy allowed, for every
+# MAGIC persona) is tested by the persona probes (30), and D-06 (`ai_mask` 1.0 on free text) by 25_platform_probe.
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Bootstrap and the private candidate — D-04 setup
+# MAGIC **Purpose:** find `src/lib` (next to this notebook, in a Git folder or in the bundle's deployed files; no `%pip`
+# MAGIC cell here), read the widgets, and prepare the candidate: a table name that is new for every run.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner. Widgets `catalog`, `schema`; `suite_run_id`, `sealed_table_ids`
+# MAGIC from the runner. `clinical_notes_raw` (00_setup_data) must have rows, else the task stops.
+# MAGIC
+# MAGIC **Creates / changes:** a `lab_manifest` row for the candidate, written **before** the table exists, so a run that
+# MAGIC dies between create and drop still leaves a record for teardown. `leaks()` and `REGEX_SQL` are only defined here.
 
 # COMMAND ----------
 import os, sys
@@ -39,6 +56,7 @@ w = WorkspaceClient()                              # immutable UC table IDs for 
 import uuid
 CAND_NAME = f"clinical_notes_masked_candidate_{uuid.uuid4().hex[:8]}"   # unique per run, recorded before creation
 CAND = f"{T}.{q(CAND_NAME)}"                       # private: no grants, never attached to Genie or an index
+# why before the CREATE: the record must exist even if this run fails before it can drop the candidate
 man.add("table", f"{C}.{S}.{CAND_NAME}", {"candidate": True})
 n_seed = spark.table(f"{T}.clinical_notes_raw").count()
 if n_seed == 0:
@@ -57,6 +75,22 @@ REGEX_SQL = f"""
                  '[STFGM][0-9]{{7}}[A-Z]', '[NRIC]'), '{PHONE_SQL}', '[PHONE]'),
                  'Patient [^(]+\\\\(', 'Patient [NAME] (') AS note
     FROM {T}.clinical_notes_raw"""
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Mask and validate the candidate — D-04 setup (the masked half)
+# MAGIC **Purpose:** produce masked notes and prove they are clean before anyone can read them. **Control:** mask free
+# MAGIC text before an AI surface sees it.
+# MAGIC
+# MAGIC `ai_mask(note, ['person name', 'national identity card number', 'phone number'])` writes the candidate. If
+# MAGIC `ai_mask` fails, or leaves an NRIC, a phone number, a patient label or empty text in any row (`note_issue`), the
+# MAGIC candidate is rebuilt with the regex fallback (`[NRIC]`, `[PHONE]`, `Patient [NAME] (`). Either way the final
+# MAGIC candidate is checked again.
+# MAGIC
+# MAGIC **Outcomes:** `check` is `ok` only when no row leaks and the candidate has exactly as many rows as the raw notes;
+# MAGIC otherwise `error: ...` with up to five offending `visit_id`s. `method` records which masking was used.
+# MAGIC
+# MAGIC **Creates / changes:** the candidate table (no grants), recorded with its live UC ID.
 
 # COMMAND ----------
 # 1. Build the candidate (private). 2. Validate it. 3. Only then replace clinical_notes_masked and grant.
@@ -86,6 +120,23 @@ check = ("ok" if not bad and n_cand == n_raw else
 print("masking check:", check)
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## Publish or withhold, then drop the candidate — D-04 setup
+# MAGIC **Purpose:** only a validated copy becomes `clinical_notes_masked` and gets readers.
+# MAGIC
+# MAGIC **Creates / changes:**
+# MAGIC * `check == "ok"`: `clinical_notes_masked` is replaced from the candidate (new UC ID, recorded) and every
+# MAGIC   principal with `SELECT` on `patient_visits` (granted in 10_uc_policies) gets `SELECT` on it.
+# MAGIC * otherwise, if an older `clinical_notes_masked` exists, those principals' `SELECT` on it is revoked, so no
+# MAGIC   unvalidated copy stays readable.
+# MAGIC * `lab_setup_status` keys `notes_masking` (the method) and `notes_masking_check` (`ok` or the error), each write
+# MAGIC   after the sealed-ID check of that table.
+# MAGIC
+# MAGIC **Cleanup:** the candidate is dropped here only while it still has the UC ID recorded at creation, and its
+# MAGIC manifest row is removed with it; if the ID differs or the table is gone, the row stays and teardown lists it for
+# MAGIC manual review. `clinical_notes_masked` is dropped by teardown while its UC ID matches the manifest.
+
+# COMMAND ----------
 # Same readers as patient_visits (granted in 10_uc_policies), and only after the check passed.
 groups = []
 for row in spark.sql(f"SHOW GRANTS ON TABLE {T}.patient_visits").collect():
@@ -103,6 +154,7 @@ elif spark.catalog.tableExists(f"{C}.{S}.clinical_notes_masked"):
     for g in groups:
         spark.sql(f"REVOKE SELECT ON TABLE {T}.clinical_notes_masked FROM {qp(g)}")
     print("NOT published: candidate failed the leak check; access to the existing masked table revoked")
+# why check right before the DROP: a table someone swapped in under this name since the CREATE is never dropped
 if uc_object_id(w, "table", f"{C}.{S}.{CAND_NAME}") == CAND_ID:   # still this run's candidate (same UC ID)
     spark.sql(f"DROP TABLE {CAND}")
     man.remove("table", f"{C}.{S}.{CAND_NAME}")

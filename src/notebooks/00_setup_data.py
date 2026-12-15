@@ -15,6 +15,30 @@
 # MAGIC | `test_results`, `test_results_<persona>` | results (admin) and per-persona staging tables |
 # MAGIC | `suite_runs`, `test_catalogue` | suite registry and the expected results, for the dashboard |
 # MAGIC | `lab_manifest` | every object the lab created; teardown deletes only these |
+# MAGIC
+# MAGIC **Where it runs:** the first task (`setup_data`) of the `<prefix>_setup` job, lab target only, started by the
+# MAGIC runner (`./lab run` or the RUN notebook). The job sets no `run_as`, so it runs as the job owner (the deploying
+# MAGIC user). The next tasks are 10 (UC policies), 15 (masked notes), then 16 (Genie Agent) and 17 (GenAI objects).
+# MAGIC This notebook records no test result: it only builds the data the persona probes test against.
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Bootstrap and suite registration — setup
+# MAGIC **Purpose:** find the lab library and register this suite run before any data is written. `_lab_lib()` looks
+# MAGIC for `src/lib/checks.py` next to this notebook, first from the working directory, then from the notebook's
+# MAGIC workspace path, so the same code works in a Git folder and in the bundle's deployed files. Unlike the other job
+# MAGIC notebooks there is no `%pip` / restart cell here.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner. Widgets `catalog` and `schema` (job base parameters); `suite_run_id`
+# MAGIC and `sealed_table_ids` are job parameters the runner passes (a standalone run uses its own job run ID as the
+# MAGIC suite ID). The lab schema exists (Deploy creates it) and the runner has already created the protected results
+# MAGIC tables (`suite_runs`, `test_catalogue`, `test_results`, `lab_setup_status`, `test_results_detail`) and sealed
+# MAGIC their Unity Catalog table IDs.
+# MAGIC
+# MAGIC **Creates / changes:** one `suite_runs` row for this run in mode `demo` (first writer wins, so a rerun keeps the
+# MAGIC original start time) and the `test_catalogue` rows, refreshed in place from `expectations/controls.yml`. Every
+# MAGIC write to a protected table is preceded by a check that the table still has its sealed ID; a table that was
+# MAGIC dropped and recreated in between blocks the write instead of receiving results.
 
 # COMMAND ----------
 import os, sys
@@ -39,11 +63,32 @@ C, S = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 T = f"{q(C)}.{q(S)}"
 RUN = suite_run_id(dbutils)
 SEALED = sealed_table_ids(dbutils)
+# why first: the suite row must exist before any later task writes results that point to it
 register_suite(spark, C, S, RUN, "demo", SEALED)
 man = Manifest(spark, C, S, "00_setup_data", RUN)
 from databricks.sdk import WorkspaceClient
 w = WorkspaceClient()                              # reads each table's immutable UC ID for the manifest
 print("suite run:", RUN)
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Synthetic tables and results tables — setup
+# MAGIC **Purpose:** the fixtures every data-layer and Genie test reads: `patient_visits` (2,000 rows, generated with
+# MAGIC `range()`, so every run produces the same values) and `clinical_notes_raw` (free-text notes for the first 200
+# MAGIC visits, with the visit's NRIC, patient label and phone embedded in the text).
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner, with `CREATE TABLE` on the lab schema.
+# MAGIC
+# MAGIC **Creates / changes:**
+# MAGIC * `patient_visits`, `clinical_notes_raw`: `CREATE OR REPLACE` on every run (new UC table IDs). No grants here:
+# MAGIC   masks, the row filter and grants follow in 10_uc_policies; nobody is ever granted the raw notes.
+# MAGIC * `test_results_<persona>` and `probe_log_<persona>` for each persona (`CREATE ... IF NOT EXISTS`, kept across
+# MAGIC   runs): each persona job writes only its own staging table; the collector (40) merges them into `test_results`.
+# MAGIC * `test_results` is only checked against its sealed ID here (the runner created it).
+# MAGIC * One `lab_manifest` row per table, with its live UC table ID.
+# MAGIC
+# MAGIC **Cleanup:** teardown (99_teardown, started by uninstall) drops a table only while its live UC table ID still
+# MAGIC equals the one recorded here; a table with a different ID is listed for manual review instead.
 
 # COMMAND ----------
 spark.sql(f"""
