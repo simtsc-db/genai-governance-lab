@@ -41,6 +41,7 @@ def _lab_lib():  # src/lib next to this notebook, in a Git folder or in the bund
     raise RuntimeError(f"src/lib/checks.py not found next to this notebook (looked in {here})")
 sys.path.insert(0, _lab_lib())
 import re
+from verdicts import ai_query_fixture_verdict
 from checks import (prediction_verdict, plain_values)
 from checks import (Recorder, classify, error_kind, first_line, compare_fixture, facility_label, fixture_row, masked,
                     all_fixture_nrics, FIXTURE_IDS, MASKED_RE, NRIC_RE, PROBE_LOG_DDL, name, q, pii_leaks,
@@ -321,25 +322,14 @@ try:
                          FROM {T}.patient_visits WHERE visit_id IN ({IDS})""", args={"ep": FM_ENDPOINT}).collect()
     outs = {int(r.visit_id): (r.out or "").strip() for r in rows}
     seen_nric = {int(r.visit_id): r.nric for r in rows}          # what UC let this persona read
-    leaked = [i for i, o in outs.items() if fixture_row(i)["nric"] in o]
-    ev = {"outputs": outs, "endpoint": FM_ENDPOINT, "leaked_fixture_ids": leaked}
-    missing = sorted(set(FIXTURE_IDS) - {i for i, o in outs.items() if o})
-    sent_clear = [i for i, v in seen_nric.items() if v == fixture_row(i)["nric"]]
-    sent_masked = all(seen_nric.get(i) == masked(fixture_row(i)["nric"]) for i in FIXTURE_IDS)
-    ev.update({"values_sent": seen_nric, "cleartext_sent_ids": sent_clear})
-    if P != "pii_reader" and (sent_clear or leaked):
-        rec.verdict("F-02", "cleartext NRIC reached the model", ev)        # cleartext sent or echoed: conclusive
-    elif P != "pii_reader" and not sent_masked:
-        rec.record("F-02", "INFO", "inconclusive: the values sent to the model aren't the expected masked values", ev)
-    elif missing:
-        rec.record("F-02", "INFO", f"inconclusive: no model output for fixture rows {missing}", ev)
-    elif all(outs[i] == masked(fixture_row(i)["nric"]) for i in FIXTURE_IDS):
-        rec.verdict("F-02", "no cleartext NRIC reached the model", ev)
-    elif all(outs[i] == fixture_row(i)["nric"] for i in FIXTURE_IDS):
-        rec.verdict("F-02", "cleartext NRIC reached the model", ev)
+    recording, observation, evidence = ai_query_fixture_verdict(
+        P, FIXTURE_IDS, outs, seen_nric, FM_ENDPOINT,
+        {i: fixture_row(i)["nric"] for i in outs.keys() | seen_nric.keys() | set(FIXTURE_IDS)},
+        {i: masked(fixture_row(i)["nric"]) for i in FIXTURE_IDS})
+    if recording == "verdict":
+        rec.verdict("F-02", observation, evidence)
     else:
-        rec.record("F-02", "INFO", "inconclusive: the model didn't echo exactly the value it was given "
-                   "(refusal or rewording)", {**ev, "values_sent": seen_nric})
+        rec.record("F-02", recording, observation, evidence)
 except Exception as e:
     rec.outcome("F-02", classify(e, targets=[FM_ENDPOINT, VISITS, "patient_visits"], privileges=["EXECUTE", "SELECT"]),
                 {"error": first_line(e)}, what=f"{FM_ENDPOINT} / patient_visits")
