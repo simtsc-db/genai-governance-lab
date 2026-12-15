@@ -16,7 +16,7 @@ from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner as R  # noqa: E402
-from test_runner import ROOT, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
+from testsupport_fakes import ROOT, fixture_inventory, make, raises, unseal_fixture  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -512,7 +512,7 @@ def test_g_inference_ownership_decision_all_conditions():
 
 def _ownership_lab(svc=None, info=None, recorded=None):
     """The uninstall with fakes: the sealed lab, its live service (GET until deleted) and the live inference table."""
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     r, w, tables, fs, calls = _sealed_lab()
     tables.t[OWN_INF] = {"rows": [], "props": {}, "id": "inf-1", "owner": "someone"}
     live = {"svc": True}
@@ -557,7 +557,7 @@ def test_g_uninstall_drops_the_inference_table_on_the_ownership_proof():
 
 
 def test_g_inference_table_kept_when_any_ownership_condition_fails_or_is_unreadable():
-    from test_runner import PermissionDenied
+    from testsupport_fakes import PermissionDenied
     cases = {"(a)": dict(svc=_svc(name="cat.lab_s.other")),
              "(b)": dict(svc=_svc(config={"inference_table": {"table": "tables/cat.lab_s.x"}})),
              "(c)": dict(info=_info(schema_name="elsewhere")),
@@ -588,7 +588,7 @@ def test_g_inference_table_kept_when_any_ownership_condition_fails_or_is_unreada
 
 def test_g_inference_table_replaced_or_reowned_between_decision_and_drop_is_kept():
     """The decision proves one table; the DROP re-reads it right before and requires the same table ID and owner."""
-    from test_runner import PermissionDenied
+    from testsupport_fakes import PermissionDenied
     swaps = {"replaced": lambda i: _info(table_id="inf-2"), "owner changed": lambda i: _info(owner="another_admin"),
              "moved schema": lambda i: _info(schema_name="elsewhere"),
              "unreadable": lambda i: (_ for _ in ()).throw(PermissionDenied("denied"))}
@@ -698,7 +698,7 @@ class _ManifestSpark:
 
 def _uc(ids: dict):
     """w with tables / functions / policies .get returning the IDs in `ids` ({object: id}); absent: NotFound."""
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
 
     def get(key, field):
         if key not in ids:
@@ -784,7 +784,7 @@ def test_g_teardown_notebook_drops_only_objects_with_their_recorded_id():
 
 def test_g_teardown_notebook_index_and_experiment_need_creation_proof():
     import checks as C
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     live = {"idx": NS(endpoint_name="ep", delta_sync_index_spec=NS(source_table="c.s.notes"))}
     w = NS(vector_search_indexes=NS(get_index=lambda n: live[n] if n in live else (_ for _ in ()).throw(NotFound(n))),
            experiments=NS(get_experiment=lambda i: NS(experiment=NS(name="/Users/u/lab_exp"))))
@@ -979,7 +979,7 @@ def test_g_teardown_connection_grant_revoke_is_resumable_after_the_connection_is
 # ---------------------------------------------------------------------------------------------- ML models (B-13 … B-18)
 def test_g_model_probes_and_teardown():
     import checks as C
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     lab, tools = "c.p_genai_lab", "c.p_genai_lab_tools"
     # B-13 / B-17 probes live in the lab schema; the collector's expected name and the teardown pattern agree
     m = C.expected_probe_name("models", "outsider", "0123abcd", tools, "B-13", "p-probe", lab)
@@ -1059,7 +1059,7 @@ def test_g_reuse_decision_needs_proof_and_the_recorded_live_id():
 def _model_env(live_table=None, row=None, live_model=None, model_row=None):
     """Fakes for the 17_genai_setup model functions: what they run, record and return."""
     import checks as C
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     sqls, recorded, calls = [], [], []
     rows = {k: v for k, v in (("table", row), ("registered_model", model_row)) if v is not None}
 
@@ -1243,7 +1243,7 @@ def _lab_model_run(ids, model_row, alias=True, versions=(), lab_only=True):
     """Run 17_genai_setup's lab_model with fakes. ids: the live model IDs returned by successive GETs (None = 404)."""
     import sys as _sys
     import checks as C
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     seq = iter(ids)
     env, sqls, recorded, calls = _model_env(model_row=model_row)
     inits = []
@@ -1353,7 +1353,7 @@ def test_g_lab_versions_only_traces_every_version_to_the_lab_experiment():
 def test_g_init_model_adds_nothing_and_sets_no_alias_unless_the_live_id_is_the_verified_one():
     """init_model itself rechecks right before the version is added and right before the alias."""
     import sys as _sys
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     seq, done = [], []
 
     def run(ids):

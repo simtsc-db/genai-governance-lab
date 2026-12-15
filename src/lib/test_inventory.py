@@ -16,7 +16,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inventory as I  # noqa: E402
 import runner as R  # noqa: E402
-from test_runner import make, raises  # noqa: E402
+from testsupport_fakes import make, raises  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 CAT = yaml.safe_load(open(os.path.join(REPO, "expectations", "controls.yml")))

@@ -1,7 +1,7 @@
 """Runner-level tests with fakes (no Databricks needed). Run through: python3 src/lib/test_checks.py
 
 One section per review item. Every fake raises a class named like the SDK's errors (NotFound, PermissionDenied), because
-the runner treats only STRUCTURED errors as evidence.
+the runner treats only STRUCTURED errors as evidence. The shared fakes live in testsupport_fakes.py.
 """
 import json
 import os
@@ -11,199 +11,9 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner as R  # noqa: E402
 from checks import identity_marker  # noqa: E402
-
-ACCOUNT = "0" * 8 + "-0000-0000-0000-" + "0" * 12
-ROOT = "/Workspace/Users/someone/.bundle/b/workspace"
-BUNDLE_DEP = NS(kind="BUNDLE", metadata_file_path=ROOT + "/state/metadata.json")   # a job deployed from ROOT
-
-
-class NotFound(Exception):
-    error_code = "NOT_FOUND"
-
-
-class PermissionDenied(Exception):
-    error_code = "PERMISSION_DENIED"
-
-
-class FakeTables:
-    """In-memory stand-in for runner.Tables (same methods)."""
-
-    def __init__(self):
-        self.t, self.ops, self.n = {}, [], 0
-
-    def exists(self, full):
-        return full in self.t
-
-    def create(self, full, columns, comment, props):
-        if full in self.t:
-            raise RuntimeError("TABLE_ALREADY_EXISTS")
-        self.n += 1
-        cols = {c.split()[0]: c.split()[1].lower() for c in columns.split(", ")} if columns else {}
-        self.t[full] = {"rows": [], "props": dict(props), "id": f"tid-{self.n}", "owner": "someone", "cols": cols}
-        self.ops.append(("create", full))
-
-    def columns(self, full):
-        return dict(self.t[full].get("cols") or {})
-
-    def add_columns(self, full, columns):
-        for c in columns.split(", "):
-            self.t[full].setdefault("cols", {})[c.split()[0].strip("`")] = c.split()[1].lower()
-        self.ops.append(("add_columns", full))
-
-    def props(self, full):
-        return dict(self.t[full]["props"])
-
-    def rows(self, full, where=None):
-        return [dict(r) for r in self.t[full]["rows"] if all(r.get(k) == v for k, v in (where or {}).items())]
-
-    def insert(self, full, row):
-        self.t.setdefault(full, {"rows": [], "props": {}, "id": "ext", "owner": "someone"})["rows"].append(dict(row))
-        self.ops.append(("insert", full))
-
-    def update(self, full, where, values):
-        for r in self.t[full]["rows"]:
-            if all(r.get(k) == v for k, v in where.items()):
-                r.update(values)
-        self.ops.append(("update", full))
-
-    def drop(self, full):
-        self.t.pop(full)
-        self.ops.append(("drop", full))
-
-
-class FakeFS:
-    def __init__(self):
-        self.files = {}
-
-    def read(self, path):
-        if path not in self.files:
-            raise FileNotFoundError(path)
-        return self.files[path]
-
-    def write(self, path, text):
-        self.files[path] = text
-
-    def list(self, folder):
-        folder = folder.rstrip("/") + "/"
-        return [p for p in self.files if p.startswith(folder) and "/" not in p[len(folder):]]
-
-
-def _uc_get(tables, full):
-    """Unity Catalog tables.get fake: a structured NotFound for a missing table."""
-    if full not in tables.t:
-        raise NotFound(f"TABLE_DOES_NOT_EXIST: {full}")
-    return NS(table_id=tables.t[full]["id"], owner=tables.t[full]["owner"])
-
-
-class _Cfg(R.Config):
-    """Test config: the schema is pinned to lab_s (production derives <prefix>_genai_<target>)."""
-
-    @property
-    def schema(self):
-        return "lab_s"
-
-
-ACTION = {"teardown-apply": "uninstall", "teardown-plan": "uninstall-plan", "resume": "run", "personas": "run",
-          "evidence": "run"}
-
-
-def cfg_of(action="uninstall", mode="demo", **kw):
-    c = R.parse_config({"action": ACTION.get(action, action), "target": {"demo": "lab"}.get(mode, mode),
-                        "catalog": "cat", "prefix": "labtest", "warehouse_id": "w1", "account_id": ACCOUNT,
-                        "confirm": "yes", **kw})
-    return _Cfg(**{f: getattr(c, f) for f in R.Config.__dataclass_fields__})
-
-
-def make(action="teardown-apply", mode="demo", api=None, tables=None, fs=None, jobs_offset=0, **kw):
-    cfg = cfg_of(action, mode, **kw)
-    tables = tables or FakeTables()
-    calls = []
-
-    def do(method, path, query=None, body=None):
-        calls.append((method, path, query, body))
-        if api:
-            return api(method, path, query, body)
-        return {}
-    w = NS(config=NS(host="https://x"), api_client=NS(do=do), get_workspace_id=lambda: 42,
-           current_user=NS(me=lambda: NS(user_name="someone", groups=[NS(display="admins")])),
-           tables=NS(get=lambda full: _uc_get(tables, full)),
-           workspace=NS(get_status=lambda path: NS(object_type="NOTEBOOK")),
-           jobs=NS(get=lambda jid: NS(settings=NS(deployment=BUNDLE_DEP, tasks=[NS(task_key="t", notebook_task=NS(
-               notebook_path=f"{ROOT}/files/src/notebooks/nb_{jid}", base_parameters={}))]))))
-    fs = fs or FakeFS()
-
-    def read(path):                     # the bundle state: the fixture deployment's, unless a test wrote its own
-        if path == ROOT + "/state/resources.json" and path not in fs.files:
-            return json.dumps(state_of(r._dep))
-        return fs.read(path)
-    r = R.Runner(w, spark=None, cfg=cfg, log=lambda *a: None, read_text=read, write_text=fs.write,
-                 sleep=lambda s: None, tables=tables, list_dir=fs.list, bound_root=ROOT)
-    # run-time discovery and the parts of `run` that talk to other services (tested separately)
-    r._wh, r._endpoints = ("w1", "test warehouse"), {}
-    r._trusted, r._owner_refusal = {"someone"}, None   # catalog owner verified (tested in test_simple_install)
-    r.preflight = lambda: {"blockers": [], "personas": "bound", "rows": []}
-    r.schedule_evidence = lambda *a, **k: None
-    if cfg.action != "results":                 # the results tests use the real one
-        r.results = lambda dep=None, suite=None: {}
-    r._dep = R.Deployment(root=ROOT, state_dir=ROOT + "/state", target="lab",
-                          jobs={k: str(i + jobs_offset) for k, i in (
-                              ("lab_setup", 1), ("lab_audit", 2), ("lab_teardown", 3), ("lab_collect", 4),
-                              ("lab_persona_clinician", 5), ("lab_persona_pii_reader", 6),
-                              ("lab_persona_outsider", 7))},
-                          schemas={"lab": "cat.lab_s", "lab_tools": "cat.lab_s_tools"},
-                          model_services={"lab_chat": "cat.lab_s.labtest_chat"}, source_root=ROOT + "/files",
-                          audit_mode="demo", warehouse_id="w1")
-    seal_fixture(r)
-    return r, w, tables, fs, calls
-
-
-def state_of(dep) -> dict:
-    """state/resources.json (direct engine) recording exactly the deployment's resources."""
-    st = {}
-    for kind in R.INVENTORY_KINDS:
-        for k, v in sorted((getattr(dep, kind, None) or {}).items()) if dep else ():
-            st[f"resources.{kind}.{k}"] = {"__id__": v}
-    return {"state": st}
-
-
-def fixture_inventory(dep) -> dict:
-    """A sealed inventory (every kind) proving exactly the fixture deployment's resources."""
-    inv = {"deployment_id": "fixture", "seq": 1, "objects": {}, "dirs": [], "kinds": list(R.INVENTORY_KINDS)}
-    inv.update({k: dict(getattr(dep, k)) for k in R.INVENTORY_KINDS if getattr(dep, k, None)})
-    inv["sha256"] = R.inventory_sha(inv)
-    return inv
-
-
-def seal_fixture(r):
-    """Tests of other features don't build a sealed generation record: when the runner's own sealed inventory is
-    absent or doesn't cover every kind (a hand-made one), the fixture seal of the current deployment proves it. The
-    sealed-proof tests restore the real method (unseal_fixture)."""
-    real = R.Runner.sealed_inventory
-
-    def sealed(dep=None):
-        v = real(r, dep)
-        if v and set(R.covered_kinds(v)) == set(R.INVENTORY_KINDS):
-            return v
-        return fixture_inventory(dep or r._dep)
-    r.sealed_inventory = sealed
-
-
-def unseal_fixture(r):
-    r.sealed_inventory = R.Runner.sealed_inventory.__get__(r)
-
-
-def raises(fn, exc=R.Stop):
-    try:
-        fn()
-    except exc as e:
-        return str(e)
-    raise AssertionError(f"expected {exc.__name__}")
-
-
-def receipt(kind, role, name, scim_id, app="", proof=None):
-    return {"kind": kind, "role": role, "display_name": name, "scim_id": str(scim_id), "application_id": app,
-            "binding": "b", "state": "active", "note": "",
-            "proof": json.dumps(proof or {"confirmed_absent_before": True, "marker": identity_marker(name)})}
+from testsupport_fakes import (ACCOUNT, ROOT, AnalysisException, FakeFS, FakeTables, HTTPError,  # noqa: E402
+                               InvalidParameterValue, NotFound, PermissionDenied, TemporarilyUnavailable,
+                               _uc_get, cfg_of, make, raises, receipt)
 
 
 # ---------------------------------------------------------------------------------------------- 1. no CASCADE
@@ -233,10 +43,6 @@ def test_r1_runner_tables_dropped_only_with_marker():
                                                               "absent_before": True, "table_id": "y"}}
     r._destroy("runner_tables", "cat.lab_s", cp, None)              # the recorded ID matches: dropped
     assert not tables.t
-
-
-class InvalidParameterValue(Exception):
-    error_code = "INVALID_PARAMETER_VALUE"
 
 
 def test_r1_delete_error_needs_structured_proof_of_absence():
@@ -724,25 +530,6 @@ def test_f1_home_checkpoint_resume_only_for_the_unfinished_generation_without_ne
 
 # ---------------------------------------------------------------------------------------------- final review 2:
 # 99_teardown: "gone" only from a structured not-found (the runner's rule, checks.is_not_found)
-class TemporarilyUnavailable(Exception):
-    error_code = "TEMPORARILY_UNAVAILABLE"
-
-
-class HTTPError(Exception):
-    def __init__(self, status):
-        super().__init__(f"{status} Client Error")
-        self.response = NS(status_code=status)
-
-
-class AnalysisException(Exception):
-    def __init__(self, cls, msg):
-        super().__init__(msg)
-        self._cls = cls
-
-    def getErrorClass(self):
-        return self._cls
-
-
 def _raise(e):
     def fn():
         raise e
