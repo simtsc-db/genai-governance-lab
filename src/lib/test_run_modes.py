@@ -14,7 +14,7 @@ import lab_cli as CLI  # noqa: E402
 import notebook_steps as S  # noqa: E402
 import runner as R  # noqa: E402
 from checks import RUN_MODES, SUITE_RUNS_COLS  # noqa: E402
-from test_runner import ACCOUNT, FakeTables, make, raises  # noqa: E402
+from testsupport_fakes import ACCOUNT, FakeTables, make, raises  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 DASH = json.load(open(os.path.join(REPO, "src", "dashboards", "results.lvdash.json")))
@@ -163,13 +163,13 @@ def test_rm_audit_job_mode_comes_from_its_job_parameter():
 
 # ---------------------------------------------------------------------------------------------- RUN_AUDIT notebook
 def test_rm_run_audit_notebook_guards():
-    from test_notebooks import World, _detect
+    from testsupport_notebooks import World, _detect
     text = open(os.path.join(REPO, "RUN_AUDIT.py")).read()
     assert 'purpose="run_audit"' in text and "widgets." not in text and "steps.run(" in text
     assert S.RUN_MODE_OF == {"run": "", "run_audit": "AUDIT", "uninstall": "", "evidence": ""}
     w = World()
     w.deploy("audit")
-    from test_notebooks import _stops
+    from testsupport_notebooks import _stops
     msg = _stops(lambda: _detect(w, purpose="run_audit"))
     assert "audit install" in msg and "Use the RUN notebook" in msg
     w = World()
@@ -376,7 +376,7 @@ def test_rm_runner_tables_records_the_store_drop_in_the_checkpoint():
 
 def _left_case():
     """The live state after the leave-behind: the inference table and the lab schema left for manual review."""
-    from test_runner import NotFound
+    from testsupport_fakes import NotFound
     r, w, tables, fs, _ = make(action="uninstall")
     full = r.inference_table_full()
     tables.t[full] = {"rows": [], "props": {}, "id": "inf-1", "owner": "x"}
@@ -419,7 +419,7 @@ def test_rm_manual_review_resolved_by_hand_is_cleared_on_resume():
 
 
 def test_rm_manual_review_still_present_or_unreadable_stays_blocked():
-    from test_runner import PermissionDenied
+    from testsupport_fakes import PermissionDenied
     r, w, tables, cp, sqls, full, state = _left_case()
     assert r.recheck_manual_review(cp) is False and len(cp["left_for_manual_review"]) == 2      # still present
     r.schema_inventory = lambda rid: {"table": [full.rsplit(".", 1)[-1]]}

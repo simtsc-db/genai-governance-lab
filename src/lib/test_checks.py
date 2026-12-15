@@ -7,6 +7,7 @@ from checks import (ENFORCE_GATEWAY_KEY, GATEWAY_ENFORCED_RE, LAB_GENIE_DESCRIPT
                     LAB_GENIE_TITLE, ai_endpoint_inventory, classify, endpoint_kind,
                     gateway_enforcement_verdict, usage_tracking_enabled, valid_lookback_days, fetch_full_endpoints, USAGE_CAVEAT, compare_fixture, expected_probe_name,  # noqa: E402
                     fixture_row, has_proof, is_lab_genie_space, masked, table_not_available)
+from testsupport_fakes import _IdSpark, _id_workspace  # noqa: E402 - table identity fakes (src/lib/testsupport_fakes.py)
 
 RAW = "genie_governance_lab.genie_governance_lab.clinical_notes_raw"
 TOOLS = "genie_governance_lab.genie_governance_lab_tools"
@@ -1033,100 +1034,6 @@ def test_demo_teardown_missing_sealed_ids_drops_no_protected_tables():
     assert all(action == "manual" and "no sealed table ID" in why for _, action, why in decisions)
 
 
-class _IdSpark:
-    """Fake Spark that allows in-place writes but rejects replacement of existing tables."""
-
-    def __init__(self):
-        import itertools
-        self.t, self.sql_log, self._n = {}, [], itertools.count(1)
-
-    def _name(self, sql):
-        import re as _re
-        return _re.search(r"(`[^`]+`\.`[^`]+`\.\w+)", sql).group(1)
-
-    @staticmethod
-    def _fields(columns):
-        from types import SimpleNamespace as NS
-
-        class _Type:
-            def __init__(self, value):
-                self.value = value.upper()
-
-            def simpleString(self):
-                return self.value.lower()
-
-        return [NS(name=c.strip().split()[0].strip("`"), dataType=_Type(c.strip().split()[1]))
-                for c in columns.split(",")]
-
-    def sql(self, text, args=None):
-        self.sql_log.append(" ".join(text.split()))
-        if text.startswith("CREATE TABLE"):
-            full = self._name(text)
-            cols = text[text.index("(") + 1:text.rindex(")")]
-            if full in self.t and "IF NOT EXISTS" not in text:
-                raise RuntimeError("TABLE_ALREADY_EXISTS")
-            self.t.setdefault(full, {"id": f"tid-{next(self._n)}", "fields": self._fields(cols), "rows": []})
-        elif text.startswith("ALTER TABLE"):
-            full = self._name(text)
-            cols = text[text.index("(") + 1:text.rindex(")")]
-            self.t[full]["fields"].extend(self._fields(cols))
-        elif text.lstrip().startswith("MERGE INTO"):
-            assert self._name(text) in self.t
-        else:
-            raise AssertionError(f"unexpected statement: {text[:60]}")
-
-    def table(self, full):
-        from types import SimpleNamespace as NS
-        return NS(schema=NS(fields=self.t[full]["fields"]))
-
-    def createDataFrame(self, rows, schema):
-        spark = self
-        fields = self._fields(schema)
-
-        class _W:
-            def __init__(self, frame):
-                self.frame = frame
-
-            def insertInto(self, full, overwrite=False):
-                assert overwrite and full in spark.t
-                live = [f.name for f in spark.t[full]["fields"]]
-                assert self.frame.selected == live
-                source = [f.name for f in fields]
-                spark.t[full]["rows"] = [tuple(dict(zip(source, row))[name] for name in live) for row in rows]
-
-            def __getattr__(self, attr):                  # saveAsTable / mode(...) would replace the table
-                raise AssertionError(f"write.{attr} would replace the table")
-
-        class _DF:
-            schema = NS(fields=fields)
-
-            def __init__(self):
-                self.selected = None
-                self.write = _W(self)
-
-            def select(self, *cols):
-                self.selected = list(cols)
-                return self
-        return _DF()
-
-
-class _IdNotFound(Exception):
-    error_code = "TABLE_DOES_NOT_EXIST"
-
-
-def _id_workspace(spark):
-    from types import SimpleNamespace as NS
-
-    def get(full):
-        parts = full.split(".")
-        key = f"`{parts[0]}`.`{parts[1]}`.{parts[2]}"
-        if key not in spark.t:
-            raise _IdNotFound(full)
-        return NS(table_id=spark.t[key]["id"])
-
-    return NS(tables=NS(get=get))
-
-
 def test_catalogue_refresh_keeps_the_table_id_across_runs():
     from checks import register_suite, catalogue_rows, load_catalogue
     spark = _IdSpark()
@@ -1283,7 +1190,11 @@ if __name__ == "__main__":
     import unittest
     from test_verdicts import *  # noqa: F401,F403,E402 - F-02 decision table
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
-    from test_simple_install import *  # noqa: F401,F403,E402 - targets, runner flow and ./lab CLI
+    from test_install import *  # noqa: F401,F403,E402 - targets, discovery, resume, preflight and ./lab CLI
+    from test_install_warehouse import *  # noqa: F401,F403,E402 - SQL warehouse: backend, picker, ACL
+    from test_install_inventory_seal import *  # noqa: F401,F403,E402 - sealed inventory: first seal, reseal, source
+    from test_install_identity import *  # noqa: F401,F403,E402 - identities, catalog-owner trust, pending SPs
+    from test_install_uninstall import *  # noqa: F401,F403,E402 - uninstall plan, dashboard, deployment folder
     from test_notebooks import *  # noqa: F401,F403,E402 - Git-folder notebooks: detection, step cells, confirmation
     from test_genie_attach import *  # noqa: F401,F403,E402 - save-time MCP attach evidence
     from test_guards import *  # noqa: F401,F403,E402 - every destructive/modifying call site and its ownership proof
