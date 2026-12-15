@@ -10,15 +10,43 @@
 # MAGIC plus this workspace, the lab's Genie Agent / full 3-part model service name and each persona's application
 # MAGIC ID. All three persona IDs must be configured. A missing row is **PENDING** until `log_latency_hours` has
 # MAGIC passed since that persona's last result, FAIL after that.
+# MAGIC
+# MAGIC **Where it runs:** the second task of the `<prefix>_evidence` job (lab target), after 40_collect. The runner
+# MAGIC schedules one run about 24 hours after a suite; the EVIDENCE notebook runs it on demand. No `run_as`: it runs
+# MAGIC as the job owner (the deployer). Its tests are the `source: evidence` entries of `expectations/controls.yml`
+# MAGIC (O-01, O-02, O-03, G-04); the rows are written with the **suite's** run ID, so they sit next to that suite's
+# MAGIC persona results. Reruns append newer rows; the latest row per test is the current one.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
+# MAGIC
+# MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
+# MAGIC installed versions are the ones imported; then find `src/lib`, import the helpers and set up the correlation
+# MAGIC (next cell).
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
 
 # COMMAND ----------
 dbutils.library.restartPython()
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Pick the suite and the exact IDs to look for — O-01, O-02, O-03, G-04 setup
+# MAGIC **Runs as / prerequisites:** the deployer with `SELECT` on the system tables above. Widgets: `persona_apps` (the
+# MAGIC three persona application IDs, in persona order), `evidence_run_id`, `gateway_endpoint` (the runner sets them on
+# MAGIC the scheduled job), `genie_space_id` (else `lab_setup_status`), `log_latency_hours` (default 24).
+# MAGIC
+# MAGIC **What it does:** the suite is `evidence_run_id`, else the latest LAB / demo suite with persona results. The time
+# MAGIC window runs from 5 minutes before the suite started to 15 minutes after its last persona result. From that
+# MAGIC suite's latest A-05 and G-03 rows it reads each persona's Genie conversation IDs and successful gateway request
+# MAGIC IDs (and the G-01 request). Allowed-persona audit and usage queries match recorded IDs. Outsider audit queries
+# MAGIC match the agent and identity within the workspace and window. Inference queries use the configured service's
+# MAGIC table: allowed requests match request ID and requester; outsider rows match requester and window.
+# MAGIC
+# MAGIC **Outcomes:** without a suite, or without all three application IDs, all four tests are SKIP and the task ends.
+# MAGIC `missing()` is the one rule for absent evidence: PENDING when any concerned persona has no last-result timestamp
+# MAGIC or its last result is younger than `log_latency_hours`; otherwise FAIL.
 
 # COMMAND ----------
 import os, sys, json, datetime as dt
@@ -112,6 +140,18 @@ def in_list(col, key):
     return f"array_contains(split(:{key}, ','), {col})"
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## O-01, O-03 · Genie events in `system.access.audit`
+# MAGIC **Control:** Genie use is audited, allowed and denied alike. Matched on `aibiGenie` events in this workspace and
+# MAGIC window, on the lab agent, by each persona's application ID.
+# MAGIC
+# MAGIC **Outcomes (O-01):** FAIL when the outsider has any successful (200) event on the lab agent; SKIP when the clinician
+# MAGIC or PII reader recorded no conversation ID; PENDING / FAIL (`missing`) while a recorded conversation isn't in the
+# MAGIC log; PASS when all are there with status 200. **O-03:** FAIL on an outsider success; PASS when there is at least
+# MAGIC one denied (403/404) `genieStartConversationMessage` from the outsider; otherwise PENDING / FAIL. Both are SKIP
+# MAGIC when the agent ID is unknown or the audit table can't be read.
+
+# COMMAND ----------
 # O-01 / O-03: Genie audit events matched on the recorded conversation IDs (allowed personas), and on the lab
 # space for the outsider (a denied start has no conversation)
 try:
@@ -156,6 +196,13 @@ except Exception as e:
         rec.record(t, "SKIP", f"Can't read system.access.audit: {first_line(e)}")
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## O-02 · Gateway calls in `system.ai_gateway.usage`
+# MAGIC **Outcomes:** SKIP when the clinician or PII reader recorded no successful request ID, or the table can't be read;
+# MAGIC PENDING / FAIL (`missing`) while a recorded request ID isn't there for the lab model service; PASS when every one
+# MAGIC is found for the right requester.
+
+# COMMAND ----------
 # O-02: gateway usage rows matched on the recorded request IDs and the full 3-part service name
 try:
     found = {}
@@ -176,6 +223,15 @@ try:
         rec.record("O-02", "PASS", f"every recorded successful request of clinician and PII reader is in system.ai_gateway.usage on {SERVICE}", ev)
 except Exception as e:
     rec.record("O-02", "SKIP", f"Can't read system.ai_gateway.usage: {first_line(e)}")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## G-04 · The model service's inference table
+# MAGIC **Outcomes:** FAIL when the outsider has any row in the suite window; SKIP when a G-01 request ID is missing, or
+# MAGIC the service config or the table can't be read for another reason; PENDING / FAIL (`missing`) while the G-01
+# MAGIC request isn't in the table yet, or the configured table doesn't exist yet in an existing schema; PASS when both
+# MAGIC G-01 requests are found by exact request ID and requester. **Creates / changes:** only the four result rows,
+# MAGIC appended to `test_results` at the end after the sealed-ID check.
 
 # COMMAND ----------
 # G-04: the configured service's own inference table (resolved from its config), matched on the G-01 request ID.
@@ -214,6 +270,7 @@ except Exception as e:
             return spark.catalog.databaseExists(n)
         except Exception:
             return False
+    # why both checks: only "this exact table isn't there yet" can still change by waiting; anything else is SKIP
     if stage == "table" and table_not_available(e, tname) and \
             schema_exists(".".join(tname.split(".")[:2])):   # the schema is there, the table isn't (yet)
         missing("G-04", f"inference table {tname} not available yet ({first_line(e, 150)})",

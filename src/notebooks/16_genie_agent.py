@@ -9,15 +9,51 @@
 # MAGIC
 # MAGIC Note what is *not* configured here: no masking, filtering or PII rules. Genie runs SQL as the
 # MAGIC asking user, so the Unity Catalog policies from step 10 do all of that.
+# MAGIC
+# MAGIC **Where it runs:** task `genie_agent` of the `<prefix>_setup` job (lab target), after 15_masked_notes, as the job
+# MAGIC owner (the deploying user; no `run_as`). It records no test result; the persona probes (30) ask this agent the
+# MAGIC questions behind A-01 … A-04.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
+# MAGIC
+# MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
+# MAGIC installed versions are the ones imported; then one cell that finds `src/lib`, imports the helpers and does the
+# MAGIC whole job (described below).
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
 
 # COMMAND ----------
 dbutils.library.restartPython()
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Create or update the Genie Agent and set CAN RUN — A-01, A-02, A-03, A-04 setup
+# MAGIC **Purpose:** one lab Genie Agent the personas can ask. **Control:** access is the agent's sharing ACL (CAN RUN);
+# MAGIC data protection is only Unity Catalog's, applied because Genie runs SQL as the asking user.
+# MAGIC
+# MAGIC **Runs as / prerequisites:** the job owner, with access to the SQL warehouse `warehouse_id` and to the lab tables.
+# MAGIC Widgets `catalog`, `schema`, `warehouse_id`, `clinicians_group`, `pii_readers_group` (set by the runner).
+# MAGIC `lab_setup_status` from steps 10 and 15.
+# MAGIC
+# MAGIC **What the cell does, in order:**
+# MAGIC 1. Data sources: `patient_visits`, plus `clinical_notes_masked` only when `notes_masking_check` is `ok`.
+# MAGIC 2. Ownership: walks the manifest's `genie_space` rows in reverse collection order; chronological order is not
+# MAGIC    guaranteed. A space is updated in place only if it passes `genie_space_owned`: it requires creation proof and
+# MAGIC    either a matching lab title/description pair or the exact title recorded at creation.
+# MAGIC    A recorded space that fails this is marked unproven, left untouched and listed for manual review at teardown.
+# MAGIC    A space ID named only in `lab_setup_status` is never adopted.
+# MAGIC 3. Update the owned space (same ID); if there is none, or the update fails, create a new space and record it as
+# MAGIC    created, with the title the workspace actually gave it.
+# MAGIC 4. Permissions: CAN RUN for the clinicians and PII readers groups; the outsiders group gets no entry (A-03).
+# MAGIC 5. `lab_setup_status` key `genie_space_id` (delete + insert, each after the sealed-ID check), read by the probes (30).
+# MAGIC
+# MAGIC **Creates / changes:** at most one Genie space, its ACL entries, one `lab_setup_status` key, manifest rows.
+# MAGIC
+# MAGIC **Cleanup:** teardown trashes the space only with the same proof: it requires creation proof and either a
+# MAGIC matching lab title/description pair or the exact title recorded at creation;
+# MAGIC anything else is listed for manual review.
 
 # COMMAND ----------
 import os, sys, json
@@ -102,6 +138,7 @@ if space_id:
         w.genie.update_space(space_id, serialized_space=serialized, title=keep_title or TITLE,
                              description=LAB_GENIE_DESCRIPTION, warehouse_id=WH)
     except Exception as e:
+        # why create instead of stopping: the probes need an agent; the old one keeps its manifest row for teardown
         print("could not update", space_id, "-", str(e)[:200], "; creating a new one")
         space_id = None
 if not space_id:

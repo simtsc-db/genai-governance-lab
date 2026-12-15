@@ -14,9 +14,21 @@
 # MAGIC * **B-08** the workspace setting *Enforce Unity Gateway* (settings v2 key `enforce_ai_gateway_v3_only`:
 # MAGIC   undocumented; discovered from workspace settings metadata; best effort; may change without notice; the UI is authoritative).
 # MAGIC * **B-09** inventory of serving endpoints that stay queryable with enforcement on, plus recent `databricks-*` traffic.
+# MAGIC
+# MAGIC **Where it runs:** task `platform_probe` of the `<prefix>_audit` job (both targets), after 20_audit_settings, as
+# MAGIC the job owner (the deploying user; no `run_as`). Every result is a row for persona `admin` in `test_results`,
+# MAGIC appended once at the end (`rec.flush()`, after the sealed-ID check). Nothing outside the lab schema is created or
+# MAGIC changed: the AI functions run on a synthetic sentence, everything else is a read. The one exception is opt-in:
+# MAGIC with `ka_invoke=true` R-01 sends one question to a Knowledge Assistant tagged `lab_synthetic=true`.
 
 # COMMAND ----------
 # MAGIC %md Pinned dependencies (one place for every notebook: `src/constraints.txt`).
+# MAGIC
+# MAGIC **Bootstrap**, three cells: `%pip install` the pinned `databricks-sdk` and `pyyaml`; `restartPython()` so the
+# MAGIC installed versions are the ones imported; then find `src/lib` (next to this notebook, in a Git folder or in the
+# MAGIC bundle's deployed files), import the helpers and read the widgets (`catalog`, `schema`, `ka_endpoint`,
+# MAGIC `ka_invoke`, `approved_builders`, `nric_tag_keys`, `cleartext_groups`, `usage_lookback_days`). It also reads
+# MAGIC `lab_setup_status` if it exists, for `csp_enabled` (written by 20_audit_settings just before this task).
 
 # COMMAND ----------
 # MAGIC %pip install -q -c ../constraints.txt databricks-sdk pyyaml
@@ -60,6 +72,16 @@ status = {r.key: r.value for r in spark.table(f"{T}.lab_setup_status").collect()
     if spark.catalog.tableExists(f"{C}.{S}.lab_setup_status") else {}
 
 # COMMAND ----------
+# MAGIC %md
+# MAGIC ## D-06 · `ai_mask` 1.0 on free text
+# MAGIC **Purpose:** the masking function the lab relies on for free text works here. **Control:** after `ai_mask` no
+# MAGIC NRIC pattern, phone number or patient label is left (`mask_verdict`, the same rule as the masked-notes check).
+# MAGIC
+# MAGIC **Outcomes:** PASS when the output is non-blank and clean; FAIL when it leaks or is blank, or when the call fails
+# MAGIC with an unclassified error; SKIP when `error_kind` classifies the error (Geography / residency, permission,
+# MAGIC preview off, not available), with the message recorded.
+
+# COMMAND ----------
 try:
     out = spark.sql("SELECT ai_mask(:s, array('person name','national identity card number','phone number')) AS m",
                     args={"s": SAMPLE}).first().m
@@ -67,6 +89,21 @@ try:
     rec.record("D-06", st, out, {"leaks": lk})
 except Exception as e:
     rec.record("D-06", "FAIL" if error_kind(e) == "other" else "SKIP", f"ai_mask 1.0 failed: {first_line(e, 200)}")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## D-07 / P-07 · `ai_mask` 2.0 and the cross-Geo refusal
+# MAGIC **Purpose:** D-07 records whether `ai_mask` 2.0 (Beta) is usable; P-07 uses the same call as the negative test
+# MAGIC for in-Geo enforcement (a cross-Geo-only feature must be refused with the Geography reason).
+# MAGIC
+# MAGIC **Outcomes:**
+# MAGIC * CSP on (`lab_setup_status` key `csp_enabled`; its writer task: `resources/lab_audit.job.yml`): D-07 SKIP
+# MAGIC   (2.0 isn't offered on CSP workspaces), P-07 MANUAL (use M-03).
+# MAGIC * 2.0 runs: D-07 PASS or FAIL by the same leak rule as D-06; P-07 INFO (no refusal, so nothing proven).
+# MAGIC * refused, message names Geography / cross-Geo / Designated Services: D-07 PASS and P-07 PASS.
+# MAGIC * refused as not available in this region: D-07 PASS, P-07 INFO (the message doesn't prove the setting).
+# MAGIC * preview not enabled: D-07 SKIP, P-07 MANUAL.
+# MAGIC * any other error: D-07 FAIL if unclassified, else SKIP; P-07 MANUAL (inconclusive).
 
 # COMMAND ----------
 if status.get("csp_enabled") == "True":
@@ -102,6 +139,10 @@ else:
 # MAGIC Records whether the endpoint exists, its state and who can query it. Invoking it is opt-in
 # MAGIC (`ka_invoke=true`) and only allowed for an endpoint tagged `lab_synthetic=true` (a synthetic knowledge
 # MAGIC base); only the HTTP status and correlation headers are stored, never the response body.
+# MAGIC
+# MAGIC **Outcomes:** INFO with the endpoint state, task, tags and the principals with CAN QUERY / CAN MANAGE (up to 50);
+# MAGIC SKIP when `ka_endpoint` isn't set or the endpoint configuration can't be read. Never PASS / FAIL: the finding is
+# MAGIC that a Knowledge Assistant needs cross-Geo processing in the Asia Geo.
 
 # COMMAND ----------
 KA, KA_INVOKE = dbutils.widgets.get("ka_endpoint"), dbutils.widgets.get("ka_invoke").lower() == "true"
@@ -142,6 +183,12 @@ else:
 # MAGIC outside `approved_builders`. Only grants visible to the identity running the audit are listed, so the
 # MAGIC result is MANUAL (inconclusive) unless it runs as a metastore admin. Owners can always create in what
 # MAGIC they own; they aren't listed here.
+# MAGIC
+# MAGIC **Outcomes (B-06):** FAIL when any visible grant goes to everyone (`account users`, `users`) or to a principal not
+# MAGIC in `approved_builders` (noting the list may be incomplete without metastore admin); MANUAL when nothing is
+# MAGIC flagged but the audit identity isn't a metastore admin, or the `information_schema` views can't be read; PASS
+# MAGIC only for a metastore admin with nothing flagged. **B-07:** always INFO, stating whether `system.ai` grants
+# MAGIC `EXECUTE` to all users (with the grants as evidence).
 
 # COMMAND ----------
 BROAD = ("account users", "users")
@@ -168,6 +215,7 @@ try:
     ms_owner = w.metastores.summary().owner
 except Exception:
     ms_owner = None
+# why it matters: information_schema shows only the grants the caller can see, so only a metastore admin's PASS is proof
 is_ms_admin = bool(ms_owner) and (ms_owner == me.user_name or ms_owner in my_groups)
 summary = (f"{len(rows)} visible grant(s) let principals create AI services or connections; "
            f"{len(broad)} to everyone, {len(outside)} to principals outside approved_builders")
@@ -195,6 +243,9 @@ rec.record("B-07", "INFO",
 # MAGIC external-model and provisioned-throughput serving endpoints can't be created outside Unity Gateway (blocks NEW B-05
 # MAGIC routes). Existing endpoints stay queryable: B-08 doesn't cover them, inventory them separately.
 # MAGIC MANUAL when the setting isn't offered or can't be read; the UI path is in the observation (M-14).
+# MAGIC
+# MAGIC **Outcomes** (`gateway_enforcement_verdict`): PASS when the setting is readable and on; FAIL when it is readable
+# MAGIC and off (then B-05 stays open); MANUAL as above or when it returns no boolean value. The evidence records whether the key is offered at all.
 
 # COMMAND ----------
 try:
@@ -218,6 +269,9 @@ rec.record("B-08", st, obs, {"setting": ENFORCE_GATEWAY_KEY, "value": setting, "
 # MAGIC Knowledge Assistant, listed `databricks-*`). PASS: none of these. Usage from `system.serving` over
 # MAGIC `usage_lookback_days` is attached as supplementary evidence only: traffic is shown only for endpoints with usage
 # MAGIC tracking on during the window, so its absence is not proof of no traffic. Never request or response bodies.
+# MAGIC
+# MAGIC **Runs as:** the job owner; admin status is read from the caller's SCIM groups (`admins`). Endpoints the lab's
+# MAGIC own probes created (`probe_object` rows in `lab_manifest`) are labelled lab-owned in the evidence, never excluded.
 
 # COMMAND ----------
 DAYS = valid_lookback_days(dbutils.widgets.get("usage_lookback_days"))
@@ -268,6 +322,15 @@ rec.record("B-09", st, obs, ev)
 # MAGIC so only columns visible to the audit identity) and checks that a column-mask ABAC policy on the table, schema
 # MAGIC or catalog matches that tag. Tags the lab set by hand (lab target, table `sg_identifiers_simulated`) are
 # MAGIC labelled SIMULATED.
+# MAGIC
+# MAGIC **Control (D-08):** a column counts as covered only by a COLUMN_MASK policy on its table, schema or catalog, with no
+# MAGIC `WHEN` condition, applied `TO account users` and exempting at most `cleartext_groups`, whose `MATCH COLUMNS`
+# MAGIC predicate is a plain `OR` of `has_tag` / `has_tag_value` terms naming the column's tag.
+# MAGIC
+# MAGIC **Outcomes (D-08):** INFO when no column carries one of the tags (classification not enabled, not run, or found
+# MAGIC nothing); FAIL when any tagged column has no covering policy; MANUAL when none is uncovered but a policy can't be
+# MAGIC resolved by the rule above or a table's policies can't be read; PASS when every tagged column is covered.
+# MAGIC **D-05:** always MANUAL (the UI check M-03), with the count of tagged columns found now.
 
 # COMMAND ----------
 SG_TAGS = [tag_key(t.strip()) for t in dbutils.widgets.get("nric_tag_keys").split(",") if t.strip()]
@@ -303,6 +366,7 @@ def coverage(policy, full_table, tag, value):
     to = {str(x).lower() for x in (policy.get("to_principals") or [])}
     exc = set(policy.get("except_principals") or [])
     if to != {"account users"} or not exc <= CLEARTEXT:
+        # why None, not False: an audience this rule can't judge is MANUAL, not uncovered
         return None
     alias = (policy.get("column_mask") or {}).get("on_column")
     conds = [m.get("condition", "") for m in (policy.get("match_columns") or []) if m.get("alias") == alias]
