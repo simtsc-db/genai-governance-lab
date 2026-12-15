@@ -116,23 +116,6 @@ def run_id_ok(value: str) -> str:
     return value
 
 
-_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_WORKSPACE_ID_RE = re.compile(r"^[0-9]{1,20}$")
-
-
-def target_ok(value: str) -> str:
-    """Bundle target name (CLI argument)."""
-    if not isinstance(value, str) or not _TARGET_RE.fullmatch(value):
-        raise ValueError(f"invalid target: {value!r}")
-    return value
-
-
-def workspace_id_ok(value: str) -> str:
-    if not isinstance(value, str) or not _WORKSPACE_ID_RE.fullmatch(value):
-        raise ValueError(f"invalid workspace id (digits only): {value!r}")
-    return value
-
-
 def persona_ok(value: str) -> str:
     if value not in PERSONAS + ("admin", "facilitator"):
         raise ValueError(f"unknown persona: {value!r}")
@@ -495,16 +478,6 @@ class Recorder:
         verify_sealed_table_id(self.table, self.ids, self.workspace)
         frame.write.mode("append").saveAsTable(self.table)
         print(f"Wrote {len(self.rows)} results to {self.table} (run_id={self.run_id})")
-
-
-def is_masked(values) -> bool:
-    vals = [v for v in values if v is not None]
-    return bool(vals) and all(MASKED_RE.fullmatch(str(v)) for v in vals)
-
-
-def is_cleartext_nric(values) -> bool:
-    vals = [v for v in values if v is not None]
-    return bool(vals) and all(NRIC_RE.fullmatch(str(v)) for v in vals)
 
 
 # --------------------------------------------------------------------------------------------

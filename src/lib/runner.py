@@ -92,7 +92,8 @@ import inventory as inv
 
 ACTIONS = ("preflight", "run", "results", "evidence", "uninstall-plan", "uninstall")
 TARGETS = ("audit", "lab")
-MODE_OF = {"audit": "audit", "lab": "demo"}        # the suite each target runs (suite_runs.mode, controls.yml modes)
+MODE_OF = {"audit": "audit", "lab": "demo"}        # the install's suite: what its audit job runs by default (controls.yml
+                                                   # modes); a run's own suite is Config.run_suite, its mode suite_runs.mode
 _ACCOUNT_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ACCOUNT_SCIM = "/api/2.0/account/scim/v2"          # account SCIM through the workspace-domain proxy
 UC = "/api/2.1/unity-catalog"

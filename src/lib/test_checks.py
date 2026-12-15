@@ -1188,6 +1188,7 @@ def test_refresh_rows_stops_before_writing_on_renamed_column():
 
 if __name__ == "__main__":
     import unittest
+    from test_verdicts import *  # noqa: F401,F403,E402 - F-02 decision table
     from test_runner import *  # noqa: F401,F403,E402 - runner-level tests with fakes (src/lib/test_runner.py)
     from test_install import *  # noqa: F401,F403,E402 - targets, discovery, resume, preflight and ./lab CLI
     from test_install_warehouse import *  # noqa: F401,F403,E402 - SQL warehouse: backend, picker, ACL

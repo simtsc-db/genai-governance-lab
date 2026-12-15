@@ -1,11 +1,12 @@
 """Every destructive or modifying call the lab makes, and the ownership proof it needs.
 
-CALL_SITES is the complete inventory: test_g_every_change_is_guarded scans runner.py, notebook_steps.py, lab_cli.py
-and the three Git-folder notebooks (AST) for every call that deletes, trashes, drops, updates, sets permissions on,
-creates, writes or runs something, and fails if a site is missing from CALL_SITES or if its proof isn't checked in
-that function BEFORE the call. Raw bundle state is never a proof on its own: bundle resources must also be in the
-SEALED inventory (Runner.require_sealed / own_job), identities need this run's proof (require_identity, from a
-receipt, the lab marker or the verified manual fallback), tables their sealed IDs / creation record / marker.
+CALL_SITES is the complete inventory: test_g_every_change_is_guarded scans runner.py, notebook_steps.py, lab_cli.py,
+genie_attach.py and the four Git-folder notebooks RUN, RUN_AUDIT, UNINSTALL and EVIDENCE (AST; see SCANNED) for every
+call that deletes, trashes, drops, updates, sets permissions on, creates, writes or runs something, and fails if a site
+is missing from CALL_SITES or if its proof isn't checked in that function BEFORE the call. Raw bundle state is never a
+proof on its own: bundle resources must also be in the SEALED inventory (Runner.require_sealed / own_job), identities
+need this run's proof (require_identity, from a receipt, the lab marker or the verified manual fallback), tables their
+sealed IDs / creation record / marker.
 Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
 import ast
 import json
@@ -750,6 +751,54 @@ def _notebook_function(nb: str, fn: str, env: dict):
     node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == fn)
     exec(compile(ast.get_source_segment(src, node), nb, "exec"), env)
     return env[fn]
+
+
+
+def test_g_lab_connection_only_creates_after_structured_get_not_found():
+    import checks as C
+
+    full = "cat.lab_tools.conn"
+
+    def http_error(status):
+        error = RuntimeError("connection request failed")
+        error.response = NS(status_code=status)
+        return error
+
+    # GET text is never absence evidence; even a structured PATCH 404 must propagate.
+    cases = [("GET", RuntimeError(text), True, None)
+             for text in ("not found", "404", "does not exist", "RESOURCE_DOES_NOT_EXIST")]
+    cases += [("GET", http_error(403), True, None),
+              ("GET", http_error(404), True, ["GET", "POST", "GET"]),
+              ("PATCH", http_error(404), True, None),
+              ("PATCH", RuntimeError("not found: 404"), True, None),
+              (None, None, False, ["GET"]),
+              (None, None, True, ["GET", "PATCH"])]
+    for fail_method, error, owned, expected in cases:
+        calls, recorded = [], []
+
+        def do(method, path, **kwargs):
+            calls.append(method)
+            if method == fail_method and len(calls) <= 2:
+                raise error
+            return {"full_name": full, "comment": "old comment"}
+
+        env = {"w": NS(api_client=NS(do=do)), "UCAPI": "/api/2.1/unity-catalog", "C": "cat", "S": "lab",
+               "is_not_found": C.is_not_found,
+               "man": NS(proven=lambda *args: owned, record_created=lambda *args: recorded.append(args))}
+        connection = _notebook_function("17_genai_setup.py", "lab_connection", env)
+        if expected is None:
+            try:
+                connection("conn", "new comment")
+            except RuntimeError as caught:
+                assert caught is error
+            else:
+                raise AssertionError("expected the original connection failure")
+            assert calls == (["GET", "PATCH"] if fail_method == "PATCH" else ["GET"])
+            assert not recorded
+        else:
+            assert connection("conn", "new comment") == (full, owned)
+            assert calls == expected
+            assert recorded == ([("connection", full)] if "POST" in expected else [])
 
 
 def test_g_teardown_notebook_drops_only_objects_with_their_recorded_id():

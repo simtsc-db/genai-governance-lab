@@ -15,9 +15,10 @@
 # MAGIC | Classic ML model (B-13 … B-18) | UC registered model `<prefix>_risk_model` (sklearn, version 1, alias `champion`) | clinicians only (EXECUTE); optional serving endpoint: clinicians only (CAN_QUERY) |
 # MAGIC
 # MAGIC Names come from `resource_prefix` (`checks.lab_names`; the default `lab` keeps the historical names).
-# MAGIC The Unity Gateway model service `<prefix>_chat` is a bundle resource (`resources/demo/lab_chat.model_service.yml`);
-# MAGIC this notebook binds its identity-dependent settings (EXECUTE for clinicians and PII readers, the clinicians' rate
-# MAGIC limit) at run time if they are missing, so the `workspace` target can deploy before the personas exist.
+# MAGIC The Unity Gateway model service `<prefix>_chat` is a bundle resource (`resources/lab/lab_chat.model_service.yml`),
+# MAGIC deployed without identities because the personas don't exist at deploy time; this notebook binds its
+# MAGIC identity-dependent settings (EXECUTE for clinicians and PII readers, the clinicians' rate limit) at run time if
+# MAGIC they are missing.
 # MAGIC Everything created here is recorded in `lab_manifest` and removed by `99_teardown`. Existing endpoints only get
 # MAGIC lab-group ACL entries added where the group had none; teardown removes exactly those entries again.
 
@@ -128,22 +129,20 @@ step("tool_grant", lambda: spark.sql(f"GRANT EXECUTE ON FUNCTION {TOOLS}.{q(TOOL
 # COMMAND ----------
 UCAPI = "/api/2.1/unity-catalog"
 
-def not_found(e):
-    return any(k in str(e).lower() for k in ("does not exist", "not found", "404", "resource_does_not_exist"))
-
 def lab_connection(conn_name, comment):
     """(full_name, lab_owned). A connection counts as lab-owned only with creation proof: GET 404 before this run's
     POST, present after (or such a proven row from an earlier run). An existing connection is never adopted."""
     try:
         c = w.api_client.do("GET", f"{UCAPI}/connections/{C}.{S}_tools.{conn_name}")
+    except Exception as e:
+        if not is_not_found(e):
+            raise
+    else:
         full = c["full_name"]
         owned = man.proven("connection", full)
         if owned and c.get("comment") != comment:     # only a connection the lab proved it created
             w.api_client.do("PATCH", f"{UCAPI}/connections/{full}", body={"comment": comment})
         return full, owned
-    except Exception as e:
-        if not not_found(e):
-            raise
     full = w.api_client.do("POST", f"{UCAPI}/connections", body={
         "name": conn_name, "connection_type": "HTTP", "parent": f"schemas/{C}.{S}_tools", "comment": comment,
         "options": {"host": "https://mcp.example.com", "port": "443", "base_path": "/mcp",
@@ -548,9 +547,9 @@ else:
 
 # COMMAND ----------
 # MAGIC %md ## Unity Gateway model service: identity bindings (G-01, G-03)
-# MAGIC EXECUTE for clinicians and PII readers and the clinicians' 2-per-minute rate limit. The demo targets set both
-# MAGIC in the bundle (nothing to do here); the `workspace` target deploys the service without identities, and this
-# MAGIC step adds what is missing (and verifies it). Outsiders never get EXECUTE. Nothing else in the service changes:
+# MAGIC EXECUTE for clinicians and PII readers and the clinicians' 2-per-minute rate limit. The bundle deploys the
+# MAGIC service without identities (the personas don't exist at deploy time), so this step adds what is missing (and
+# MAGIC verifies it). Outsiders never get EXECUTE. Nothing else in the service changes:
 # MAGIC the update sends only the rate limits (or, if the API needs the whole config, the config read just before).
 
 # COMMAND ----------
