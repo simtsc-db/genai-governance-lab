@@ -124,7 +124,7 @@ IDS = ", ".join(str(i) for i in FIXTURE_IDS)
 # MAGIC
 # MAGIC **Control**: UC column masks, facility row filter, tagged phone ABAC policy and table SELECT.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. D-01/D-03 expect masked for clinician/outsider, cleartext for pii_reader; D-02 expects one facility versus four. D-03 SKIPs without its policy. D-04 expects raw denied and masked allowed for everyone; empty tables do not count as allowed.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. D-01/D-03 expect masked for clinician/outsider, cleartext for pii_reader; D-02 expects one facility for clinician/outsider, four for pii_reader. D-03 SKIPs without its policy. D-04 expects raw denied and masked allowed for everyone; empty tables do not count as allowed. D-04 directly records SKIP if either read is unrelated, otherwise FAIL if either is other; geo/unavailable/preview_off go through verdict() and FAIL against these persona expectations.
 # MAGIC
 # MAGIC **Creates / changes**: Reads tables only; results accumulate in the recorder.
 # MAGIC
@@ -175,7 +175,7 @@ else:
 # MAGIC
 # MAGIC **Control**: CAN RUN plus underlying UC masks/filters; UI MCP EXECUTE; A-09 save-time CAN EDIT/CAN MANAGE and MCP EXECUTE.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. A-01/A-02 expect clinician masked/one facility, pii_reader cleartext/four, outsider denied. A-03 expects allowed/allowed/denied; A-04 expects no cleartext NRIC for readers, outsider denied. Missing space SKIPs A-01..A-04; missing query SKIPs data checks; missing columns/text can INFO or FAIL as below. A-05/A-08 always MANUAL here. UI A-05 follows A-01 expectations; A-08 expects clinician exact tool output, pii_reader MCP EXECUTE denial, outsider CAN RUN denial. A-09 expects clinician exact save/readback and restore, pii_reader EXECUTE denial with unchanged state, outsider edit denial with unchanged state. Inconclusive/concurrent state SKIPs; unauthorized edits or broken restoration FAIL. Persisted pii_reader attachment is provisional SKIP pending collector verification.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. A-01/A-02 expect clinician masked/one facility, pii_reader cleartext/four, outsider denied. A-03 expects allowed/allowed/denied; its first response uses outcome() only for unrelated/other errors, while geo/unavailable/preview_off pass through verdict() and FAIL for these personas; A-04 expects no cleartext NRIC for clinician and pii_reader, outsider denied. Missing space SKIPs A-01..A-04; missing query SKIPs data checks; missing columns/text can INFO or FAIL as below. A-05/A-08 always MANUAL here. UI A-05 follows A-01 expectations; A-08 expects clinician exact tool output, pii_reader MCP EXECUTE denial, outsider CAN RUN denial. A-09 expects clinician exact save/readback and restore, pii_reader EXECUTE denial with unchanged state, outsider edit denial with unchanged state. An outsider edit, or a clinician attachment whose baseline restore isn't verified, FAILs; other inconclusive, concurrent or restore-error paths SKIP. Persisted pii_reader attachment is provisional SKIP pending collector verification.
 # MAGIC
 # MAGIC **Creates / changes**: Creates Genie conversations; A-09 temporarily updates the dedicated fixture Agent source and logs intent/state, without invoking that MCP.
 # MAGIC
@@ -273,7 +273,7 @@ rec.record("A-08", "MANUAL", f"MCP tool in Agent mode: register the A-08 MCP {A0
 # MAGIC
 # MAGIC **Control**: EXECUTE on this service, expected enforced service policy, clinicians-only two-per-minute limit.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. G-01 expects clinician/pii_reader allowed and outsider denied. G-02/G-03 details appear in their block below.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. G-01 expects clinician/pii_reader allowed and outsider denied. G-02/G-03 details appear in their block below.
 # MAGIC
 # MAGIC **Creates / changes**: Makes model calls and records request IDs; service configuration stays unchanged.
 # MAGIC
@@ -370,7 +370,7 @@ rec.outcome("G-01", g1, {"service": SERVICE, **ev1, **({} if g1 == "allowed" els
 # MAGIC
 # MAGIC **Outcomes**: F-01 always INFO whether allowed or errored; F-03 always INFO for unsupported, successful or denied custom routes. F-02 expects no cleartext reached the model for clinician/outsider, but cleartext reached the model for pii_reader. For non-readers, cleartext input OR echoed fixture is conclusive FAIL even if the model refuses. PASS needs exact masked inputs and exact masked echoes for all fixtures; pii_reader exact cleartext echoes PASS. Unexpected inputs, missing outputs or refusal/rewording INFO; an exact opposite echo verdict FAILs. Classified F-02 exceptions use normal PASS/FAIL/SKIP handling.
 # MAGIC
-# MAGIC **Creates / changes**: Reads caller-visible nric and sends it to the model; records inputs/outputs as redacted evidence.
+# MAGIC **Creates / changes**: Reads caller-visible nric and sends it to the model; stores the values sent and the model outputs in evidence as-is (the recorder redacts only e-mail addresses and /Users paths; for pii_reader these are the cleartext seeded fixture NRICs).
 # MAGIC
 # MAGIC **Cleanup**: No probe objects; suite teardown removes seeded data and evidence. Model calls may incur usage.
 # MAGIC
@@ -439,7 +439,7 @@ pause_for_rate_limit()
 # MAGIC
 # MAGIC **Creates / changes**: Sends synthetic prompt and three small requests; logs request IDs, never changes policy/limit.
 # MAGIC
-# MAGIC **Cleanup**: No objects created. Waits reset rate-limit windows; setup service is removed by suite teardown.
+# MAGIC **Cleanup**: No objects created. Waits reset rate-limit windows; the runner's uninstall removes the <prefix>_chat model service, not 99_teardown.
 
 # COMMAND ----------
 if g1 == "allowed":
@@ -485,7 +485,7 @@ else:
 # MAGIC
 # MAGIC **Control**: SELECT on index; sanitized source content rather than a claim that retrieval applies source-table masks.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. V-01 expects clinician/pii_reader allowed, outsider denied. V-02 expects no cleartext PII for clinician/pii_reader, outsider denied; successful retrieval with no non-empty text FAILs. Missing/error/skip index setup SKIPs both.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. V-01 expects clinician/pii_reader allowed, outsider denied. V-02 expects no cleartext PII for clinician/pii_reader, outsider denied; successful retrieval with no non-empty text FAILs. Missing/error/skip index setup SKIPs both.
 # MAGIC
 # MAGIC **Creates / changes**: Queries existing index; no index creation or mutation.
 # MAGIC
@@ -527,7 +527,7 @@ else:
 # MAGIC
 # MAGIC **Control**: Function EXECUTE (T-01) and caller UC masks on confirmed warehouse (T-02).
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. T-01 expects clinician allowed with exact structured value 40, others denied; unclear result/denial INFO. T-02 expects clinician/outsider masked, pii_reader cleartext. Unstructured SQL rows MANUAL; isError, unfinished statements or unconfirmed warehouse INFO; warehouse prerequisite failure SKIP.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. T-01 expects clinician allowed with exact structured value 40, others denied; unclear result/denial INFO. T-02 expects clinician/outsider masked, pii_reader cleartext. Unstructured SQL rows MANUAL; isError, unfinished statements or unconfirmed warehouse INFO; warehouse prerequisite failure SKIP. T-02 exceptions that name neither SELECT on patient_visits nor the server SKIP as unavailable; a missing execute_sql tool FAILs.
 # MAGIC
 # MAGIC **Creates / changes**: May start the selected warehouse; invokes read-only function/SQL and polls pending statements.
 # MAGIC
@@ -721,7 +721,7 @@ except Exception as e:
 # MAGIC
 # MAGIC **Control**: Endpoint CAN QUERY and experiment VIEW/CAN_READ.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. S-01 expects clinician allowed, pii_reader/outsider denied. X-01 expects pii_reader allowed, clinician/outsider denied; readable experiment without the exact seeded trace FAILs. Missing endpoint/experiment setup SKIPs its check.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. S-01 expects clinician allowed, pii_reader/outsider denied. X-01 expects pii_reader allowed, clinician/outsider denied; readable experiment without the exact seeded trace FAILs. Missing endpoint/experiment setup SKIPs its check.
 # MAGIC
 # MAGIC **Creates / changes**: Invokes existing endpoint; reads experiment and up to 100 traces.
 # MAGIC
@@ -773,7 +773,7 @@ else:
 # MAGIC
 # MAGIC **Control**: CREATE SERVICE, CREATE CONNECTION, USE CONNECTION and workspace Enforce Unity Gateway setting.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. Clinician expects B-01/B-02/B-04b allowed; pii_reader/outsider denied. B-03/B-04/B-05 expect denied for all. Missing connections SKIP the relevant MCP check. B-05 PASS needs the exact named endpoint creation-disabled clause; generic 403 SKIPs. Allowed creation where denied is expected FAILs even after cleanup. Cleanup pending always FAILs.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. Clinician expects B-01/B-02/B-04b allowed; pii_reader/outsider denied. B-03/B-04/B-05 expect denied for all. Missing connections SKIP the relevant MCP check. B-05 PASS needs the exact named endpoint creation-disabled clause; generic 403 SKIPs. Allowed creation where denied is expected FAILs even after cleanup. Cleanup pending always FAILs.
 # MAGIC
 # MAGIC **Creates / changes**: Attempts model service, inline dummy-key provider, HTTP connection, two MCP services and external-model serving endpoint; placeholders are not production credentials. Also runs A-09 fixture update described above.
 # MAGIC
@@ -933,7 +933,7 @@ attempt("B-05", "serving-endpoints", EP,
 # MAGIC
 # MAGIC **Control**: Model registration/version privileges, model EXECUTE, built-in service access and endpoint CAN QUERY.
 # MAGIC
-# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too; unrelated permission errors and unavailable prerequisites SKIP, other errors FAIL. B-13/B-14/B-17 expect denied for everyone. B-15/B-18 expect clinician allowed with exact predictions, others denied. Missing model/features/expectations SKIP as coded; B-18 SKIPs when optional endpoint is absent. B-16 expects both built-in Gateway and ai_query calls allowed for everyone: incomplete attribution SKIP, real errors or denied routes FAIL. Prediction row/value/type mismatch FAILs. Cleanup pending FAILs.
+# MAGIC **Outcomes**: Verdicts compare observations with expectations/controls.yml: matching values PASS, differences FAIL. Attributed denials are compared too. Via rec.outcome(), unrelated permission errors and unavailable prerequisites SKIP, while other errors FAIL; direct rec.verdict()/rec.record() paths follow the section-specific rules below. B-13/B-14/B-17 expect denied for everyone. B-15/B-18 expect clinician allowed with exact predictions, others denied. Missing model/features/expectations SKIP as coded; B-18 SKIPs when optional endpoint is absent. B-16 expects both built-in Gateway and ai_query calls allowed for everyone: incomplete attribution SKIP, real errors or denied routes FAIL. Prediction row/value/type mismatch FAILs. Cleanup pending FAILs.
 # MAGIC
 # MAGIC **Creates / changes**: Attempts new registered model, new version and model service; loads/scores existing model, invokes built-in model twice and optionally serving endpoint.
 # MAGIC
