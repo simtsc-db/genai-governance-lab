@@ -505,7 +505,9 @@ the declaring YAML file exists proves nothing about the IDs). So they are never 
   drop (proof `ownership`): the service is the sealed lab service with the sealed ID; the table is exactly the one
   named in that service's own inference-table configuration; it is in the sealed lab schema; its owner is the
   deployer (the identity that created the sealed generation record); and it was created no earlier than the service
-  (the service's `create_time`, or the generation start only if the service has none). Names compare as Unity
+  (the service's `create_time` less 60 s, because the platform creates the table while it creates the service and
+  stamps `create_time` when that finishes, seen live 2 s later; or the generation start, strictly, only if the
+  service has none). Names compare as Unity
   Catalog does (no backticks, case-insensitive), owners case-insensitively. Immediately before the drop (either
   proof), the table is read again and must still have the decided table ID and owner, in the lab schema; else it
   isn't dropped. `DROP TABLE`, never `CASCADE`. The proof path used (or why none held) is recorded in the uninstall checkpoint

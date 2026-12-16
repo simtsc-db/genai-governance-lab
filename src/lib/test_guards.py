@@ -564,6 +564,12 @@ def test_g_inference_ownership_decision_all_conditions():
     action, why = dec()
     assert action == "drop" and "create_time" in why and "someone" in why
     assert dec(info=_info(created_at=OWN_T0))[0] == "drop"                                 # same millisecond: not earlier
+    # live on ai-lab: the platform created the table 2015 ms before the service's create_time (it creates the table
+    # while it creates the service); within INFERENCE_PROVISION_SKEW_MS that is still the service's own table
+    action, why = dec(info=_info(created_at=OWN_T0 - 2015))
+    assert action == "drop" and "less 60 s" in why
+    assert dec(info=_info(created_at=OWN_T0 - R.INFERENCE_PROVISION_SKEW_MS))[0] == "drop"   # the window's edge
+    assert R.INFERENCE_PROVISION_SKEW_MS <= 60_000                                          # a bounded window only
     assert dec(svc=_svc(name=f"model-services/{OWN_SVC}"))[0] == "drop"                   # resource-name form
     failing = {
         "(a) another service": dict(svc=_svc(name="cat.lab_s.someone_elses")),
@@ -576,7 +582,7 @@ def test_g_inference_ownership_decision_all_conditions():
         "(c) other schema": dict(info=_info(schema_name="elsewhere")),
         "(d) other owner": dict(info=_info(owner="another_admin")),
         "(d) no deployer recorded": dict(deployer=None),
-        "(e) created before the service": dict(info=_info(created_at=OWN_T0 - 1)),
+        "(e) created before the service": dict(info=_info(created_at=OWN_T0 - R.INFERENCE_PROVISION_SKEW_MS - 1)),
         "(e) table time unreadable": dict(info=_info(created_at=None)),
         "(e) no table ID": dict(info=_info(table_id=None)),
     }
@@ -589,6 +595,8 @@ def test_g_inference_ownership_decision_all_conditions():
     action, why = dec(svc=nots, start="2025-12-06 05:46:40.000000+00:00")
     assert action == "drop" and "generation start" in why
     assert dec(svc=nots, start="2025-12-06 05:46:41+00:00")[0] == "manual"            # table older than the start
+    assert dec(svc=nots, info=_info(created_at=OWN_T0 - 1),
+               start="2025-12-06 05:46:40+00:00")[0] == "manual"          # no window on the generation start
     assert dec(svc=nots)[0] == "manual" and dec(svc=nots, start="2025-12-06 05:46:40")[0] == "manual"   # no zone
     assert R.epoch_ms("2025-12-06T05:46:40.123456789Z") == OWN_T0 + 123 and R.epoch_ms(str(OWN_T0)) == OWN_T0
 
@@ -639,13 +647,23 @@ def test_g_uninstall_drops_the_inference_table_on_the_ownership_proof():
     assert not cp.get("left_for_manual_review")
 
 
+def test_g_uninstall_drops_an_inference_table_created_just_before_the_service_create_time():
+    # live on ai-lab (release run): the platform created the inference table 2015 ms before the model service's
+    # create_time, and the uninstall kept it for manual review; it is the service's own table and must be dropped
+    r, tables, cp, saved, live, _, st = _ownership_lab(info=_info(created_at=OWN_T0 - 2015))
+    r._destroy("model_service", OWN_SVC, cp, st)
+    assert OWN_INF not in tables.t and ("drop", OWN_INF) in tables.ops and not live["svc"]
+    assert cp["inference_table_proof"]["path"] == "ownership" and "less 60 s" in cp["inference_table_proof"]["proof"]
+    assert not cp.get("left_for_manual_review")
+
+
 def test_g_inference_table_kept_when_any_ownership_condition_fails_or_is_unreadable():
     from testsupport_fakes import PermissionDenied
     cases = {"(a)": dict(svc=_svc(name="cat.lab_s.other")),
              "(b)": dict(svc=_svc(config={"inference_table": {"table": "tables/cat.lab_s.x"}})),
              "(c)": dict(info=_info(schema_name="elsewhere")),
              "(d)": dict(info=_info(owner="another_admin")),
-             "(e)": dict(info=_info(created_at=OWN_T0 - 1)),
+             "(e)": dict(info=_info(created_at=OWN_T0 - R.INFERENCE_PROVISION_SKEW_MS - 1)),
              "unreadable table": dict(info=lambda: (_ for _ in ()).throw(PermissionDenied("denied")))}
     for case, kw in cases.items():
         r, tables, cp, saved, live, _, st = _ownership_lab(**kw)
