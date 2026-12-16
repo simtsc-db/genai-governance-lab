@@ -13,6 +13,23 @@ comments, blank lines and quote style don't change their result. A proof counts 
 the module, for notebook code), comes before the call, and is not in a sibling branch. For notebooks it must also be
 at most `PROOF_DISTANCE` statements before the call.
 
+## Results dashboard SQL
+
+`src/lib/test_dashboard_sql.py` runs the dashboard's generated SQL offline on SQLite (RUN options, selection, run
+history, Results, Compare). SQLite can't show session time zones or Spark's timestamp functions; its docstring lists
+what is replaced. After changing `scripts/gen_dashboard.py`, also run the read-only live check against an installed
+lab's results schema (it only sends SELECT statements):
+
+```bash
+python3 -m pip install databricks-sdk databricks-sql-connector   # the connector: the session time zone checks
+python3 scripts/check_dashboard_live.py --profile <cli profile> --warehouse <warehouse ID> \
+    --catalog <catalog> --schema <prefix>_genai_<target>
+```
+
+It runs every dataset, checks that each RUN option selects exactly its own run and that the run history has one row
+per run, and checks the time conversion around DST changes in sessions whose time zone is UTC, Asia/Singapore,
+Europe/Berlin and America/New_York.
+
 ## Code style (ruff)
 
 `pyproject.toml` sets up [ruff](https://docs.astral.sh/ruff/) at a pinned version: line length 100, double quotes, lint

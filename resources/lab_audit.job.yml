@@ -18,6 +18,8 @@ resources:
         # "shell": the runner collects the account inventory items itself (./lab run --account-profile <profile>);
         # empty: the inventory notebook records them as not_collected
         - {name: account_inventory, default: ""}
+        # Not read by any task: the runner records it in the run register for the dashboard's time labels.
+        - {name: display_timezone, default: "${var.display_timezone}"}
       tasks:
         - task_key: settings
           notebook_task:

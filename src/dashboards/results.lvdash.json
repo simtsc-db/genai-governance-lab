@@ -4,39 +4,49 @@
    "name": "results",
    "displayName": "Results of the selected run (MISSING / PENDING spelled out)",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     "), res_expected AS (\n",
-    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
     "  FROM test_catalogue c CROSS JOIN sel s\n",
     "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
     "), res_got AS (\n",
@@ -49,6 +59,7 @@
     "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
     "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
     "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
     "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
     "           AS observed,\n",
     "         g.doc_url, g.ts\n",
@@ -111,40 +122,53 @@
    "name": "selection",
    "displayName": "The selected run",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     ")\n",
-    "SELECT s.run_mode AS mode, s.run_label AS run, s.run_by, coalesce(s.status, 'FINISHED') AS status,\n",
-    "       (SELECT run_label FROM prev) AS previous_run, s.run_id\n",
+    "SELECT s.run_mode AS mode, s.run_label AS run, s.run_by, CASE WHEN s.finished THEN coalesce(s.status, 'FINISHED') ELSE concat(coalesce(s.status, 'RUNNING'), ' (unfinished: partial results)') END AS status,\n",
+    "       (SELECT run_label FROM prev) AS previous_run, s.run_id, s.started_local AS run_start, s.display_tz AS time_zone,\n",
+    "       s.finished AS run_finished,\n",
+    "       concat(substr(string(convert_timezone('UTC', s.display_tz, timestampadd(MICROSECOND, unix_micros(current_timestamp()), TIMESTAMP_NTZ'1970-01-01 00:00:00'))), 1, 16),\n",
+    "              ' ', s.display_tz) AS data_as_of\n",
     "FROM sel s\n"
    ],
    "parameters": [
@@ -199,22 +223,28 @@
    "name": "mode_options",
    "displayName": "Modes (MODE filter options)",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     ")\n",
     "SELECT DISTINCT run_mode FROM runs ORDER BY run_mode\n"
@@ -222,42 +252,52 @@
   },
   {
    "name": "run_options",
-   "displayName": "Finished runs of the selected mode (RUN filter options)",
+   "displayName": "Runs of the selected mode, newest first (RUN filter options)",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     ")\n",
     "SELECT r.run_label, r.started_at FROM runs r CROSS JOIN pick p\n",
-    "WHERE r.run_mode = p.sel_mode AND r.finished ORDER BY r.started_at DESC\n"
+    "WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC\n"
    ],
    "parameters": [
     {
@@ -311,22 +351,28 @@
    "name": "overview",
    "displayName": "Latest AUDIT and LAB run",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), rc_expected AS (\n",
     "  SELECT r.run_id, c.test_id, c.persona, c.source\n",
@@ -367,37 +413,47 @@
    "name": "run_history",
    "displayName": "Runs of the selected mode",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     "), rc_expected AS (\n",
     "  SELECT r.run_id, c.test_id, c.persona, c.source\n",
     "  FROM runs r JOIN test_catalogue c\n",
@@ -413,8 +469,11 @@
     "), run_counts AS (\n",
     "  SELECT run_id, status, count(*) AS n FROM rc GROUP BY run_id, status\n",
     ")\n",
-    "SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from, coalesce(r.status, 'FINISHED') AS status,\n",
-    "       r.started_at, round((unix_timestamp(r.finished_at) - unix_timestamp(r.started_at)) / 60.0, 1) AS duration_min,\n",
+    "SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from,\n",
+    "       CASE WHEN r.finished THEN coalesce(r.status, 'FINISHED') ELSE concat(coalesce(r.status, 'RUNNING'), ' (unfinished: partial results)') END AS status,\n",
+    "       r.started_at, r.started_local AS run_started, r.finished_local AS run_finished,\n",
+    "       concat(substr(string(r.started_local), 1, 10), 'T', substr(string(r.started_local), 12, 8)) AS started_iso, r.display_tz AS time_zone,\n",
+    "       round((unix_timestamp(r.finished_at) - unix_timestamp(r.started_at)) / 60.0, 1) AS duration_min,\n",
     "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PASS'), 0) AS pass,\n",
     "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'FAIL'), 0) AS fail,\n",
     "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'SKIP'), 0) AS skip,\n",
@@ -424,7 +483,7 @@
     "       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'MISSING'), 0) AS missing,\n",
     "       r.warehouse, r.git_commit, r.bundle_seq, r.run_id\n",
     "FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode\n",
-    "ORDER BY r.started_at DESC\n"
+    "ORDER BY r.started_at DESC, r.run_id DESC\n"
    ],
    "parameters": [
     {
@@ -478,39 +537,49 @@
    "name": "compare",
    "displayName": "Selected run vs the previous run of the same mode",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     "), cur_expected AS (\n",
-    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
     "  FROM test_catalogue c CROSS JOIN sel s\n",
     "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
     "), cur_got AS (\n",
@@ -523,12 +592,13 @@
     "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
     "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
     "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
     "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
     "           AS observed,\n",
     "         g.doc_url, g.ts\n",
     "  FROM cur_expected e FULL OUTER JOIN cur_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
     "), old_expected AS (\n",
-    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
     "  FROM test_catalogue c CROSS JOIN prev s\n",
     "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
     "), old_got AS (\n",
@@ -541,6 +611,7 @@
     "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
     "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
     "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
     "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
     "           AS observed,\n",
     "         g.doc_url, g.ts\n",
@@ -548,7 +619,8 @@
     ")\n",
     "SELECT coalesce(c.test_id, o.test_id) AS test_id, coalesce(c.persona, o.persona) AS persona,\n",
     "       coalesce(c.title, o.title) AS title, o.status AS previous_status, c.status AS current_status,\n",
-    "       CASE WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'\n",
+    "       CASE WHEN NOT (SELECT finished FROM sel) AND c.status = 'MISSING' THEN 'not recorded yet (run unfinished)'\n",
+    "            WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'\n",
     "            WHEN c.status = 'PASS' THEN 'now PASS' WHEN o.status = 'PASS' THEN 'no longer PASS' ELSE 'changed' END\n",
     "         AS change, c.observed\n",
     "FROM cur c FULL OUTER JOIN old o ON c.test_id = o.test_id AND c.persona = o.persona\n",
@@ -607,37 +679,47 @@
    "name": "inventory_summary",
    "displayName": "Configuration inventory of the selected run: one row per check",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     ")\n",
     "SELECT r.test_id, CASE WHEN r.test_id IN ('D-06','D-07') THEN 'AI Functions' WHEN r.test_id IN ('B-13','B-14','B-15','B-16','B-17','B-18') THEN 'ML models' ELSE CASE left(r.test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS category, r.title, r.status, r.observed,\n",
     "       CAST(get_json_object(r.evidence, '$.records') AS INT) AS records,\n",
@@ -701,37 +783,47 @@
    "name": "inventory_detail",
    "displayName": "Configuration inventory of the selected run: every record",
    "queryLines": [
-    "WITH runs0 AS (\n",
-    "  SELECT run_id, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq,\n",
-    "         n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing,\n",
-    "         CASE upper(mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
-    "         to_utc_timestamp(started_at, current_timezone()) AS started_utc,\n",
-    "         to_utc_timestamp(finished_at, current_timezone()) AS finished_utc,\n",
-    "         (status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished\n",
-    "  FROM suite_runs\n",
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
     "), runs1 AS (\n",
-    "  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_utc, 'yyyy-MM-dd HH:mm')) AS same_minute\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
     "  FROM runs0\n",
     "), runs AS (\n",
-    "  SELECT *, concat(date_format(started_utc, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'\n",
-    "                                                 ELSE 'yyyy-MM-dd HH:mm' END), ' UTC') AS run_label,\n",
-    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END\n",
-    "           AS finished_rank\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
     "), pick AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
+    "), chosen AS (\n",
+    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
+    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode AND r.finished THEN 1\n",
+    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
     "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p\n",
+    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
     "), sel AS (\n",
     "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
     "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at\n",
-    "  ORDER BY r.started_at DESC LIMIT 1\n",
+    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
+    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
+    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     ")\n",
     "SELECT d.test_id, CASE WHEN d.test_id IN ('D-06','D-07') THEN 'AI Functions' WHEN d.test_id IN ('B-13','B-14','B-15','B-16','B-17','B-18') THEN 'ML models' ELSE CASE left(d.test_id, 1) WHEN 'A' THEN 'Genie' WHEN 'D' THEN 'Unity Catalog data' WHEN 'F' THEN 'AI Functions' WHEN 'G' THEN 'Unity Gateway' WHEN 'B' THEN 'Who can build AI services' WHEN 'V' THEN 'Vector Search' WHEN 'T' THEN 'MCP & agent tools' WHEN 'S' THEN 'Model serving & agents' WHEN 'X' THEN 'MLflow traces' WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' ELSE 'other' END END AS category, d.seq, d.scope, d.object_type,\n",
     "       d.object_id, d.api, d.key, d.explicit_value, d.effective_value, d.inheritance, d.collection_state,\n",
@@ -964,52 +1056,90 @@
          "datasetName": "run_history",
          "fields": [
           {
-           "name": "started_at",
-           "expression": "`started_at`"
+           "name": "started_iso",
+           "expression": "`started_iso`"
           },
           {
-           "name": "sum(pass)",
-           "expression": "SUM(`pass`)"
+           "name": "run",
+           "expression": "`run`"
           },
           {
-           "name": "sum(fail)",
-           "expression": "SUM(`fail`)"
+           "name": "pass",
+           "expression": "`pass`"
+          },
+          {
+           "name": "fail",
+           "expression": "`fail`"
+          },
+          {
+           "name": "skip",
+           "expression": "`skip`"
+          },
+          {
+           "name": "manual",
+           "expression": "`manual`"
+          },
+          {
+           "name": "info",
+           "expression": "`info`"
+          },
+          {
+           "name": "pending",
+           "expression": "`pending`"
+          },
+          {
+           "name": "missing",
+           "expression": "`missing`"
           }
          ],
-         "disaggregated": false
+         "disaggregated": true
         }
        }
       ],
       "spec": {
-       "version": 3,
-       "widgetType": "line",
+       "version": 1,
+       "widgetType": "custom-vega-viz",
+       "jsonSpec": {
+        "type": "vega-lite",
+        "spec": "{\"$schema\":\"https://vega.github.io/schema/vega-lite/v6.json\",\"data\":{\"name\":\"databricks_query\"},\"width\":\"container\",\"height\":\"container\",\"config\":{\"autosize\":{\"type\":\"fit\",\"contains\":\"padding\"},\"view\":{\"stroke\":null},\"axis\":{\"gridOpacity\":0.4,\"domain\":false,\"tickColor\":\"#c9c8c4\"}},\"transform\":[{\"fold\":[\"pass\",\"fail\",\"skip\",\"manual\",\"info\",\"pending\",\"missing\"],\"as\":[\"key\",\"tests\"]},{\"calculate\":\"upper(datum.key)\",\"as\":\"status\"}],\"encoding\":{\"x\":{\"field\":\"started_iso\",\"type\":\"temporal\",\"title\":\"Run start (display time zone)\",\"axis\":{\"format\":\"%Y-%m-%d %H:%M\",\"labelAngle\":0,\"labelOverlap\":true}},\"y\":{\"field\":\"tests\",\"type\":\"quantitative\",\"title\":\"Tests\",\"scale\":{\"zero\":true}},\"color\":{\"field\":\"status\",\"type\":\"nominal\",\"title\":\"Status\",\"scale\":{\"domain\":[\"PASS\",\"FAIL\",\"SKIP\",\"MANUAL\",\"INFO\",\"PENDING\",\"MISSING\"],\"range\":[\"#008300\",\"#E34948\",\"#6250D6\",\"#EB6834\",\"#2A78D6\",\"#EDA100\",\"#E87BA4\"]},\"legend\":{\"orient\":\"top\",\"direction\":\"horizontal\"}}},\"layer\":[{\"mark\":{\"type\":\"line\",\"strokeWidth\":2,\"interpolate\":\"linear\"}},{\"mark\":{\"type\":\"point\",\"filled\":true,\"size\":80,\"opacity\":1},\"encoding\":{\"shape\":{\"field\":\"status\",\"type\":\"nominal\",\"scale\":{\"domain\":[\"PASS\",\"FAIL\",\"SKIP\",\"MANUAL\",\"INFO\",\"PENDING\",\"MISSING\"],\"range\":[\"circle\",\"cross\",\"square\",\"diamond\",\"triangle-up\",\"triangle-down\",\"triangle-right\"]},\"legend\":null},\"tooltip\":[{\"field\":\"run\",\"title\":\"Run\"},{\"field\":\"status\",\"title\":\"Status\"},{\"field\":\"tests\",\"title\":\"Tests\",\"type\":\"quantitative\"}]}}]}"
+       },
        "encodings": {
-        "x": {
-         "fieldName": "started_at",
-         "scale": {
-          "type": "temporal"
+        "fields": [
+         {
+          "fieldName": "started_iso"
          },
-         "displayName": "Run start"
-        },
-        "y": {
-         "fields": [
-          {
-           "fieldName": "sum(pass)",
-           "displayName": "PASS"
-          },
-          {
-           "fieldName": "sum(fail)",
-           "displayName": "FAIL"
-          }
-         ],
-         "scale": {
-          "type": "quantitative"
+         {
+          "fieldName": "run"
+         },
+         {
+          "fieldName": "pass"
+         },
+         {
+          "fieldName": "fail"
+         },
+         {
+          "fieldName": "skip"
+         },
+         {
+          "fieldName": "manual"
+         },
+         {
+          "fieldName": "info"
+         },
+         {
+          "fieldName": "pending"
+         },
+         {
+          "fieldName": "missing"
          }
-        }
+        ]
+       },
+       "data": {
+        "queryName": "main_query"
        },
        "frame": {
         "showTitle": true,
-        "title": "PASS and FAIL per run (selected mode)"
+        "title": "Tests per status, run by run (selected mode)"
        }
       }
      },
@@ -1017,7 +1147,7 @@
       "x": 0,
       "y": 0,
       "width": 12,
-      "height": 5
+      "height": 6
      }
     },
     {
@@ -1105,7 +1235,7 @@
         "columns": [
          {
           "fieldName": "run",
-          "displayName": "Run (UTC)"
+          "displayName": "Run"
          },
          {
           "fieldName": "mode",
@@ -1177,7 +1307,7 @@
      },
      "position": {
       "x": 0,
-      "y": 5,
+      "y": 6,
       "width": 12,
       "height": 7
      }
@@ -1218,6 +1348,10 @@
           {
            "name": "previous_run",
            "expression": "`previous_run`"
+          },
+          {
+           "name": "data_as_of",
+           "expression": "`data_as_of`"
           }
          ],
          "disaggregated": true
@@ -1235,7 +1369,7 @@
          },
          {
           "fieldName": "run",
-          "displayName": "Run (UTC)"
+          "displayName": "Run"
          },
          {
           "fieldName": "run_by",
@@ -1248,6 +1382,10 @@
          {
           "fieldName": "previous_run",
           "displayName": "Previous run of this mode"
+         },
+         {
+          "fieldName": "data_as_of",
+          "displayName": "Data as of (results can be cached up to 24 h: Refresh shows a newer run)"
          }
         ]
        },
@@ -1311,31 +1449,31 @@
           "mappings": [
            {
             "value": "PASS",
-            "color": "#00A972"
+            "color": "#008300"
            },
            {
             "value": "FAIL",
-            "color": "#FF3621"
+            "color": "#E34948"
            },
            {
             "value": "SKIP",
-            "color": "#919191"
+            "color": "#6250D6"
            },
            {
             "value": "MANUAL",
-            "color": "#FFAB00"
+            "color": "#EB6834"
            },
            {
             "value": "INFO",
-            "color": "#2272B4"
+            "color": "#2A78D6"
            },
            {
             "value": "PENDING",
-            "color": "#8E7CC3"
+            "color": "#EDA100"
            },
            {
             "value": "MISSING",
-            "color": "#1B3139"
+            "color": "#E87BA4"
            }
           ]
          },
@@ -1497,6 +1635,10 @@
           {
            "name": "previous_run",
            "expression": "`previous_run`"
+          },
+          {
+           "name": "data_as_of",
+           "expression": "`data_as_of`"
           }
          ],
          "disaggregated": true
@@ -1514,7 +1656,7 @@
          },
          {
           "fieldName": "run",
-          "displayName": "Run (UTC)"
+          "displayName": "Run"
          },
          {
           "fieldName": "run_by",
@@ -1527,6 +1669,10 @@
          {
           "fieldName": "previous_run",
           "displayName": "Previous run of this mode"
+         },
+         {
+          "fieldName": "data_as_of",
+          "displayName": "Data as of (results can be cached up to 24 h: Refresh shows a newer run)"
          }
         ]
        },
@@ -1669,6 +1815,10 @@
           {
            "name": "previous_run",
            "expression": "`previous_run`"
+          },
+          {
+           "name": "data_as_of",
+           "expression": "`data_as_of`"
           }
          ],
          "disaggregated": true
@@ -1686,7 +1836,7 @@
          },
          {
           "fieldName": "run",
-          "displayName": "Run (UTC)"
+          "displayName": "Run"
          },
          {
           "fieldName": "run_by",
@@ -1699,6 +1849,10 @@
          {
           "fieldName": "previous_run",
           "displayName": "Previous run of this mode"
+         },
+         {
+          "fieldName": "data_as_of",
+          "displayName": "Data as of (results can be cached up to 24 h: Refresh shows a newer run)"
          }
         ]
        },

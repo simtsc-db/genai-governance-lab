@@ -90,9 +90,11 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
   results. A `lab` install runs **LAB** (`./lab run`, the `RUN` notebook) and also **AUDIT** (`./lab run --audit`,
   the `RUN_AUDIT` notebook: only the read-only workspace checks, no personas), both into the same tables. Each run is
   one row of the run register (`suite_runs`: mode, start and end time in UTC, status, who ran it, from where, deploy
-  seq, git commit, warehouse, counts). The dashboard's two filters, **MODE** and **RUN** (a run's UTC start time),
-  default to the latest finished run of the install's mode; pages: Overview (latest AUDIT and LAB side by side), Run
-  history, Results, Compare (vs the previous run of the same mode).
+  seq, git commit, warehouse, display time zone, counts). The dashboard shows times in the bundle variable
+  `display_timezone` (default `Asia/Singapore`). Its two filters, **MODE** and **RUN** (any run of the mode, by its
+  start time and run ID tag), default to the latest finished run of the install's mode; pages: Overview (latest AUDIT
+  and LAB side by side), Run history (tests per status over time), Results, Compare (vs the previous run of the same
+  mode). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview caches results for up to 24 hours).
 * `lab` run: personas → setup → three persona jobs → collect → audit →
   results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
   the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (Git folder: the
