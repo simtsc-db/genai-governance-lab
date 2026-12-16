@@ -63,7 +63,7 @@ variables:
     description: >-
       Time zone of the times the results dashboard shows (run labels, run start and end, the Run history chart): an
       IANA time zone ID such as Asia/Singapore, Europe/Berlin or America/New_York, or UTC. Stored times stay UTC. The
-      runner records it with each run; the dashboard uses the one of the latest run. An invalid value shows UTC.
+      runner records it with each run (an invalid value as UTC); the dashboard uses the latest run's.
     default: Asia/Singapore
   expected_region:
     description: Metastore region the audit expects (P-01).

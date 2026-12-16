@@ -1160,8 +1160,8 @@ def result_args(mode: str, run_id: str | None = None) -> dict:
 
 
 def display_zone(value) -> str | None:
-    """The bundle variable display_timezone as the run register records it: an IANA time zone ID ('Asia/Singapore')
-    or UTC, else None (the dashboard then shows UTC). Only the dashboard's labels use it; stored times stay UTC."""
+    """The bundle variable display_timezone if usable: an IANA time zone ID ('Asia/Singapore') or UTC, else None (the
+    runner then records UTC, which the dashboard shows). Only the dashboard's labels use it; stored times stay UTC."""
     v = str(value or "").strip()
     if v.upper() in ("UTC", "ETC/UTC"):
         return "UTC"
@@ -3773,10 +3773,14 @@ class Runner:
             wname = wid
         row = {"mode": self.cfg.run_label, "status": "RUNNING", "run_by": self.me.user_name,
                "started_from": self.started_from, "bundle_seq": inv.get("seq"), "git_commit": self.git_commit(),
-               "warehouse": wname, "display_timezone": display_zone(dep.display_timezone)}
-        if dep.display_timezone and not row["display_timezone"]:
+               "warehouse": wname, "display_timezone": display_zone(dep.display_timezone) or "UTC"}
+        # Always written (UTC when unusable), also on a resumed run: the dashboard uses the latest run's zone as is.
+        if not dep.display_timezone:
+            self.log("run register: the deployed audit job has no display_timezone (deploy again to set it); the "
+                     "dashboard shows UTC")
+        elif not display_zone(dep.display_timezone):
             self.log(f"run register: display_timezone {dep.display_timezone!r} is not a time zone ID such as "
-                     "Asia/Singapore or UTC; the dashboard shows UTC")
+                     "Asia/Singapore or UTC; recorded as UTC, the dashboard shows UTC")
         row = {k: v for k, v in row.items() if v is not None}    # unknown stays NULL (no untyped NULL parameter)
         if self.tables.rows(full, {"run_id": suite}):
             self.guarded_results_update(dep, full, {"run_id": suite}, row)

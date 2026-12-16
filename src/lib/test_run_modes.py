@@ -233,11 +233,14 @@ def _sql(name):
 
 def test_rm_dashboard_run_label_defaults_and_cascade():
     runs = _sql("results")
-    # RUN is shown only as its start time in the display time zone (seconds only when two runs of a mode start in the
-    # same minute; an unfinished run says so): the latest run's recorded zone, else UTC. Never a hard-coded ' UTC'.
-    assert "from_utc_timestamp(to_utc_timestamp(r.started_at, current_timezone()), z.tz) AS started_local" in runs
-    assert "get_json_object(to_json(struct(*)), '$.display_timezone')" in runs and "'UTC') AS tz" in runs
-    assert "'yyyy-MM-dd HH:mm'" in runs and "'yyyy-MM-dd HH:mm:ss'" in runs and "' UTC'" not in runs
+    # RUN: start in the display time zone, the zone and the run ID's tag (the whole ID where tags collide), so a label
+    # names exactly one run; an unfinished run says so. The zone: the LATEST run's (UTC when it has none). Times are
+    # converted from the UTC instant, independent of the session time zone. Never a hard-coded ' UTC'.
+    local = ("convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), "
+             "TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local")
+    assert local in runs and "to_utc_timestamp" not in runs and "from_utc_timestamp" not in runs
+    assert "coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz" in runs
+    assert "' UTC'" not in runs and "CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END" in runs
     assert "CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label" in runs
     # defaults: empty MODE = LAB if the install has LAB runs, else AUDIT; empty RUN = latest finished run of it
     assert "coalesce(nullif(:mode, '')" in runs and "THEN 'LAB'" in runs
@@ -245,14 +248,16 @@ def test_rm_dashboard_run_label_defaults_and_cascade():
     assert "(r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished" in runs
     # RUN options: every run of the selected mode (they cascade from MODE), newest first, no limit
     opts = _sql("run_options")
-    assert opts.rstrip().endswith("WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC") and "LIMIT" not in \
-        opts.split("\nSELECT r.run_label", 1)[1]
-    assert "r.run_label = :run AND r.run_mode = p.sel_mode THEN 1" in runs      # any run of the mode is selectable
+    assert opts.rstrip().endswith("WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC") and \
+        "LIMIT" not in opts.split("\nSELECT r.run_label", 1)[1]
+    # any run of the mode is selectable, and :run resolves to a run ID only if exactly one run has that label
+    assert "WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode" in runs
+    assert "WHEN c.n = 1 AND r.run_id = c.run_id THEN 1" in runs
     # modes of earlier versions (audit / demo) are read as AUDIT / LAB
     assert "WHEN 'DEMO' THEN 'LAB'" in runs
     # Overview: latest per mode, not filtered; Compare: against the previous run of the same mode
     assert "parameters" not in next(d for d in DASH["datasets"] if d["name"] == "overview")
-    assert "r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at" in _sql("compare")
+    assert "(r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))" in _sql("compare")
     # the runner reads the same results dataset, by run ID or the latest of its mode
     assert R.results_query(DASH).startswith(runs) and R.result_args("AUDIT") == {"mode": "AUDIT", "run": "",
                                                                                    "run_id": ""}
@@ -463,7 +468,8 @@ def test_rm_run_history_chart_is_time_by_status():
     assert point["mark"]["size"] >= 64 and point["encoding"]["shape"]["scale"]["domain"] == color["scale"]["domain"]
     assert {t["field"] for t in point["encoding"]["tooltip"]} == {"run", "status", "tests"}
     sql = _sql("run_history")
-    assert "date_format(r.started_local, \"yyyy-MM-dd'T'HH:mm:ss\") AS started_iso" in sql
+    assert ("concat(substr(string(r.started_local), 1, 10), 'T', substr(string(r.started_local), 12, 8)) "
+            "AS started_iso") in sql and "date_format" not in sql
     assert "FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode" in sql
 
 
@@ -494,5 +500,17 @@ def test_rm_display_timezone_from_the_deployment_into_the_register():
     r2._dep.display_timezone, r2.log = "Mars/Olympus", logs.append
     r2.run()
     (row2,) = tables2.rows("cat.lab_s.suite_runs")
-    assert "display_timezone" not in row2 or row2["display_timezone"] is None
-    assert any("display_timezone 'Mars/Olympus'" in str(m) for m in logs)
+    assert row2["display_timezone"] == "UTC"                 # recorded as UTC: what the log and the dashboard say
+    assert any("display_timezone 'Mars/Olympus'" in str(m) and "the dashboard shows UTC" in str(m) for m in logs)
+    logs3 = []
+    r3, tables3, _ = _audit_run_on_lab_install()
+    r3._dep.display_timezone, r3.log = None, logs3.append     # a job deployed before display_timezone existed
+    r3.run()
+    assert tables3.rows("cat.lab_s.suite_runs")[0]["display_timezone"] == "UTC"
+    assert any("has no display_timezone" in str(m) for m in logs3)
+    # a resumed run overwrites the zone too (an unusable value never leaves an earlier zone in place)
+    r2._dep.display_timezone = "Asia/Singapore"
+    r2.register_start(r2._dep, row2["run_id"])
+    r2._dep.display_timezone = "Mars/Olympus"
+    r2.register_start(r2._dep, row2["run_id"])
+    assert tables2.rows("cat.lab_s.suite_runs")[0]["display_timezone"] == "UTC"

@@ -3,15 +3,18 @@
 
 Exactly two global filters, both dataset parameters (their defaults can't be static values):
   MODE  AUDIT | LAB. Empty (the default) = the install's own mode: LAB if the install has LAB runs, else AUDIT.
-  RUN   any run of the selected mode, shown only as its start time in the display time zone ('2026-12-13 16:27
-        Asia/Singapore', ' (unfinished)' while it runs), newest first; its options come from a dataset the MODE
-        parameter filters (they cascade). Empty (the default) = the latest finished run of the selected mode. A run
-        that isn't of the selected mode also falls back to that latest run.
-Times: stored in UTC (TIMESTAMP). The dashboard shows them in the display time zone, the bundle variable
-display_timezone that the runner records with each run (suite_runs.display_timezone; the latest run's wins, UTC if no
-run has one). Read schema-tolerantly (to_json(struct(*))), so a register without the column (before its next run adds
-it) still works. Lakeview shows a TIMESTAMP as the warehouse session renders it (UTC unless the TIMEZONE SQL setting
-says otherwise), not in the viewer's browser zone, hence the shift to the display zone in SQL.
+  RUN   any run of the selected mode: its start in the display time zone and its run ID's tag ('2026-12-13 16:27
+        Asia/Singapore · 2a0197'; the whole run ID where two tags collide; ' (unfinished)' while it runs), newest
+        first; every label names exactly one run and selects exactly that run. Its options come from a dataset the
+        MODE parameter filters (they cascade). Empty (the default) = the latest finished run of the selected mode. A
+        label that isn't one run of the selected mode also falls back to that latest run.
+Times: stored in UTC (TIMESTAMP). The dashboard shows them in the display time zone: the display_timezone the runner
+recorded with the LATEST run (the bundle variable; UTC when it was unusable or missing, which the runner then logs),
+UTC when that run has none. Read schema-tolerantly (to_json(struct(*))), so a register without the column (before its
+next run adds it) still works. Lakeview shows a TIMESTAMP as the warehouse session renders it (UTC unless the TIMEZONE
+SQL setting says otherwise), not in the viewer's browser zone, hence the conversion in SQL (LOCAL: from the UTC
+instant, independent of the session time zone, verified live by scripts/check_dashboard_live.py).
+An unfinished run's results are partial: its status says so, and a test without a result yet reads "not recorded yet".
 Freshness: Lakeview keeps a dashboard result cache for up to 24 hours that a new run doesn't invalidate. The selected
 run's row says when its data was queried ('Data as of'); Refresh on the dashboard reruns every query.
 The first dataset (`results`) is also what the runner reads (`./lab results`, the RUN notebook): with the extra
@@ -37,60 +40,79 @@ STATUS_COLORS = [("PASS", "#008300"), ("FAIL", "#E34948"), ("SKIP", "#6250D6"), 
                  ("INFO", "#2A78D6"), ("PENDING", "#EDA100"), ("MISSING", "#E87BA4")]
 STATUS_SHAPES = ["circle", "cross", "square", "diamond", "triangle-up", "triangle-down", "triangle-right"]
 
-# The display time zone: the latest run's recorded display_timezone (read without naming the column, which a register
-# of an earlier version lacks until its next run adds it), else UTC.
+# The display time zone: the display_timezone the LATEST run (any mode) recorded, UTC if it recorded none (an invalid
+# value, a runner before this column, a register without the column: read without naming it). The runner's log says
+# the same for the run it just started.
 REG_TZ = "get_json_object(to_json(struct(*)), '$.display_timezone')"
-LOCAL = "from_utc_timestamp(to_utc_timestamp({col}, current_timezone()), z.tz)"   # a UTC instant -> display zone
-# The run register, one row per run: the mode normalized (rows of earlier versions say audit / demo), the start time
-# in the display zone as the run's label (seconds only where two runs of a mode start in the same minute; an
-# unfinished run says so), finished runs ranked.
+# A stored TIMESTAMP (an instant) as wall-clock time in the display zone, independent of the warehouse session's time
+# zone: its UTC wall clock is built from the epoch micros (TIMESTAMP_NTZ arithmetic: no session zone involved), then
+# converted from UTC (convert_timezone applies the display zone's DST rules for that instant). TIMESTAMP_NTZ result.
+LOCAL = ("convert_timezone('UTC', {tz}, timestampadd(MICROSECOND, unix_micros({col}), "
+         "TIMESTAMP_NTZ'1970-01-01 00:00:00'))")
+# Its text, cut from the TIMESTAMP_NTZ's string form: date_format would cast it back through the session time zone
+# (a wall-clock time inside the session zone's DST gap comes out an hour later).
+MINUTE = "substr(string({x}), 1, 16)"                                                  # 'yyyy-MM-dd HH:mm'
+ISO = "concat(substr(string({x}), 1, 10), 'T', substr(string({x}), 12, 8))"            # 'yyyy-MM-ddTHH:mm:ss'
+# The run register, one row per run: the mode normalized (rows of earlier versions say audit / demo); the run's label:
+# its start in the display zone to the minute, the zone, and the last 6 characters of its run ID (the whole ID where
+# those collide), so every label names exactly one run; an unfinished run says so. Finished runs ranked.
 RUNS = f"""WITH reg AS (
   SELECT *, {REG_TZ} AS run_tz FROM suite_runs
 ), zone AS (
-  SELECT coalesce((SELECT run_tz FROM reg WHERE run_tz IS NOT NULL ORDER BY started_at DESC LIMIT 1), 'UTC') AS tz
+  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz
 ), runs0 AS (
   SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,
          r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,
          CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,
          z.tz AS display_tz,
-         {LOCAL.format(col="r.started_at")} AS started_local,
-         {LOCAL.format(col="r.finished_at")} AS finished_local,
+         {LOCAL.format(tz="z.tz", col="r.started_at")} AS started_local,
+         {LOCAL.format(tz="z.tz", col="r.finished_at")} AS finished_local,
          (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished
   FROM reg r CROSS JOIN zone z
 ), runs1 AS (
-  SELECT *, count(*) OVER (PARTITION BY run_mode, date_format(started_local, 'yyyy-MM-dd HH:mm')) AS same_minute
+  SELECT *, concat({MINUTE.format(x="started_local")}, ' ', display_tz) AS start_label,
+         count(*) OVER (PARTITION BY {MINUTE.format(x="started_local")}, substr(run_id, -6)) AS same_tag
   FROM runs0
 ), runs AS (
-  SELECT *, concat(date_format(started_local, CASE WHEN same_minute > 1 THEN 'yyyy-MM-dd HH:mm:ss'
-                                                   ELSE 'yyyy-MM-dd HH:mm' END), ' ', display_tz,
+  SELECT *, concat(start_label, ' · ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,
                    CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,
-         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished ORDER BY started_at DESC) END
-           AS finished_rank
+         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished
+                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank
   FROM runs1
 )"""
 # The selected mode and run (parameters :mode, :run and, for the runner, :run_id) and the previous run of that mode.
+# Each priority matches at most one run: :run_id is the register's key, :run is resolved to a run ID only when exactly
+# one run of the mode has that label (labels are unique by construction), else the latest finished run of the mode.
 PICK = """, pick AS (
   SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'
                                           ELSE 'AUDIT' END) AS sel_mode
   FROM runs
+), chosen AS (
+  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p
+  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode
 ), cand AS (
   SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0
-                   WHEN :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode THEN 1
+                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1
                    WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri
-  FROM runs r CROSS JOIN pick p
+  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c
 ), sel AS (
   SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1
 ), prev AS (
-  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished AND r.started_at < s.started_at
-  ORDER BY r.started_at DESC LIMIT 1
+  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished
+    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))
+  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1
 )"""
+# A run's status as shown: an unfinished run's results are partial (tests not run yet show as MISSING).
+SHOWN_STATUS = ("CASE WHEN {r}.finished THEN coalesce({r}.status, 'FINISHED') "
+                "ELSE concat(coalesce({r}.status, 'RUNNING'), ' (unfinished: partial results)') END")
+UNFINISHED_NOTE = "not recorded yet: this run is unfinished (partial results)"
 
 
 def results_for(run_cte: str, alias: str) -> str:
     """Per test and persona for the run in CTE `run_cte`: its latest result, or MISSING / PENDING where the
-    catalogue expects one for the run's mode and there is none."""
+    catalogue expects one for the run's mode and there is none (for an unfinished run: not recorded yet)."""
     return f"""{alias}_expected AS (
-  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source
+  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished
   FROM test_catalogue c CROSS JOIN {run_cte} s
   WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)
 ), {alias}_got AS (
@@ -103,6 +125,7 @@ def results_for(run_cte: str, alias: str) -> str:
          coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,
          coalesce(g.observed, CASE WHEN e.source = 'evidence'
                                    THEN 'evidence job not run for this run yet (lab_evidence, next day)'
+                                   WHEN NOT e.run_finished THEN '{UNFINISHED_NOTE}'
                                    ELSE 'no result in this run (job not run, or it failed before recording)' END)
            AS observed,
          g.doc_url, g.ts
@@ -152,10 +175,11 @@ SELECT test_id, layer, {LAYER} AS layer_name, {FEATURE} AS feature, title, perso
 FROM res""",
     # the selected run, one row (shown on the Results and Compare pages)
     "selection": RUNS + PICK + """
-SELECT s.run_mode AS mode, s.run_label AS run, s.run_by, coalesce(s.status, 'FINISHED') AS status,
+SELECT s.run_mode AS mode, s.run_label AS run, s.run_by, """ + SHOWN_STATUS.format(r="s") + """ AS status,
        (SELECT run_label FROM prev) AS previous_run, s.run_id, s.started_local AS run_start, s.display_tz AS time_zone,
-       concat(date_format(from_utc_timestamp(to_utc_timestamp(current_timestamp(), current_timezone()), s.display_tz),
-                          'yyyy-MM-dd HH:mm'), ' ', s.display_tz) AS data_as_of
+       s.finished AS run_finished,
+       concat(""" + MINUTE.format(x=LOCAL.format(tz="s.display_tz", col="current_timestamp()")) + """,
+              ' ', s.display_tz) AS data_as_of
 FROM sel s""",
     # options of the MODE filter
     "mode_options": RUNS + """
@@ -164,23 +188,25 @@ SELECT DISTINCT run_mode FROM runs ORDER BY run_mode""",
     # from MODE). No finished condition, no limit.
     "run_options": RUNS + PICK + """
 SELECT r.run_label, r.started_at FROM runs r CROSS JOIN pick p
-WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC""",
+WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC""",
     # Run history: every run of the selected mode with its counts and duration
     "run_history": RUNS + PICK + RUN_COUNTS + """
-SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from, coalesce(r.status, 'FINISHED') AS status,
+SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from,
+       """ + SHOWN_STATUS.format(r="r") + """ AS status,
        r.started_at, r.started_local AS run_started, r.finished_local AS run_finished,
-       date_format(r.started_local, "yyyy-MM-dd'T'HH:mm:ss") AS started_iso, r.display_tz AS time_zone,
+       """ + ISO.format(x="r.started_local") + """ AS started_iso, r.display_tz AS time_zone,
        round((unix_timestamp(r.finished_at) - unix_timestamp(r.started_at)) / 60.0, 1) AS duration_min,
 """ + ",\n".join(f"       coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = '{st}'), 0) "
                  f"AS {st.lower()}" for st, _ in STATUS_COLORS) + """,
        r.warehouse, r.git_commit, r.bundle_seq, r.run_id
 FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode
-ORDER BY r.started_at DESC""",
+ORDER BY r.started_at DESC, r.run_id DESC""",
     # Compare: the selected run vs the previous run of the same mode, the tests whose status changed
     "compare": RUNS + PICK + ", " + results_for("sel", "cur") + ", " + results_for("prev", "old") + """
 SELECT coalesce(c.test_id, o.test_id) AS test_id, coalesce(c.persona, o.persona) AS persona,
        coalesce(c.title, o.title) AS title, o.status AS previous_status, c.status AS current_status,
-       CASE WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'
+       CASE WHEN NOT (SELECT finished FROM sel) AND c.status = 'MISSING' THEN 'not recorded yet (run unfinished)'
+            WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'
             WHEN c.status = 'PASS' THEN 'now PASS' WHEN o.status = 'PASS' THEN 'no longer PASS' ELSE 'changed' END
          AS change, c.observed
 FROM cur c FULL OUTER JOIN old o ON c.test_id = o.test_id AND c.persona = o.persona

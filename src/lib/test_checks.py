@@ -1199,6 +1199,7 @@ if __name__ == "__main__":
     from test_genie_attach import *  # noqa: F401,F403,E402 - save-time MCP attach evidence
     from test_guards import *  # noqa: F401,F403,E402 - every destructive/modifying call site and its ownership proof
     from test_run_modes import *  # noqa: F401,F403,E402 - run modes, the run register, RUN_AUDIT, the dashboard
+    from test_dashboard_sql import *  # noqa: F401,F403,E402 - the dashboard's SQL on SQLite: RUN, selection, history
     from test_inventory import *  # noqa: F401,F403,E402 - configuration inventory: records, read-only, account items
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed, skipped = 0, 0
