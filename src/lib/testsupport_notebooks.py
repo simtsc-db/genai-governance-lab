@@ -36,7 +36,7 @@ def _job(jid, target, catalog="cat", prefix="pfx", wh="wh1", mode=None, user=USE
         tasks=[NS(task_key="settings", notebook_task=NS(
             notebook_path=f"{root}/files/src/notebooks/20_audit_settings",
             base_parameters={"catalog": catalog, "schema": f"{prefix}_genai_{target}", "mode": mode or target}))],
-        parameters=[NS(name="warehouse_id", default=wh)]))
+        parameters=[NS(name="warehouse_id", default=wh), NS(name="display_timezone", default="Asia/Singapore")]))
 
 
 class World:

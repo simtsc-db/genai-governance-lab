@@ -49,7 +49,8 @@ RESULTS_DDL = "CREATE TABLE IF NOT EXISTS {table} (" + RESULTS_TABLE_COLS + ")"
 # Additive only: an existing table gets the missing columns (sealed table ID checked first), never fewer or renamed.
 SUITE_RUNS_COLS = ("run_id STRING, mode STRING, started_at TIMESTAMP, finished_at TIMESTAMP, status STRING, "
                    "run_by STRING, started_from STRING, bundle_seq BIGINT, git_commit STRING, warehouse STRING, "
-                   "n_pass INT, n_fail INT, n_skip INT, n_manual INT, n_info INT, n_pending INT, n_missing INT")
+                   "n_pass INT, n_fail INT, n_skip INT, n_manual INT, n_info INT, n_pending INT, n_missing INT, "
+                   "display_timezone STRING")
 RUN_MODES = {"LAB": "demo", "AUDIT": "audit"}       # run mode -> the controls.yml suite it runs
 CATALOGUE_COLS = "test_id STRING, persona STRING, layer INT, title STRING, expected STRING, modes STRING, source STRING"
 SETUP_STATUS_COLS = "key STRING, value STRING"

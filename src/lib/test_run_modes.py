@@ -1,7 +1,8 @@
 """Tests for run modes and the run register: a lab install runs LAB (personas, sandbox, every test) and AUDIT (only
 the read-only workspace checks) into the same tables; one row per run in suite_runs; the RUN_AUDIT notebook; the
-results dashboard (two global filters MODE and RUN, RUN labelled by its UTC start time, defaults = the latest finished
-run of the selected mode). Run through: python3 src/lib/test_checks.py (no Databricks needed)."""
+results dashboard (two global filters MODE and RUN, RUN labelled by its start time in the display time zone,
+defaults = the latest finished run of the selected mode). Run through: python3 src/lib/test_checks.py (no Databricks
+needed)."""
 import json
 import os
 import re
@@ -232,16 +233,21 @@ def _sql(name):
 
 def test_rm_dashboard_run_label_defaults_and_cascade():
     runs = _sql("results")
-    # RUN is shown only as its UTC start time (seconds only when two runs of a mode start in the same minute)
-    assert "to_utc_timestamp(started_at, current_timezone())" in runs
-    assert "'yyyy-MM-dd HH:mm'" in runs and "'yyyy-MM-dd HH:mm:ss'" in runs and "' UTC') AS run_label" in runs
+    # RUN is shown only as its start time in the display time zone (seconds only when two runs of a mode start in the
+    # same minute; an unfinished run says so): the latest run's recorded zone, else UTC. Never a hard-coded ' UTC'.
+    assert "from_utc_timestamp(to_utc_timestamp(r.started_at, current_timezone()), z.tz) AS started_local" in runs
+    assert "get_json_object(to_json(struct(*)), '$.display_timezone')" in runs and "'UTC') AS tz" in runs
+    assert "'yyyy-MM-dd HH:mm'" in runs and "'yyyy-MM-dd HH:mm:ss'" in runs and "' UTC'" not in runs
+    assert "CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label" in runs
     # defaults: empty MODE = LAB if the install has LAB runs, else AUDIT; empty RUN = latest finished run of it
     assert "coalesce(nullif(:mode, '')" in runs and "THEN 'LAB'" in runs
     assert "WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2" in runs
-    assert "(status IS NULL OR (finished_at IS NOT NULL AND status <> 'RUNNING')) AS finished" in runs
-    # RUN options: finished runs of the selected mode only (they cascade from MODE), newest first
+    assert "(r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished" in runs
+    # RUN options: every run of the selected mode (they cascade from MODE), newest first, no limit
     opts = _sql("run_options")
-    assert "WHERE r.run_mode = p.sel_mode AND r.finished ORDER BY r.started_at DESC" in opts
+    assert opts.rstrip().endswith("WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC") and "LIMIT" not in \
+        opts.split("\nSELECT r.run_label", 1)[1]
+    assert "r.run_label = :run AND r.run_mode = p.sel_mode THEN 1" in runs      # any run of the mode is selectable
     # modes of earlier versions (audit / demo) are read as AUDIT / LAB
     assert "WHEN 'DEMO' THEN 'LAB'" in runs
     # Overview: latest per mode, not filtered; Compare: against the previous run of the same mode
@@ -262,6 +268,13 @@ def test_rm_dashboard_is_generated_and_fields_bind():
         for l in p["layout"]:
             w = l["widget"]
             spec = w.get("spec") or {}
+            if spec.get("widgetType") == "custom-vega-viz":         # Run history: Vega-Lite over run_history
+                names = [f["name"] for q in w["queries"] for f in q["query"]["fields"]]
+                assert [f["fieldName"] for f in spec["encodings"]["fields"]] == names
+                assert spec["data"]["queryName"] == w["queries"][0]["name"] and spec["version"] == 1
+                vl = json.loads(spec["jsonSpec"]["spec"])
+                assert vl["data"] == {"name": "databricks_query"}
+                assert set(vl["transform"][0]["fold"]) | {vl["encoding"]["x"]["field"]} <= set(names)
             if spec.get("widgetType") in ("table", "bar", "line"):
                 names = {f["name"] for q in w["queries"] for f in q["query"]["fields"]}
                 enc = spec["encodings"]
@@ -430,3 +443,56 @@ def test_rm_manual_review_still_present_or_unreadable_stays_blocked():
     assert r.live_presence("tables", full) == "unknown" and r.recheck_manual_review(cp) is False
     assert ["tables", "inference_table", full] in cp["left_for_manual_review"] and "manual_review_resolved" not in cp
     assert r.live_presence("vector_indexes", "x") == "unknown"                 # a kind it can't read: kept
+
+
+def test_rm_run_history_chart_is_time_by_status():
+    """Run history: x = the run's start (temporal, display zone), y = tests per status, one series per status with
+    its fixed color and marker shape, a legend, a tooltip; MODE filters it (run_history is a parameterized dataset)."""
+    hist = next(p for p in DASH["pages"] if p["name"] == "history")
+    w = next(l["widget"] for l in hist["layout"] if l["widget"]["name"] == "hist_trend")
+    assert w["queries"][0]["query"]["datasetName"] == "run_history" and "run_history" in S_PARAM()
+    vl = json.loads(w["spec"]["jsonSpec"]["spec"])
+    assert vl["encoding"]["x"] == {"field": "started_iso", "type": "temporal", "title": "Run start (display time zone)",
+                                   "axis": {"format": "%Y-%m-%d %H:%M", "labelAngle": 0, "labelOverlap": True}}
+    color = vl["encoding"]["color"]
+    assert color["scale"]["domain"] == ["PASS", "FAIL", "SKIP", "MANUAL", "INFO", "PENDING", "MISSING"]
+    assert dict(zip(color["scale"]["domain"], color["scale"]["range"]))["FAIL"] == "#E34948"
+    assert dict(zip(color["scale"]["domain"], color["scale"]["range"]))["PASS"] == "#008300"
+    assert color["legend"] and [l["mark"]["type"] for l in vl["layer"]] == ["line", "point"]
+    point = vl["layer"][1]
+    assert point["mark"]["size"] >= 64 and point["encoding"]["shape"]["scale"]["domain"] == color["scale"]["domain"]
+    assert {t["field"] for t in point["encoding"]["tooltip"]} == {"run", "status", "tests"}
+    sql = _sql("run_history")
+    assert "date_format(r.started_local, \"yyyy-MM-dd'T'HH:mm:ss\") AS started_iso" in sql
+    assert "FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode" in sql
+
+
+def test_rm_display_timezone_from_the_deployment_into_the_register():
+    """display_timezone: a bundle variable, deployed as the audit job's parameter; the runner reads it from the
+    deployed job and records it (validated) in each run's register row; stored times stay UTC."""
+    import yaml
+    from testsupport_notebooks import World
+    bundle = yaml.safe_load(open(os.path.join(REPO, "databricks.yml")))
+    assert bundle["variables"]["display_timezone"]["default"] == "Asia/Singapore"
+    job = yaml.safe_load(open(os.path.join(REPO, "resources", "lab_audit.job.yml")))["resources"]["jobs"]["lab_audit"]
+    assert {"name": "display_timezone", "default": "${var.display_timezone}"} in job["parameters"]
+    assert "display_timezone STRING" in SUITE_RUNS_COLS
+    w = World()
+    root = w.deploy("audit")
+    cfg = R.parse_config({"action": "preflight", "target": "audit", "catalog": "cat", "prefix": "pfx"})
+    assert R.find_deployment(w.client(), cfg, w.read_text, root).display_timezone == "Asia/Singapore"
+    assert [R.display_zone(v) for v in ("Asia/Singapore", "utc", "Etc/UTC", " Europe/Berlin ", "", None,
+                                        "Mars/Olympus", "SGT", "+08:00", "Asia/Singapore'; DROP")] == \
+        ["Asia/Singapore", "UTC", "UTC", "Europe/Berlin", None, None, None, None, None, None]
+    r, tables, _ = _audit_run_on_lab_install()
+    r._dep.display_timezone = "Asia/Singapore"
+    r.run()
+    (row,) = tables.rows("cat.lab_s.suite_runs")
+    assert row["display_timezone"] == "Asia/Singapore"
+    logs = []
+    r2, tables2, _ = _audit_run_on_lab_install()
+    r2._dep.display_timezone, r2.log = "Mars/Olympus", logs.append
+    r2.run()
+    (row2,) = tables2.rows("cat.lab_s.suite_runs")
+    assert "display_timezone" not in row2 or row2["display_timezone"] is None
+    assert any("display_timezone 'Mars/Olympus'" in str(m) for m in logs)

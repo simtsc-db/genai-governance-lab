@@ -341,6 +341,7 @@ class Deployment:
     source_root: str | None = None                      # folder holding src/ (Git folder or bundle files)
     audit_mode: str | None = None                       # mode the deployed lab_audit job was given
     warehouse_id: str | None = None                     # the deployed lab_audit job's warehouse_id (bundle variable)
+    display_timezone: str | None = None                 # the deployed lab_audit job's display_timezone (bundle var)
 
     @property
     def mode(self) -> str:
@@ -349,7 +350,7 @@ class Deployment:
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in ("root", "state_dir", "target", "jobs", "dashboards", "model_services",
                                                "schemas", "sql_warehouses", "source_root", "audit_mode",
-                                               "warehouse_id")}
+                                               "warehouse_id", "display_timezone")}
 
 
 def parse_bundle_state(resources: dict | None = None, tfstate: dict | None = None) -> dict:
@@ -484,11 +485,12 @@ def find_deployment(w, cfg: Config, read_text, root: str) -> Deployment:
         settings_task = next((t for t in tasks if t.task_key == "settings"), tasks[0] if tasks else None)
         nb = settings_task.notebook_task if settings_task else None
         wh = next((str(p.default or "") for p in (full.settings.parameters or []) if p.name == "warehouse_id"), "")
+        tz = next((str(p.default or "") for p in (full.settings.parameters or []) if p.name == "display_timezone"), "")
         matches.append(Deployment(root=posixpath.dirname(state_dir), state_dir=state_dir, target=target,
                                   source_root=source_root_of(nb.notebook_path if nb else None),
                                   audit_mode=suite_mode_of(deployed_task_mode(nb.base_parameters if nb else None,
                                                                               full.settings.parameters)),
-                                  warehouse_id=wh, **st))
+                                  warehouse_id=wh, display_timezone=tz or None, **st))
     foreign = [m for m in matches if not same_root(m.root, root)]
     matches = [m for m in matches if same_root(m.root, root)]
     if foreign:
@@ -1155,6 +1157,22 @@ def results_query(dashboard_json: dict) -> str:
 def result_args(mode: str, run_id: str | None = None) -> dict:
     """The results dataset's parameters for one run: run_id, else the latest finished run of `mode`."""
     return {"mode": mode, "run": "", "run_id": run_id or ""}
+
+
+def display_zone(value) -> str | None:
+    """The bundle variable display_timezone as the run register records it: an IANA time zone ID ('Asia/Singapore')
+    or UTC, else None (the dashboard then shows UTC). Only the dashboard's labels use it; stored times stay UTC."""
+    v = str(value or "").strip()
+    if v.upper() in ("UTC", "ETC/UTC"):
+        return "UTC"
+    if not re.fullmatch(r"[A-Za-z]+(?:/[A-Za-z0-9_+-]+)+", v):
+        return None
+    try:
+        import zoneinfo
+        zoneinfo.ZoneInfo(v)
+    except Exception:  # noqa: BLE001 - unknown zone (or no zone database): not recorded
+        return None
+    return v
 
 
 REGISTER_COUNTS = {"n_pass": "PASS", "n_fail": "FAIL", "n_skip": "SKIP", "n_manual": "MANUAL", "n_info": "INFO",
@@ -3755,7 +3773,10 @@ class Runner:
             wname = wid
         row = {"mode": self.cfg.run_label, "status": "RUNNING", "run_by": self.me.user_name,
                "started_from": self.started_from, "bundle_seq": inv.get("seq"), "git_commit": self.git_commit(),
-               "warehouse": wname}
+               "warehouse": wname, "display_timezone": display_zone(dep.display_timezone)}
+        if dep.display_timezone and not row["display_timezone"]:
+            self.log(f"run register: display_timezone {dep.display_timezone!r} is not a time zone ID such as "
+                     "Asia/Singapore or UTC; the dashboard shows UTC")
         row = {k: v for k, v in row.items() if v is not None}    # unknown stays NULL (no untyped NULL parameter)
         if self.tables.rows(full, {"run_id": suite}):
             self.guarded_results_update(dep, full, {"run_id": suite}, row)
@@ -4356,7 +4377,8 @@ class Runner:
                                                             f"suite {sched.get('suite')}" if sched else ""))
         s["dashboard"] = self.dashboard_url(dep)
         if s["dashboard"]:
-            self.log(f"dashboard: {s['dashboard']}")
+            self.log(f"dashboard: {s['dashboard']} (Refresh it if this run isn't listed yet: Lakeview caches results "
+                     "for up to 24 hours)")
         return s
 
     # ---- export ------------------------------------------------------------------------------
