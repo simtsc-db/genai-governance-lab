@@ -485,3 +485,267 @@ def test_si_persona_probe_guards_the_warehouse_lookup():
     assert "w.warehouses.get(WH)" not in src[:i]                                     # no unguarded lookup before it
     t2 = src[src.index("    if WH_ERR:"):]
     assert 'rec.record("T-02", "SKIP"' in t2 and "CAN_USE" in t2
+
+
+# ---------------------------------------------------------------------------------------------- redeploy resets
+# A bundle redeploy rewrites the warehouse ACL from the bundle's own permissions (owner only) and drops the persona
+# groups' CAN_USE entries the runner added with receipts. The next run restores them under those receipts.
+def _redeploy_runner():
+    _needs_sdk()
+    r, w, tables, fs, _ = make(action="run")
+    st = r.store(create_generation=True)
+    st.open(create=True)
+    owner = NS(user_name="owner", group_name=None, service_principal_name=None,
+               all_permissions=[NS(permission_level=NS(value="IS_OWNER"), inherited=False)])
+    acl = {"warehouses": [owner], "directories": []}
+    updates = []
+
+    def update(otype, oid, access_control_list=None):
+        for req in access_control_list:
+            updates.append((otype, req.group_name or req.service_principal_name))
+            acl[otype].append(NS(group_name=req.group_name, user_name=None,
+                                 service_principal_name=req.service_principal_name,
+                                 all_permissions=[NS(permission_level=req.permission_level, inherited=False)]))
+
+    def set_(otype, oid, access_control_list=None):
+        acl[otype] = [NS(group_name=q_.group_name, user_name=q_.user_name,
+                         service_principal_name=q_.service_principal_name,
+                         all_permissions=[NS(permission_level=q_.permission_level, inherited=False)])
+                      for q_ in access_control_list]
+    w.permissions = NS(get=lambda otype, oid: NS(access_control_list=list(acl[otype])), update=update, set=set_)
+    live = {"g1": "labtest_clinicians", "g2": "labtest_pii_readers", "g3": "labtest_outsiders"}
+
+    def get_group(gid):
+        if gid not in live:
+            raise NotFound(f"group {gid}")
+        return NS(id=gid, display_name=live[gid])
+    w.groups = NS(list=lambda filter=None: [NS(id=i, display_name=n) for i, n in live.items()
+                                            if f'"{n}"' in (filter or "")], get=get_group)
+    logs = []
+    r.log = lambda m, *a, **k: logs.append(str(m))
+    groups = {"clinicians": "labtest_clinicians", "pii_readers": "labtest_pii_readers",
+              "all_facilities": "labtest_all_facilities", "outsiders": "labtest_outsiders"}
+    return r, w, st, acl, groups, logs, updates, owner
+
+
+def _wh_groups(acl):
+    return {a.group_name: sorted(_v(p.permission_level) for p in a.all_permissions)
+            for a in acl["warehouses"] if a.group_name}
+
+
+def _v(x):
+    return getattr(x, "value", x)
+
+
+def _acl_receipts(st):
+    return sorted((x["role"], x["scim_id"], x["state"]) for x in st.receipts() if x["kind"] == "acl")
+
+
+def test_si_redeploy_reset_restores_every_group_without_a_second_receipt():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    assert r.grant_warehouse_use(groups, st) == ["labtest_clinicians", "labtest_pii_readers", "labtest_outsiders"]
+    first = _acl_receipts(st)
+    assert len(first) == 3
+    acl["warehouses"] = [owner]                                  # the redeploy: the bundle's permissions only
+    updates.clear()
+    assert r.grant_warehouse_use(groups, st) == []               # nothing NEW: no STOP, no add_receipt
+    assert _acl_receipts(st) == first                            # the same three receipts, none added
+    assert _wh_groups(acl) == {g: ["CAN_USE"] for g in ("labtest_clinicians", "labtest_pii_readers",
+                                                         "labtest_outsiders")}
+    assert len(updates) == 3
+    assert sum("restored after redeploy" in m for m in logs) == 3
+    assert r.grant_warehouse_use(groups, st) == [] and _acl_receipts(st) == first    # then idempotent
+    # uninstall after the restore removes exactly the receipted entries, the owner stays
+    for rec in [x for x in st.receipts() if x["kind"] == "acl"]:
+        assert r._receipt_decision(rec)[0] == "remove"
+        ok, why = r._remove_acl_entry(rec)
+        assert ok, why
+    assert _wh_groups(acl) == {} and acl["warehouses"] == [owner]
+
+
+def test_si_partially_restored_state_restores_the_rest():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r.grant_warehouse_use(groups, st)
+    first = _acl_receipts(st)
+    acl["warehouses"] = [a for a in acl["warehouses"] if a.group_name in (None, "labtest_clinicians")]
+    updates.clear()
+    assert r.grant_warehouse_use(groups, st) == []
+    assert sorted(g for _, g in updates) == ["labtest_outsiders", "labtest_pii_readers"]   # clinicians untouched
+    assert _acl_receipts(st) == first and len(_wh_groups(acl)) == 3
+
+
+def test_si_receipted_entry_at_another_level_stops_and_is_not_changed():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r.grant_warehouse_use(groups, st)
+    for a in acl["warehouses"]:
+        if a.group_name == "labtest_clinicians":
+            a.all_permissions = [NS(permission_level=NS(value="CAN_MANAGE"), inherited=False)]
+    before = _wh_groups(acl)
+    updates.clear()
+    msg = raises(lambda: r.grant_warehouse_use(groups, st))
+    assert "not the lab's to change" in msg and "labtest_clinicians" in msg
+    assert not updates and _wh_groups(acl) == before and len(_acl_receipts(st)) == 3
+
+
+def test_si_no_receipt_absent_grants_with_receipt_and_unreceipted_entry_is_never_adopted():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    acl["warehouses"].append(NS(group_name="labtest_outsiders", user_name=None, service_principal_name=None,
+                                all_permissions=[NS(permission_level=NS(value="CAN_MANAGE"), inherited=False)]))
+    assert r.grant_warehouse_use(groups, st) == ["labtest_clinicians", "labtest_pii_readers"]
+    assert {x[0] for x in _acl_receipts(st)} == {"warehouses|w1|clinicians", "warehouses|w1|pii_readers"}
+    assert _wh_groups(acl)["labtest_outsiders"] == ["CAN_MANAGE"]                    # kept as it is, not recorded
+    assert not any("restored" in m for m in logs)
+
+
+def test_si_receipt_of_another_group_id_is_not_used_to_restore():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r.grant_warehouse_use(groups, st)
+    acl["warehouses"] = [owner]
+    logs.clear()
+    # the clinicians group was deleted and recreated under its name (new ID g7): the g1 receipt doesn't match it
+    live_ids = {"g7": "labtest_clinicians", "g2": "labtest_pii_readers", "g3": "labtest_outsiders"}
+    w.groups = NS(list=lambda filter=None: [NS(id=i, display_name=n) for i, n in live_ids.items()
+                                            if f'"{n}"' in (filter or "")], get=lambda gid: NS(id=gid))
+    assert r.grant_warehouse_use(groups, st) == ["labtest_clinicians"]             # a new grant, with its own receipt
+    recs = _acl_receipts(st)
+    assert ("warehouses|w1|clinicians", "g1", "active") in recs and ("warehouses|w1|clinicians", "g7", "active") in recs
+    assert len(recs) == 4
+    assert sum("restored after redeploy" in m for m in logs) == 2                    # pii_readers and outsiders only
+    assert not any("restored" in m and "labtest_clinicians" in m for m in logs)
+
+
+def test_si_grant_action_decisions():
+    rec = {"kind": "acl", "state": "active", "role": "warehouses|w1|clinicians", "scim_id": "g1",
+           "proof": json.dumps({"confirmed_absent_before": True, "before": [], "after": ["CAN_USE"], "level": "CAN_USE"})}
+    assert R.receipted_acl([rec], "warehouses|w1|clinicians", "g1") is rec
+    for state in ("deleted", "unresolved", "pending_account_admin"):        # any state: add_receipt's own key
+        x = {**rec, "state": state}
+        assert R.receipted_acl([x], "warehouses|w1|clinicians", "g1") is x
+    for role, gid in (("warehouses|w2|clinicians", "g1"), ("warehouses|w1|clinicians", "g9")):
+        assert R.receipted_acl([rec], role, gid) is None
+    assert R.receipted_acl([{**rec, "kind": "group"}], rec["role"], "g1") is None
+    assert R.acl_grant_action(None, [], "CAN_USE")[0] == "grant"
+    assert R.acl_grant_action(None, ["CAN_MANAGE"], "CAN_USE")[0] == "keep"
+    assert R.acl_grant_action(rec, [], "CAN_USE")[0] == "restore"
+    assert R.acl_grant_action(rec, ["CAN_USE"], "CAN_USE")[0] == "present"
+    assert R.acl_grant_action(rec, ["CAN_MANAGE"], "CAN_USE")[0] == "stop"
+    assert R.acl_grant_action(rec, ["CAN_USE", "CAN_MANAGE"], "CAN_USE")[0] == "stop"
+    for state in ("deleted", "unresolved", "pending_account_admin", ""):
+        for live in ([], ["CAN_USE"], ["CAN_MANAGE"]):
+            act, why = R.acl_grant_action({**rec, "state": state}, live, "CAN_USE")
+            assert act == "stop" and "not active" in why, (state, live)
+    assert R.acl_grant_action(rec, [], "CAN_READ")[0] == "stop"                     # another recorded level
+    assert R.acl_grant_action({**rec, "proof": "{}"}, [], "CAN_USE")[0] == "stop"   # no valid proof
+
+
+def test_si_non_active_receipt_stops_before_any_permission_is_written():
+    """Review finding: a non-active receipt read as 'no receipt' chose 'grant', wrote CAN_USE, then add_receipt refused
+    the second receipt: a granted entry whose receipt stays deleted, which uninstall skips."""
+    for state in ("deleted", "unresolved", "pending_account_admin"):
+        r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+        r.grant_warehouse_use(groups, st)
+        rec = next(x for x in st.receipts() if x["role"] == "warehouses|w1|pii_readers")
+        st.set_receipt_state(rec, state, "an earlier uninstall")
+        acl["warehouses"] = [owner]                                  # the redeploy (or the uninstall) removed them
+        updates.clear()
+        msg = raises(lambda: r.grant_warehouse_use(groups, st))
+        assert "labtest_pii_readers" in msg and f"receipt is {state}" in msg and "not active" in msg, msg
+        assert "already exists" not in msg                           # stopped by the decision, not by add_receipt
+        assert ("warehouses", "labtest_pii_readers") not in updates  # never written for the non-active receipt
+        assert "labtest_pii_readers" not in _wh_groups(acl)
+        assert updates == [("warehouses", "labtest_clinicians")]     # only the active one before it was restored
+        assert len(_acl_receipts(st)) == 3 and ("warehouses|w1|pii_readers", "g2", state) in _acl_receipts(st)
+        # the entry is present again (granted by hand) while the receipt is not active: still a stop, nothing written
+        acl["warehouses"].append(NS(group_name="labtest_pii_readers", user_name=None, service_principal_name=None,
+                                    all_permissions=[NS(permission_level=NS(value="CAN_USE"), inherited=False)]))
+        updates.clear()
+        assert "not active" in raises(lambda: r.grant_warehouse_use(groups, st)) and not updates
+    # the notebook folder's CAN_READ: the same
+    for state in ("deleted", "unresolved", "pending_account_admin"):
+        r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+        r._source_object = lambda: ("/Workspace/lab/files", "directories", "d1")
+        apps = {"clinician": "app-1", "outsider": "app-3"}
+        r.grant_source_read(apps, st)
+        st.set_receipt_state(next(x for x in st.receipts() if x["role"] == "directories|d1|clinician"), state, "x")
+        acl["directories"] = []
+        updates.clear()
+        msg = raises(lambda: r.grant_source_read(apps, st))
+        assert "clinician" in msg and "not active" in msg and not updates and acl["directories"] == []
+        assert len(_acl_receipts(st)) == 2
+
+
+def test_si_preflight_reports_a_non_active_receipt_as_stop():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r._source_object = lambda: ("/Workspace/lab/files", "directories", "d1")
+    r.grant_warehouse_use(groups, st)
+    st.set_receipt_state(next(x for x in st.receipts() if x["role"] == "warehouses|w1|outsiders"), "deleted", "x")
+    acl["warehouses"] = [owner]
+    plan = r.receipted_acl_plan(r.deployment())
+    assert sorted(s for s, _ in plan) == sorted([R.ST_RUN, R.ST_RUN, R.ST_STOP])
+    stop = next(d for s, d in plan if s == R.ST_STOP)
+    assert "labtest_outsiders" in stop and "receipt is deleted" in stop
+    assert acl["warehouses"] == [owner]                                              # read only
+
+
+def test_si_source_read_restored_after_redeploy_under_its_receipt():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r._source_object = lambda: ("/Workspace/lab/files", "directories", "d1")
+    apps = {"clinician": "app-1", "outsider": "app-3"}
+    assert r.grant_source_read(apps, st) == ["clinician", "outsider"]
+    first = _acl_receipts(st)
+    acl["directories"] = []
+    assert r.grant_source_read(apps, st) == []
+    assert _acl_receipts(st) == first
+    assert sorted(a.service_principal_name for a in acl["directories"]) == ["app-1", "app-3"]
+    assert sum("restored after redeploy" in m for m in logs) == 2
+    acl["directories"][0].all_permissions = [NS(permission_level=NS(value="CAN_MANAGE"), inherited=False)]
+    assert "not the lab's to change" in raises(lambda: r.grant_source_read(apps, st))
+
+
+def test_si_preflight_reports_the_restore_of_receipted_entries():
+    r, w, st, acl, groups, logs, updates, owner = _redeploy_runner()
+    r._source_object = lambda: ("/Workspace/lab/files", "directories", "d1")
+    r.grant_warehouse_use(groups, st)
+    assert r.receipted_acl_plan(r.deployment()) == []                               # nothing removed
+    acl["warehouses"] = [a for a in acl["warehouses"] if a.group_name != "labtest_pii_readers"]
+    for a in acl["warehouses"]:
+        if a.group_name == "labtest_outsiders":
+            a.all_permissions = [NS(permission_level=NS(value="CAN_MANAGE"), inherited=False)]
+    before = _wh_groups(acl)
+    plan = r.receipted_acl_plan(r.deployment())
+    assert sorted(s for s, _ in plan) == sorted([R.ST_RUN, R.ST_STOP])
+    run = next(d for s, d in plan if s == R.ST_RUN)
+    assert "will restore CAN_USE removed by a redeploy" in run and "labtest_pii_readers" in run
+    assert "not the lab's to change" in next(d for s, d in plan if s == R.ST_STOP)
+    assert _wh_groups(acl) == before and len(_acl_receipts(st)) == 3                # read only
+    # the preflight table carries the rows
+    r2, w2, *_ = _preflight_runner("lab")
+    w2.api_client = NS(do=lambda m, p, query=None, body=None: {"Resources": []})
+    w2.permissions = NS(get=lambda otype, oid: NS(access_control_list=[]))
+    r2.receipted_acl_plan = lambda dep: [(R.ST_RUN, "will restore CAN_USE removed by a redeploy on warehouse w9 "
+                                                    "for labtest_clinicians (existing receipt kept)")]
+    rows = [(s, i, d) for s, i, d in r2.preflight()["rows"] if i == "redeployed access"]
+    assert rows and rows[0][0] == R.ST_RUN and "will restore CAN_USE removed by a redeploy" in rows[0][2]
+
+
+def test_si_git_commit_of_a_git_folder_directory_and_a_repo():
+    r, w, *_ = make(action="run")
+    r.source_dir = "/Workspace/Users/someone/genai-governance-lab"
+    seen = []
+    status = {}
+
+    def do(method, path, query=None, body=None):
+        seen.append((method, path, query))
+        return dict(status)
+    w.api_client = NS(do=do)
+    w.repos = NS(get=lambda rid: NS(head_commit_id=f"sha-{rid}"))
+    status.update(object_type="DIRECTORY", object_id=42, is_git_folder=True)
+    assert r.git_commit() == "sha-42"
+    assert seen[-1] == ("GET", "/api/2.0/workspace/get-status", {"path": "/Users/someone/genai-governance-lab"})
+    status.update(object_type="REPO", object_id=7, is_git_folder=None)
+    assert r.git_commit() == "sha-7"
+    status.clear(); status.update(object_type="DIRECTORY", object_id=9)               # a plain folder (bundle files)
+    assert r.git_commit() is None
+    status.update(is_git_folder=False)
+    assert r.git_commit() is None
+    assert all(m == "GET" for m, _, _ in seen)                                       # reads only

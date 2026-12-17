@@ -6,8 +6,12 @@ Exactly two global filters, both dataset parameters (their defaults can't be sta
   RUN   any run of the selected mode: its start in the display time zone and its run ID's tag ('2026-12-13 16:27
         Asia/Singapore · 2a0197'; the whole run ID where two tags collide; ' (unfinished)' while it runs), newest
         first; every label names exactly one run and selects exactly that run. Its options come from a dataset the
-        MODE parameter filters (they cascade). Empty (the default) = the latest finished run of the selected mode. A
-        label that isn't one run of the selected mode also falls back to that latest run.
+        MODE parameter filters (they cascade). Empty (the default) = the default run of the selected mode (DEFAULT_RANK).
+        A label that isn't one run of the selected mode also falls back to that default run.
+Default run (wherever no run is picked: RUN, the Compare page's defaults, the Overview): the latest SUCCESS run (or one
+of an older register without a status), else the latest finished run of any status (FAILED), else the latest run. A
+run that failed before recording anything must not hide the last good run. Every run stays listed and selectable; a
+shown FAILED run says so in its status ('FAILED: no results recorded' when it has no result rows).
 Times: stored in UTC (TIMESTAMP). The dashboard shows them in the display time zone: the display_timezone the runner
 recorded with the LATEST run (the bundle variable; UTC when it was unusable or missing, which the runner then logs),
 UTC when that run has none. Read schema-tolerantly (to_json(struct(*))), so a register without the column (before its
@@ -22,8 +26,8 @@ parameter `run_id` it selects one run by its ID.
 
 The Compare page compares any two runs, either mode, with its own two filters BASE RUN and COMPARE RUN (page-level,
 dataset parameters; labels: the mode and the RUN label, 'LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'). The global
-MODE filter sets their defaults (COMPARE RUN: the latest finished run of the mode; BASE RUN: the finished run of the
-compare run's mode before it); the global RUN filter doesn't apply there. Rules: CMP_PICK below.
+MODE filter sets their defaults (COMPARE RUN: the default run of the mode; BASE RUN: the default run among the
+finished runs of the compare run's mode before it); the global RUN filter doesn't apply there. Rules: CMP_PICK below.
 
 The Inventory page shows the configuration inventory of the selected run (src/lib/inventory.py): one summary row per
 check (test_results) and its records (test_results_detail), filterable by category on the page itself.
@@ -58,9 +62,12 @@ LOCAL = ("convert_timezone('UTC', {tz}, timestampadd(MICROSECOND, unix_micros({c
 # (a wall-clock time inside the session zone's DST gap comes out an hour later).
 MINUTE = "substr(string({x}), 1, 16)"                                                  # 'yyyy-MM-dd HH:mm'
 ISO = "concat(substr(string({x}), 1, 10), 'T', substr(string({x}), 12, 8))"            # 'yyyy-MM-ddTHH:mm:ss'
+# A run's preference as the default run: 0 SUCCESS (NULL: an older register's finished run), 1 finished with another
+# status (FAILED), 2 unfinished. default_rank 1 = the default run of its mode: the latest run of the lowest class.
+DEFAULT_CLASS = "CASE WHEN finished AND coalesce(status, 'SUCCESS') = 'SUCCESS' THEN 0 WHEN finished THEN 1 ELSE 2 END"
 # The run register, one row per run: the mode normalized (rows of earlier versions say audit / demo); the run's label:
 # its start in the display zone to the minute, the zone, and the last 6 characters of its run ID (the whole ID where
-# those collide), so every label names exactly one run; an unfinished run says so. Finished runs ranked.
+# those collide), so every label names exactly one run; an unfinished run says so; its result rows; its default rank.
 RUNS = f"""WITH reg AS (
   SELECT *, {REG_TZ} AS run_tz FROM suite_runs
 ), zone AS (
@@ -72,8 +79,10 @@ RUNS = f"""WITH reg AS (
          z.tz AS display_tz,
          {LOCAL.format(tz="z.tz", col="r.started_at")} AS started_local,
          {LOCAL.format(tz="z.tz", col="r.finished_at")} AS finished_local,
-         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished
+         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished,
+         coalesce(n.n, 0) AS n_results
   FROM reg r CROSS JOIN zone z
+  LEFT JOIN (SELECT run_id, count(*) AS n FROM test_results GROUP BY run_id) n ON n.run_id = r.run_id
 ), runs1 AS (
   SELECT *, concat({MINUTE.format(x="started_local")}, ' ', display_tz) AS start_label,
          count(*) OVER (PARTITION BY {MINUTE.format(x="started_local")}, substr(run_id, -6)) AS same_tag
@@ -81,13 +90,14 @@ RUNS = f"""WITH reg AS (
 ), runs AS (
   SELECT *, concat(start_label, ' · ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,
                    CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,
-         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished
-                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank
+         {DEFAULT_CLASS} AS default_class,
+         row_number() OVER (PARTITION BY run_mode ORDER BY {DEFAULT_CLASS}, started_at DESC, run_id DESC)
+           AS default_rank
   FROM runs1
 )"""
 # The selected mode and run (parameters :mode, :run and, for the runner, :run_id) and the previous run of that mode.
 # Each priority matches at most one run: :run_id is the register's key, :run is resolved to a run ID only when exactly
-# one run of the mode has that label (labels are unique by construction), else the latest finished run of the mode.
+# one run of the mode has that label (labels are unique by construction), else the default run of the mode.
 PICK = """, pick AS (
   SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'
                                           ELSE 'AUDIT' END) AS sel_mode
@@ -98,7 +108,7 @@ PICK = """, pick AS (
 ), cand AS (
   SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0
                    WHEN c.n = 1 AND r.run_id = c.run_id THEN 1
-                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri
+                   WHEN r.default_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri
   FROM runs r CROSS JOIN pick p CROSS JOIN chosen c
 ), sel AS (
   SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1
@@ -107,9 +117,15 @@ PICK = """, pick AS (
     AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))
   ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1
 )"""
-# A run's status as shown: an unfinished run's results are partial (tests not run yet show as MISSING).
-SHOWN_STATUS = ("CASE WHEN {r}.finished THEN coalesce({r}.status, 'FINISHED') "
-                "ELSE concat(coalesce({r}.status, 'RUNNING'), ' (unfinished: partial results)') END")
+FAILED_EMPTY = "FAILED: no results recorded (the run failed before any test ran)"
+FAILED_SOME = "FAILED: the run failed, its results may be incomplete"
+# A run's status as shown: an unfinished run's results are partial (tests not run yet show as MISSING); a FAILED run
+# says so prominently (it is never a default while a SUCCESS run of its mode exists, but it can be picked).
+SHOWN_STATUS = ("CASE WHEN NOT {r}.finished "
+                "THEN concat(coalesce({r}.status, 'RUNNING'), ' (unfinished: partial results)') "
+                f"WHEN {{r}}.status = 'FAILED' AND {{r}}.n_results = 0 THEN '{FAILED_EMPTY}' "
+                f"WHEN {{r}}.status = 'FAILED' THEN '{FAILED_SOME}' "
+                "ELSE coalesce({r}.status, 'FINISHED') END")
 UNFINISHED_NOTE = "not recorded yet: this run is unfinished (partial results)"
 
 
@@ -231,8 +247,10 @@ ORDER BY d.test_id, d.seq"""
 # :compare_run; the global MODE filter only sets the defaults, the global RUN filter doesn't apply). A picker label is
 # the run's mode and its RUN label ('LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'), unique across both modes. A
 # label selects its run only when exactly one run has it; otherwise (empty, unknown) the default applies:
-#   compare run: the latest finished run of the selected mode, else the latest finished run, else the latest run;
-#   base run:    the latest finished run of the compare run's mode that started before it.
+#   compare run: the default run of the selected mode (DEFAULT_CLASS: SUCCESS first) if it is finished, else the
+#                default run of the other mode if finished, else the latest run;
+#   base run:    among the finished runs of the compare run's mode that started before it, the latest SUCCESS run,
+#                else the latest one.
 CMP_LABEL = """, labeled AS (
   SELECT *, concat(run_mode, ' · ', run_label) AS cmp_label FROM runs
 )"""
@@ -249,15 +267,15 @@ CMP_PICK = CMP_LABEL + """, mode_default AS (
 ), crun AS (
   SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m
   LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id
-  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 WHEN l.finished_rank = 1 AND l.run_mode = m.sel_mode THEN 1
-                WHEN l.finished_rank = 1 THEN 2 ELSE 3 END, l.started_at DESC, l.run_id DESC
+  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 WHEN l.finished AND l.run_mode = m.sel_mode THEN 1
+                WHEN l.finished THEN 2 ELSE 3 END, l.default_class, l.started_at DESC, l.run_id DESC
   LIMIT 1
 ), brun AS (
   SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN crun c
   LEFT JOIN picked p ON p.role = 'base' AND p.n = 1 AND p.run_id = l.run_id
   WHERE p.run_id IS NOT NULL OR (l.run_mode = c.run_mode AND l.finished
         AND (l.started_at < c.started_at OR (l.started_at = c.started_at AND l.run_id < c.run_id)))
-  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 ELSE 1 END, l.started_at DESC, l.run_id DESC
+  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 ELSE 1 END, l.default_class, l.started_at DESC, l.run_id DESC
   LIMIT 1
 )"""
 SAME_RUN = "same run selected: Base run and Compare run are one run; pick two different runs"
@@ -321,10 +339,10 @@ ORDER BY change_order, test_id, persona"""
 
 
 def overview_sql() -> str:
-    """The latest finished run of each mode, one row per mode and status, with the live count."""
+    """The default run of each mode (DEFAULT_RANK), one row per mode and status, with the live count."""
     per = "\n  UNION ALL\n".join(f"  SELECT l.run_mode, l.run_label, l.run_by, l.run_id, '{st}' AS status FROM latest l"
                                  for st, _ in STATUS_COLORS)
-    return RUNS + RUN_COUNTS + f""", latest AS (SELECT * FROM runs WHERE finished_rank = 1),
+    return RUNS + RUN_COUNTS + f""", latest AS (SELECT * FROM runs WHERE default_rank = 1),
 statuses AS (
 {per}
 )
@@ -333,7 +351,7 @@ SELECT s.run_mode AS mode, concat(s.run_mode, ' · ', s.run_label) AS run, s.run
 FROM statuses s LEFT JOIN run_counts c ON c.run_id = s.run_id AND c.status = s.status"""
 
 
-# Overview: the latest finished AUDIT and LAB run side by side (not filtered: both modes, always the latest)
+# Overview: the default AUDIT and LAB run side by side (not filtered: both modes, always the latest)
 SQL["overview"] = overview_sql()
 
 
@@ -415,7 +433,7 @@ def page_filter(name, title, field, datasets, pos):
                                 "frame": {"showTitle": True, "title": title}}}, "position": pos}
 
 
-SELECTED = [("mode", "Mode"), ("run", "Run"), ("run_by", "Run by"), ("status", "Status"),
+SELECTED = [("mode", "Mode"), ("run", "Run"), ("status", "Status"), ("run_by", "Run by"),
             ("previous_run", "Previous run of this mode"),
             ("data_as_of", "Data as of (results can be cached up to 24 h: Refresh shows a newer run)")]
 
@@ -464,7 +482,8 @@ PAGES = [
      "layout": [
          text("ov_title", ["## GenAI governance lab: latest AUDIT and LAB run",
                            "AUDIT: the read-only workspace checks. LAB: the sandbox with personas and every test. "
-                           "This page always shows the latest finished run of each mode (the filters don't apply)."],
+                           "This page always shows the latest successful run of each mode (else its latest finished run; the "
+                           "filters don't apply)."],
               {"x": 0, "y": 0, "width": 12, "height": 2}),
          {"widget": {"name": "ov_bar", "queries": [{"name": "main_query", "query": {
              "datasetName": "overview",
@@ -515,8 +534,9 @@ PAGES = [
          {**param_filter("cmp_compare", "COMPARE RUN", "compare_run", "compare_options", "cmp_label"),
           "position": {"x": 4, "y": 0, "width": 4, "height": 2}},
          page_filter("cmp_change", "Change", "change", ("compare",), {"x": 8, "y": 0, "width": 4, "height": 2}),
-         text("cmp_note", ["Any two runs, either mode. Empty COMPARE RUN: the latest finished run of the MODE "
-                           "filter's mode. Empty BASE RUN: the finished run of the compare run's mode before it. "
+         text("cmp_note", ["Any two runs, either mode. Empty COMPARE RUN: the latest successful run of the MODE "
+                           "filter's mode. Empty BASE RUN: the successful run of the compare run's mode before it "
+                           "(else a finished one; FAILED runs stay selectable). "
                            "The RUN filter doesn't apply on this page."], {"x": 0, "y": 2, "width": 12, "height": 1}),
          table("cmp_runs", "compare_runs",
                [("role", "Role"), ("mode", "Mode"), ("run", "Run"), ("status", "Status"), ("run_by", "Run by"),

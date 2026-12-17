@@ -9,7 +9,7 @@ identical.
 | install | `./lab install audit` or `./lab install lab` (preview, confirm, bundle validate + deploy) | bundle panel > target `audit` or `lab` > **Deploy** |
 | what would happen | `./lab preflight` | `RUN` notebook: the detect and preflight cells |
 | run | `./lab run` (asks before it changes anything) | `RUN` notebook, **Run all** (the run cell runs only what the preflight cell showed, never after STOP rows) |
-| results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`) | `RUN` notebook: the results cell |
+| results | `./lab results` (also writes `evidence/results-<target>-<suite>.csv`); one run: `./lab results --run <tag>` | `RUN` notebook: the results cell |
 | evidence now (`lab`) | `./lab evidence` | `EVIDENCE` notebook, Run all |
 | uninstall | `./lab uninstall` (plan, then asks); `./lab uninstall --plan` | `UNINSTALL` notebook: Run all with the `confirm` widget at `false` (default) shows the plan; set `confirm` to `true` to remove, then back to `false` |
 
@@ -269,9 +269,12 @@ as its start time in the display time zone and the last 6 characters of its run 
 2a0197`; the whole run ID where two of those collide; ` (unfinished)` while a run is still running or never
 completed), newest first, its options cascading from MODE. Every label names exactly one run, also for two runs in the
 same second or in the hour a DST change repeats, and selects exactly that run. Both are dataset parameters whose empty
-default means *the latest*: MODE = the install's mode (LAB if it has LAB runs, else AUDIT), RUN = the latest finished
-run of the selected mode; the Results and Compare pages show which run that is, and when the shown data was queried
-(*Data as of*). Pages: **Overview** (the latest finished AUDIT and LAB run side by side, not filtered), **Run
+default means *the latest*: MODE = the install's mode (LAB if it has LAB runs, else AUDIT), RUN = the latest
+successful run of the selected mode (else its latest finished run, e.g. FAILED, else its latest run), so a run that
+failed before recording anything doesn't hide the last good one; FAILED runs stay listed and selectable, and a shown
+FAILED run says so in its status (*FAILED: no results recorded ...* when it has no results). The Results and Compare
+pages show which run that is, and when the shown data was queried
+(*Data as of*). Pages: **Overview** (the latest successful AUDIT and LAB run side by side, by the same rule, not filtered), **Run
 history** (every run of the mode: a chart with one point per run at its start time and one line per status, PASS …
 MISSING, and a table with time, user, duration, counts), **Results** (test by test for the selected run; status, layer
 and persona are table columns, not filters) and **Compare** (the tests whose status changed since the previous run of
@@ -349,8 +352,12 @@ truncated.
   detail rows (`row_kind` `inventory_detail`).
 
 ## Results
-`results` shows the latest finished run of the install's mode (`./lab results --audit`: the latest AUDIT run)
-exactly as the dashboard's Results page does: **MISSING** (no result recorded), **PENDING** (the
+`results` shows the run the dashboard's Results page shows by default: the latest successful run of the install's
+mode (`./lab results --audit`: of AUDIT), else its latest finished run, else its latest run. Its first line says which
+and why, e.g. `latest successful LAB run <A> (the newer run <B> FAILED: no results recorded; show it with ./lab results
+--run <B>)`; `latest finished LAB run <A> (FAILED; no successful LAB run)` or `latest LAB run <A> (unfinished; no
+finished LAB run)` in the fallbacks. `./lab results --run <run ID or its tag, e.g. 7bf7ba>` shows that run. It shows
+the run exactly as the dashboard's Results page does: **MISSING** (no result recorded), **PENDING** (the
 evidence run hasn't happened yet), every **MANUAL** test with its instruction, the manual steps M-01 … M-14, the
 scheduled evidence run and the dashboard link. The shell also writes `evidence/results-<target>-<suite>.csv` with a
 `.meta.json` (sha256), never overwriting an earlier export.
