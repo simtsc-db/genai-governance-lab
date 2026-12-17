@@ -20,6 +20,11 @@ run's row says when its data was queried ('Data as of'); Refresh on the dashboar
 The first dataset (`results`) is also what the runner reads (`./lab results`, the RUN notebook): with the extra
 parameter `run_id` it selects one run by its ID.
 
+The Compare page compares any two runs, either mode, with its own two filters BASE RUN and COMPARE RUN (page-level,
+dataset parameters; labels: the mode and the RUN label, 'LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'). The global
+MODE filter sets their defaults (COMPARE RUN: the latest finished run of the mode; BASE RUN: the finished run of the
+compare run's mode before it); the global RUN filter doesn't apply there. Rules: CMP_PICK below.
+
 The Inventory page shows the configuration inventory of the selected run (src/lib/inventory.py): one summary row per
 check (test_results) and its records (test_results_detail), filterable by category on the page itself.
 
@@ -162,9 +167,8 @@ FEATURE = ("CASE WHEN test_id IN ('D-06','D-07') THEN 'AI Functions' "
            "WHEN 'R' THEN 'Agent Bricks' WHEN 'P' THEN 'Platform' WHEN 'C' THEN 'Cost' WHEN 'O' THEN 'Audit' "
            "ELSE 'other' END END")
 COUNTS = ("n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing")
-PARAMS = [{"keyword": k, "displayName": k, "dataType": "STRING",
-           "defaultSelection": {"values": {"dataType": "STRING", "values": [{"value": ""}]}}}
-          for k in ("mode", "run", "run_id")]
+RUN_PARAMS = ("mode", "run", "run_id")
+CMP_PARAMS = ("mode", "base_run", "compare_run")
 
 SQL = {
     # what the runner reads too: one run's results (the selected one)
@@ -201,17 +205,6 @@ SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from,
        r.warehouse, r.git_commit, r.bundle_seq, r.run_id
 FROM runs r CROSS JOIN pick p WHERE r.run_mode = p.sel_mode
 ORDER BY r.started_at DESC, r.run_id DESC""",
-    # Compare: the selected run vs the previous run of the same mode, the tests whose status changed
-    "compare": RUNS + PICK + ", " + results_for("sel", "cur") + ", " + results_for("prev", "old") + """
-SELECT coalesce(c.test_id, o.test_id) AS test_id, coalesce(c.persona, o.persona) AS persona,
-       coalesce(c.title, o.title) AS title, o.status AS previous_status, c.status AS current_status,
-       CASE WHEN NOT (SELECT finished FROM sel) AND c.status = 'MISSING' THEN 'not recorded yet (run unfinished)'
-            WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'
-            WHEN c.status = 'PASS' THEN 'now PASS' WHEN o.status = 'PASS' THEN 'no longer PASS' ELSE 'changed' END
-         AS change, c.observed
-FROM cur c FULL OUTER JOIN old o ON c.test_id = o.test_id AND c.persona = o.persona
-WHERE (SELECT count(*) FROM prev) = 1 AND (c.status IS DISTINCT FROM o.status)
-ORDER BY test_id, persona""",
 }
 
 
@@ -233,6 +226,95 @@ SELECT d.test_id, {FEATURE.replace('test_id', 'd.test_id')} AS category, d.seq, 
        d.attributes, d.collected_by, d.ts
 FROM test_results_detail d JOIN sel s ON d.run_id = s.run_id
 ORDER BY d.test_id, d.seq"""
+
+# Compare page: any two runs, picked by the page's own BASE RUN / COMPARE RUN filters (parameters :base_run,
+# :compare_run; the global MODE filter only sets the defaults, the global RUN filter doesn't apply). A picker label is
+# the run's mode and its RUN label ('LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'), unique across both modes. A
+# label selects its run only when exactly one run has it; otherwise (empty, unknown) the default applies:
+#   compare run: the latest finished run of the selected mode, else the latest finished run, else the latest run;
+#   base run:    the latest finished run of the compare run's mode that started before it.
+CMP_LABEL = """, labeled AS (
+  SELECT *, concat(run_mode, ' · ', run_label) AS cmp_label FROM runs
+)"""
+CMP_PICK = CMP_LABEL + """, mode_default AS (
+  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'
+                                          ELSE 'AUDIT' END) AS sel_mode
+  FROM runs
+), picked AS (
+  SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled
+  WHERE :compare_run <> '' AND cmp_label = :compare_run
+  UNION ALL
+  SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled
+  WHERE :base_run <> '' AND cmp_label = :base_run
+), crun AS (
+  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m
+  LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id
+  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 WHEN l.finished_rank = 1 AND l.run_mode = m.sel_mode THEN 1
+                WHEN l.finished_rank = 1 THEN 2 ELSE 3 END, l.started_at DESC, l.run_id DESC
+  LIMIT 1
+), brun AS (
+  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN crun c
+  LEFT JOIN picked p ON p.role = 'base' AND p.n = 1 AND p.run_id = l.run_id
+  WHERE p.run_id IS NOT NULL OR (l.run_mode = c.run_mode AND l.finished
+        AND (l.started_at < c.started_at OR (l.started_at = c.started_at AND l.run_id < c.run_id)))
+  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 ELSE 1 END, l.started_at DESC, l.run_id DESC
+  LIMIT 1
+)"""
+SAME_RUN = "same run selected: Base run and Compare run are one run; pick two different runs"
+NO_BASE = "no base run: no finished run of this mode before the compare run; pick a Base run"
+# Change categories, changes first (change_order)
+CHANGES = ["new FAIL", "fixed", "newly SKIP", "only in base run", "only in compare run", "other change",
+           "not recorded yet (unfinished run)", "unchanged"]
+SQL["compare_options"] = RUNS + CMP_LABEL + """
+SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC"""
+SQL["compare_runs"] = RUNS + CMP_PICK + RUN_COUNTS + """, roles AS (
+  SELECT 'Base run' AS role, 1 AS ord UNION ALL SELECT 'Compare run' AS role, 2 AS ord
+), both_runs AS (
+  SELECT 1 AS ord, * FROM brun UNION ALL SELECT 2 AS ord, * FROM crun
+)
+SELECT x.role, r.run_mode AS mode, coalesce(r.run_label, '""" + NO_BASE + """') AS run,
+       CASE WHEN r.run_id IS NOT NULL THEN """ + SHOWN_STATUS.format(r="r") + """ END AS status, r.run_by,
+       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN 'picked' ELSE 'default' END AS chosen_by,
+       CASE WHEN (SELECT run_id FROM brun) = (SELECT run_id FROM crun) THEN '""" + SAME_RUN + """' END AS note,
+""" + ",\n".join(f"       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c "
+                 f"WHERE c.run_id = r.run_id AND c.status = '{st}'), 0) END AS {st.lower()}"
+                 for st, _ in STATUS_COLORS) + """,
+       r.run_id
+FROM roles x LEFT JOIN both_runs r ON r.ord = x.ord
+ORDER BY x.ord"""
+SQL["compare"] = RUNS + CMP_PICK + ", " + results_for("brun", "b") + ", " + results_for("crun", "c") + """, k AS (
+  SELECT test_id, persona FROM b UNION SELECT test_id, persona FROM c
+), pair AS (
+  SELECT k.test_id, k.persona, coalesce(c.title, b.title) AS title, b.status AS base_status,
+         c.status AS compare_status, b.observed AS base_observed, c.observed AS compare_observed
+  FROM k LEFT JOIN b ON b.test_id = k.test_id AND b.persona = k.persona
+         LEFT JOIN c ON c.test_id = k.test_id AND c.persona = k.persona
+), cls AS (
+  SELECT p.*, CASE
+           WHEN p.base_status IS NULL THEN 'only in compare run'
+           WHEN p.compare_status IS NULL THEN 'only in base run'
+           WHEN p.compare_status = p.base_status THEN 'unchanged'
+           WHEN (NOT cr.finished AND p.compare_status = 'MISSING') OR (NOT br.finished AND p.base_status = 'MISSING')
+             THEN 'not recorded yet (unfinished run)'
+           WHEN p.compare_status = 'FAIL' THEN 'new FAIL'
+           WHEN p.base_status = 'FAIL' AND p.compare_status = 'PASS' THEN 'fixed'
+           WHEN p.compare_status = 'SKIP' THEN 'newly SKIP'
+           ELSE 'other change' END AS change
+  FROM pair p CROSS JOIN crun cr CROSS JOIN brun br
+  WHERE br.run_id <> cr.run_id
+)
+SELECT test_id, persona, change, CASE change """ + " ".join(f"WHEN '{c}' THEN {i + 1}" for i, c in
+                                                          enumerate(CHANGES)) + """ END AS change_order,
+       change <> 'unchanged' AS changed, base_status, compare_status, title, base_observed, compare_observed
+FROM cls
+UNION ALL
+SELECT NULL AS test_id, NULL AS persona,
+       CASE WHEN (SELECT count(*) FROM brun) = 0 THEN '""" + NO_BASE + """' ELSE '""" + SAME_RUN + """' END AS change,
+       0 AS change_order, NULL AS changed, NULL AS base_status, NULL AS compare_status, NULL AS title,
+       NULL AS base_observed, NULL AS compare_observed
+FROM (SELECT 1 AS one) d
+WHERE (SELECT count(*) FROM brun) = 0 OR (SELECT run_id FROM brun) = (SELECT run_id FROM crun)
+ORDER BY change_order, test_id, persona"""
 
 
 def overview_sql() -> str:
@@ -256,24 +338,31 @@ def lines(sql: str) -> list:
     return [ln + "\n" for ln in sql.strip().split("\n")]
 
 
-def dataset(name: str, display: str, params: bool) -> dict:
+def dataset(name: str, display: str, params=()) -> dict:
     d = {"name": name, "displayName": display, "queryLines": lines(SQL[name])}
     if params:
-        d["parameters"] = [dict(p) for p in PARAMS]
+        d["parameters"] = [{"keyword": k, "displayName": k, "dataType": "STRING",
+                            "defaultSelection": {"values": {"dataType": "STRING", "values": [{"value": ""}]}}}
+                           for k in params]
     return d
 
 
-PARAM_DATASETS = ("results", "selection", "run_options", "run_history", "compare", "inventory_summary",
-                  "inventory_detail")
-DATASETS = [dataset("results", "Results of the selected run (MISSING / PENDING spelled out)", True),
-            dataset("selection", "The selected run", True),
-            dataset("mode_options", "Modes (MODE filter options)", False),
-            dataset("run_options", "Runs of the selected mode, newest first (RUN filter options)", True),
-            dataset("overview", "Latest AUDIT and LAB run", False),
-            dataset("run_history", "Runs of the selected mode", True),
-            dataset("compare", "Selected run vs the previous run of the same mode", True),
-            dataset("inventory_summary", "Configuration inventory of the selected run: one row per check", True),
-            dataset("inventory_detail", "Configuration inventory of the selected run: every record", True)]
+DATASETS = [dataset("results", "Results of the selected run (MISSING / PENDING spelled out)", RUN_PARAMS),
+            dataset("selection", "The selected run", RUN_PARAMS),
+            dataset("mode_options", "Modes (MODE filter options)"),
+            dataset("run_options", "Runs of the selected mode, newest first (RUN filter options)", RUN_PARAMS),
+            dataset("overview", "Latest AUDIT and LAB run"),
+            dataset("run_history", "Runs of the selected mode", RUN_PARAMS),
+            dataset("compare_options", "Every run, both modes, newest first (BASE RUN / COMPARE RUN options)"),
+            dataset("compare_runs", "Compare: the base run and the compare run", CMP_PARAMS),
+            dataset("compare", "Compare: every test in either run, its status in each and the change", CMP_PARAMS),
+            dataset("inventory_summary", "Configuration inventory of the selected run: one row per check", RUN_PARAMS),
+            dataset("inventory_detail", "Configuration inventory of the selected run: every record", RUN_PARAMS)]
+
+
+def param_datasets(keyword):
+    """The datasets that take the parameter `keyword`."""
+    return [d["name"] for d in DATASETS if any(p["keyword"] == keyword for p in d.get("parameters", ()))]
 
 
 def fields(*names, ds) -> dict:
@@ -296,13 +385,13 @@ def status_scale():
 
 
 def param_filter(name, title, keyword, opts_ds, opts_field):
-    """A global filter on the dataset parameter `keyword` of every parameterized dataset; its options come from
-    `opts_field` of `opts_ds`."""
+    """A filter on the dataset parameter `keyword` of every dataset that takes it; its options come from `opts_field`
+    of `opts_ds`. On the Filters page it is global, on a canvas page it applies to that page only."""
     queries = [{"name": f"opts_{name}", "query": {"datasetName": opts_ds,
                                                   "fields": [{"name": opts_field, "expression": f"`{opts_field}`"}],
                                                   "disaggregated": False}}]
     enc = [{"fieldName": opts_field, "displayName": title, "queryName": f"opts_{name}"}]
-    for ds in PARAM_DATASETS:
+    for ds in param_datasets(keyword):
         queries.append({"name": f"p_{name}_{ds}", "query": {"datasetName": ds,
                                                              "parameters": [{"name": keyword, "keyword": keyword}],
                                                              "disaggregated": False}})
@@ -418,13 +507,24 @@ PAGES = [
                                                                                    "height": 9})]},
     {"name": "compare", "displayName": "Compare", "pageType": "PAGE_TYPE_CANVAS", "layoutVersion": "GRID_V1",
      "layout": [
-         table("cmp_sel", "selection", SELECTED, "Selected run and the previous run of the same mode",
-               {"x": 0, "y": 0, "width": 12, "height": 2}),
+         {**param_filter("cmp_base", "BASE RUN", "base_run", "compare_options", "cmp_label"),
+          "position": {"x": 0, "y": 0, "width": 4, "height": 2}},
+         {**param_filter("cmp_compare", "COMPARE RUN", "compare_run", "compare_options", "cmp_label"),
+          "position": {"x": 4, "y": 0, "width": 4, "height": 2}},
+         page_filter("cmp_change", "Change", "change", ("compare",), {"x": 8, "y": 0, "width": 4, "height": 2}),
+         text("cmp_note", ["Any two runs, either mode. Empty COMPARE RUN: the latest finished run of the MODE "
+                           "filter's mode. Empty BASE RUN: the finished run of the compare run's mode before it. "
+                           "The RUN filter doesn't apply on this page."], {"x": 0, "y": 2, "width": 12, "height": 1}),
+         table("cmp_runs", "compare_runs",
+               [("role", "Role"), ("mode", "Mode"), ("run", "Run"), ("status", "Status"), ("run_by", "Run by"),
+                ("chosen_by", "Chosen"), ("pass", "PASS"), ("fail", "FAIL"), ("skip", "SKIP"),
+                ("manual", "MANUAL"), ("info", "INFO"), ("pending", "PENDING"), ("missing", "MISSING"),
+                ("note", "Note")], "Base run and compare run", {"x": 0, "y": 3, "width": 12, "height": 3}),
          table("cmp_table", "compare",
-               [("test_id", "Test"), ("persona", "Persona"), ("change", "Change"), ("previous_status", "Previous"),
-                ("current_status", "Selected"), ("title", "Title"), ("observed", "Observed now")],
-               "Tests whose status changed (empty: none changed, or no previous run of this mode)",
-               {"x": 0, "y": 2, "width": 12, "height": 9})]},
+               [("test_id", "Test"), ("persona", "Persona"), ("change", "Change"), ("base_status", "Base"),
+                ("compare_status", "Compare"), ("title", "Title"), ("base_observed", "Observed (base)"),
+                ("compare_observed", "Observed (compare)")],
+               "Every test in either run, changes first", {"x": 0, "y": 6, "width": 12, "height": 10})]},
     {"name": "inventory", "displayName": "Inventory", "pageType": "PAGE_TYPE_CANVAS", "layoutVersion": "GRID_V1",
      "layout": [
          table("inv_sel", "selection", SELECTED, "Selected run", {"x": 0, "y": 0, "width": 12, "height": 2}),

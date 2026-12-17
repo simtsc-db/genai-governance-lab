@@ -534,8 +534,8 @@
    ]
   },
   {
-   "name": "compare",
-   "displayName": "Selected run vs the previous run of the same mode",
+   "name": "compare_options",
+   "displayName": "Every run, both modes, newest first (BASE RUN / COMPARE RUN options)",
    "queryLines": [
     "WITH reg AS (\n",
     "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
@@ -560,72 +560,97 @@
     "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
     "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
     "  FROM runs1\n",
-    "), pick AS (\n",
+    "), labeled AS (\n",
+    "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
+    ")\n",
+    "SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC\n"
+   ]
+  },
+  {
+   "name": "compare_runs",
+   "displayName": "Compare: the base run and the compare run",
+   "queryLines": [
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
+    "), runs1 AS (\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
+    "  FROM runs1\n",
+    "), labeled AS (\n",
+    "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
+    "), mode_default AS (\n",
     "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
     "                                          ELSE 'AUDIT' END) AS sel_mode\n",
     "  FROM runs\n",
-    "), chosen AS (\n",
-    "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
-    "), cand AS (\n",
-    "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
-    "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
-    "                   WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2 END AS pri\n",
-    "  FROM runs r CROSS JOIN pick p CROSS JOIN chosen c\n",
-    "), sel AS (\n",
-    "  SELECT * FROM cand WHERE pri IS NOT NULL ORDER BY pri LIMIT 1\n",
-    "), prev AS (\n",
-    "  SELECT r.* FROM runs r JOIN sel s ON r.run_mode = s.run_mode AND r.finished\n",
-    "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
-    "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
-    "), cur_expected AS (\n",
-    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
-    "  FROM test_catalogue c CROSS JOIN sel s\n",
-    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
-    "), cur_got AS (\n",
-    "  SELECT r.* FROM test_results r JOIN sel s ON r.run_id = s.run_id\n",
-    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
-    "), cur AS (\n",
-    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
-    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
-    "         coalesce(g.expected, e.expected) AS expected,\n",
-    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
-    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
-    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
-    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
-    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
-    "           AS observed,\n",
-    "         g.doc_url, g.ts\n",
-    "  FROM cur_expected e FULL OUTER JOIN cur_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
-    "), old_expected AS (\n",
-    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
-    "  FROM test_catalogue c CROSS JOIN prev s\n",
-    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
-    "), old_got AS (\n",
-    "  SELECT r.* FROM test_results r JOIN prev s ON r.run_id = s.run_id\n",
-    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
-    "), old AS (\n",
-    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
-    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
-    "         coalesce(g.expected, e.expected) AS expected,\n",
-    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
-    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
-    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
-    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
-    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
-    "           AS observed,\n",
-    "         g.doc_url, g.ts\n",
-    "  FROM old_expected e FULL OUTER JOIN old_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), picked AS (\n",
+    "  SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
+    "  WHERE :compare_run <> '' AND cmp_label = :compare_run\n",
+    "  UNION ALL\n",
+    "  SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
+    "  WHERE :base_run <> '' AND cmp_label = :base_run\n",
+    "), crun AS (\n",
+    "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m\n",
+    "  LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id\n",
+    "  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 WHEN l.finished_rank = 1 AND l.run_mode = m.sel_mode THEN 1\n",
+    "                WHEN l.finished_rank = 1 THEN 2 ELSE 3 END, l.started_at DESC, l.run_id DESC\n",
+    "  LIMIT 1\n",
+    "), brun AS (\n",
+    "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN crun c\n",
+    "  LEFT JOIN picked p ON p.role = 'base' AND p.n = 1 AND p.run_id = l.run_id\n",
+    "  WHERE p.run_id IS NOT NULL OR (l.run_mode = c.run_mode AND l.finished\n",
+    "        AND (l.started_at < c.started_at OR (l.started_at = c.started_at AND l.run_id < c.run_id)))\n",
+    "  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 ELSE 1 END, l.started_at DESC, l.run_id DESC\n",
+    "  LIMIT 1\n",
+    "), rc_expected AS (\n",
+    "  SELECT r.run_id, c.test_id, c.persona, c.source\n",
+    "  FROM runs r JOIN test_catalogue c\n",
+    "    ON array_contains(split(c.modes, ','), CASE r.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), rc_got AS (\n",
+    "  SELECT run_id, test_id, persona, status FROM test_results\n",
+    "  QUALIFY row_number() OVER (PARTITION BY run_id, test_id, persona ORDER BY ts DESC) = 1\n",
+    "), rc AS (\n",
+    "  SELECT coalesce(g.run_id, e.run_id) AS run_id,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status\n",
+    "  FROM rc_expected e FULL OUTER JOIN rc_got g\n",
+    "    ON e.run_id = g.run_id AND e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), run_counts AS (\n",
+    "  SELECT run_id, status, count(*) AS n FROM rc GROUP BY run_id, status\n",
+    "), roles AS (\n",
+    "  SELECT 'Base run' AS role, 1 AS ord UNION ALL SELECT 'Compare run' AS role, 2 AS ord\n",
+    "), both_runs AS (\n",
+    "  SELECT 1 AS ord, * FROM brun UNION ALL SELECT 2 AS ord, * FROM crun\n",
     ")\n",
-    "SELECT coalesce(c.test_id, o.test_id) AS test_id, coalesce(c.persona, o.persona) AS persona,\n",
-    "       coalesce(c.title, o.title) AS title, o.status AS previous_status, c.status AS current_status,\n",
-    "       CASE WHEN NOT (SELECT finished FROM sel) AND c.status = 'MISSING' THEN 'not recorded yet (run unfinished)'\n",
-    "            WHEN o.status IS NULL THEN 'new' WHEN c.status IS NULL THEN 'gone'\n",
-    "            WHEN c.status = 'PASS' THEN 'now PASS' WHEN o.status = 'PASS' THEN 'no longer PASS' ELSE 'changed' END\n",
-    "         AS change, c.observed\n",
-    "FROM cur c FULL OUTER JOIN old o ON c.test_id = o.test_id AND c.persona = o.persona\n",
-    "WHERE (SELECT count(*) FROM prev) = 1 AND (c.status IS DISTINCT FROM o.status)\n",
-    "ORDER BY test_id, persona\n"
+    "SELECT x.role, r.run_mode AS mode, coalesce(r.run_label, 'no base run: no finished run of this mode before the compare run; pick a Base run') AS run,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN CASE WHEN r.finished THEN coalesce(r.status, 'FINISHED') ELSE concat(coalesce(r.status, 'RUNNING'), ' (unfinished: partial results)') END END AS status, r.run_by,\n",
+    "       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN 'picked' ELSE 'default' END AS chosen_by,\n",
+    "       CASE WHEN (SELECT run_id FROM brun) = (SELECT run_id FROM crun) THEN 'same run selected: Base run and Compare run are one run; pick two different runs' END AS note,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PASS'), 0) END AS pass,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'FAIL'), 0) END AS fail,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'SKIP'), 0) END AS skip,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'MANUAL'), 0) END AS manual,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'INFO'), 0) END AS info,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PENDING'), 0) END AS pending,\n",
+    "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'MISSING'), 0) END AS missing,\n",
+    "       r.run_id\n",
+    "FROM roles x LEFT JOIN both_runs r ON r.ord = x.ord\n",
+    "ORDER BY x.ord\n"
    ],
    "parameters": [
     {
@@ -644,8 +669,8 @@
      }
     },
     {
-     "keyword": "run",
-     "displayName": "run",
+     "keyword": "base_run",
+     "displayName": "base_run",
      "dataType": "STRING",
      "defaultSelection": {
       "values": {
@@ -659,8 +684,179 @@
      }
     },
     {
-     "keyword": "run_id",
-     "displayName": "run_id",
+     "keyword": "compare_run",
+     "displayName": "compare_run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "compare",
+   "displayName": "Compare: every test in either run, its status in each and the change",
+   "queryLines": [
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished\n",
+    "  FROM reg r CROSS JOIN zone z\n",
+    "), runs1 AS (\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished THEN row_number() OVER (PARTITION BY run_mode, finished\n",
+    "                                                    ORDER BY started_at DESC, run_id DESC) END AS finished_rank\n",
+    "  FROM runs1\n",
+    "), labeled AS (\n",
+    "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
+    "), mode_default AS (\n",
+    "  SELECT coalesce(nullif(:mode, ''), CASE WHEN max(CASE WHEN run_mode = 'LAB' THEN 1 END) = 1 THEN 'LAB'\n",
+    "                                          ELSE 'AUDIT' END) AS sel_mode\n",
+    "  FROM runs\n",
+    "), picked AS (\n",
+    "  SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
+    "  WHERE :compare_run <> '' AND cmp_label = :compare_run\n",
+    "  UNION ALL\n",
+    "  SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
+    "  WHERE :base_run <> '' AND cmp_label = :base_run\n",
+    "), crun AS (\n",
+    "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m\n",
+    "  LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id\n",
+    "  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 WHEN l.finished_rank = 1 AND l.run_mode = m.sel_mode THEN 1\n",
+    "                WHEN l.finished_rank = 1 THEN 2 ELSE 3 END, l.started_at DESC, l.run_id DESC\n",
+    "  LIMIT 1\n",
+    "), brun AS (\n",
+    "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN crun c\n",
+    "  LEFT JOIN picked p ON p.role = 'base' AND p.n = 1 AND p.run_id = l.run_id\n",
+    "  WHERE p.run_id IS NOT NULL OR (l.run_mode = c.run_mode AND l.finished\n",
+    "        AND (l.started_at < c.started_at OR (l.started_at = c.started_at AND l.run_id < c.run_id)))\n",
+    "  ORDER BY CASE WHEN p.run_id IS NOT NULL THEN 0 ELSE 1 END, l.started_at DESC, l.run_id DESC\n",
+    "  LIMIT 1\n",
+    "), b_expected AS (\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
+    "  FROM test_catalogue c CROSS JOIN brun s\n",
+    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), b_got AS (\n",
+    "  SELECT r.* FROM test_results r JOIN brun s ON r.run_id = s.run_id\n",
+    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
+    "), b AS (\n",
+    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
+    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
+    "         coalesce(g.expected, e.expected) AS expected,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
+    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
+    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
+    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
+    "           AS observed,\n",
+    "         g.doc_url, g.ts\n",
+    "  FROM b_expected e FULL OUTER JOIN b_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), c_expected AS (\n",
+    "  SELECT c.test_id, c.persona, c.layer, c.title, c.expected, c.source, s.finished AS run_finished\n",
+    "  FROM test_catalogue c CROSS JOIN crun s\n",
+    "  WHERE array_contains(split(c.modes, ','), CASE s.run_mode WHEN 'LAB' THEN 'demo' ELSE 'audit' END)\n",
+    "), c_got AS (\n",
+    "  SELECT r.* FROM test_results r JOIN crun s ON r.run_id = s.run_id\n",
+    "  QUALIFY row_number() OVER (PARTITION BY r.test_id, r.persona ORDER BY r.ts DESC) = 1\n",
+    "), c AS (\n",
+    "  SELECT coalesce(g.test_id, e.test_id) AS test_id, coalesce(g.persona, e.persona) AS persona,\n",
+    "         coalesce(g.layer, e.layer) AS layer, coalesce(g.title, e.title) AS title,\n",
+    "         coalesce(g.expected, e.expected) AS expected,\n",
+    "         coalesce(g.status, CASE WHEN e.source = 'evidence' THEN 'PENDING' ELSE 'MISSING' END) AS status,\n",
+    "         coalesce(g.observed, CASE WHEN e.source = 'evidence'\n",
+    "                                   THEN 'evidence job not run for this run yet (lab_evidence, next day)'\n",
+    "                                   WHEN NOT e.run_finished THEN 'not recorded yet: this run is unfinished (partial results)'\n",
+    "                                   ELSE 'no result in this run (job not run, or it failed before recording)' END)\n",
+    "           AS observed,\n",
+    "         g.doc_url, g.ts\n",
+    "  FROM c_expected e FULL OUTER JOIN c_got g ON e.test_id = g.test_id AND e.persona = g.persona\n",
+    "), k AS (\n",
+    "  SELECT test_id, persona FROM b UNION SELECT test_id, persona FROM c\n",
+    "), pair AS (\n",
+    "  SELECT k.test_id, k.persona, coalesce(c.title, b.title) AS title, b.status AS base_status,\n",
+    "         c.status AS compare_status, b.observed AS base_observed, c.observed AS compare_observed\n",
+    "  FROM k LEFT JOIN b ON b.test_id = k.test_id AND b.persona = k.persona\n",
+    "         LEFT JOIN c ON c.test_id = k.test_id AND c.persona = k.persona\n",
+    "), cls AS (\n",
+    "  SELECT p.*, CASE\n",
+    "           WHEN p.base_status IS NULL THEN 'only in compare run'\n",
+    "           WHEN p.compare_status IS NULL THEN 'only in base run'\n",
+    "           WHEN p.compare_status = p.base_status THEN 'unchanged'\n",
+    "           WHEN (NOT cr.finished AND p.compare_status = 'MISSING') OR (NOT br.finished AND p.base_status = 'MISSING')\n",
+    "             THEN 'not recorded yet (unfinished run)'\n",
+    "           WHEN p.compare_status = 'FAIL' THEN 'new FAIL'\n",
+    "           WHEN p.base_status = 'FAIL' AND p.compare_status = 'PASS' THEN 'fixed'\n",
+    "           WHEN p.compare_status = 'SKIP' THEN 'newly SKIP'\n",
+    "           ELSE 'other change' END AS change\n",
+    "  FROM pair p CROSS JOIN crun cr CROSS JOIN brun br\n",
+    "  WHERE br.run_id <> cr.run_id\n",
+    ")\n",
+    "SELECT test_id, persona, change, CASE change WHEN 'new FAIL' THEN 1 WHEN 'fixed' THEN 2 WHEN 'newly SKIP' THEN 3 WHEN 'only in base run' THEN 4 WHEN 'only in compare run' THEN 5 WHEN 'other change' THEN 6 WHEN 'not recorded yet (unfinished run)' THEN 7 WHEN 'unchanged' THEN 8 END AS change_order,\n",
+    "       change <> 'unchanged' AS changed, base_status, compare_status, title, base_observed, compare_observed\n",
+    "FROM cls\n",
+    "UNION ALL\n",
+    "SELECT NULL AS test_id, NULL AS persona,\n",
+    "       CASE WHEN (SELECT count(*) FROM brun) = 0 THEN 'no base run: no finished run of this mode before the compare run; pick a Base run' ELSE 'same run selected: Base run and Compare run are one run; pick two different runs' END AS change,\n",
+    "       0 AS change_order, NULL AS changed, NULL AS base_status, NULL AS compare_status, NULL AS title,\n",
+    "       NULL AS base_observed, NULL AS compare_observed\n",
+    "FROM (SELECT 1 AS one) d\n",
+    "WHERE (SELECT count(*) FROM brun) = 0 OR (SELECT run_id FROM brun) = (SELECT run_id FROM crun)\n",
+    "ORDER BY change_order, test_id, persona\n"
+   ],
+   "parameters": [
+    {
+     "keyword": "mode",
+     "displayName": "mode",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "base_run",
+     "displayName": "base_run",
+     "dataType": "STRING",
+     "defaultSelection": {
+      "values": {
+       "dataType": "STRING",
+       "values": [
+        {
+         "value": ""
+        }
+       ]
+      }
+     }
+    },
+    {
+     "keyword": "compare_run",
+     "displayName": "compare_run",
      "dataType": "STRING",
      "defaultSelection": {
       "values": {
@@ -1609,13 +1805,230 @@
    "layout": [
     {
      "widget": {
-      "name": "cmp_sel",
+      "name": "filter_cmp_base",
+      "queries": [
+       {
+        "name": "opts_cmp_base",
+        "query": {
+         "datasetName": "compare_options",
+         "fields": [
+          {
+           "name": "cmp_label",
+           "expression": "`cmp_label`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_cmp_base_compare_runs",
+        "query": {
+         "datasetName": "compare_runs",
+         "parameters": [
+          {
+           "name": "base_run",
+           "keyword": "base_run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_cmp_base_compare",
+        "query": {
+         "datasetName": "compare",
+         "parameters": [
+          {
+           "name": "base_run",
+           "keyword": "base_run"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-single-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "cmp_label",
+          "displayName": "BASE RUN",
+          "queryName": "opts_cmp_base"
+         },
+         {
+          "parameterName": "base_run",
+          "queryName": "p_cmp_base_compare_runs"
+         },
+         {
+          "parameterName": "base_run",
+          "queryName": "p_cmp_base_compare"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "BASE RUN"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 4,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "filter_cmp_compare",
+      "queries": [
+       {
+        "name": "opts_cmp_compare",
+        "query": {
+         "datasetName": "compare_options",
+         "fields": [
+          {
+           "name": "cmp_label",
+           "expression": "`cmp_label`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_cmp_compare_compare_runs",
+        "query": {
+         "datasetName": "compare_runs",
+         "parameters": [
+          {
+           "name": "compare_run",
+           "keyword": "compare_run"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_cmp_compare_compare",
+        "query": {
+         "datasetName": "compare",
+         "parameters": [
+          {
+           "name": "compare_run",
+           "keyword": "compare_run"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-single-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "cmp_label",
+          "displayName": "COMPARE RUN",
+          "queryName": "opts_cmp_compare"
+         },
+         {
+          "parameterName": "compare_run",
+          "queryName": "p_cmp_compare_compare_runs"
+         },
+         {
+          "parameterName": "compare_run",
+          "queryName": "p_cmp_compare_compare"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "COMPARE RUN"
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 0,
+      "width": 4,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "cmp_change",
+      "queries": [
+       {
+        "name": "cmp_change_compare",
+        "query": {
+         "datasetName": "compare",
+         "fields": [
+          {
+           "name": "change",
+           "expression": "`change`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "change",
+          "displayName": "Change",
+          "queryName": "cmp_change_compare"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Change"
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 0,
+      "width": 4,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "cmp_note",
+      "multilineTextboxSpec": {
+       "lines": [
+        "Any two runs, either mode. Empty COMPARE RUN: the latest finished run of the MODE filter's mode. Empty BASE RUN: the finished run of the compare run's mode before it. The RUN filter doesn't apply on this page."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 12,
+      "height": 1
+     }
+    },
+    {
+     "widget": {
+      "name": "cmp_runs",
       "queries": [
        {
         "name": "main_query",
         "query": {
-         "datasetName": "selection",
+         "datasetName": "compare_runs",
          "fields": [
+          {
+           "name": "role",
+           "expression": "`role`"
+          },
           {
            "name": "mode",
            "expression": "`mode`"
@@ -1625,20 +2038,48 @@
            "expression": "`run`"
           },
           {
-           "name": "run_by",
-           "expression": "`run_by`"
-          },
-          {
            "name": "status",
            "expression": "`status`"
           },
           {
-           "name": "previous_run",
-           "expression": "`previous_run`"
+           "name": "run_by",
+           "expression": "`run_by`"
           },
           {
-           "name": "data_as_of",
-           "expression": "`data_as_of`"
+           "name": "chosen_by",
+           "expression": "`chosen_by`"
+          },
+          {
+           "name": "pass",
+           "expression": "`pass`"
+          },
+          {
+           "name": "fail",
+           "expression": "`fail`"
+          },
+          {
+           "name": "skip",
+           "expression": "`skip`"
+          },
+          {
+           "name": "manual",
+           "expression": "`manual`"
+          },
+          {
+           "name": "info",
+           "expression": "`info`"
+          },
+          {
+           "name": "pending",
+           "expression": "`pending`"
+          },
+          {
+           "name": "missing",
+           "expression": "`missing`"
+          },
+          {
+           "name": "note",
+           "expression": "`note`"
           }
          ],
          "disaggregated": true
@@ -1651,6 +2092,10 @@
        "encodings": {
         "columns": [
          {
+          "fieldName": "role",
+          "displayName": "Role"
+         },
+         {
           "fieldName": "mode",
           "displayName": "Mode"
          },
@@ -1659,34 +2104,62 @@
           "displayName": "Run"
          },
          {
-          "fieldName": "run_by",
-          "displayName": "Run by"
-         },
-         {
           "fieldName": "status",
           "displayName": "Status"
          },
          {
-          "fieldName": "previous_run",
-          "displayName": "Previous run of this mode"
+          "fieldName": "run_by",
+          "displayName": "Run by"
          },
          {
-          "fieldName": "data_as_of",
-          "displayName": "Data as of (results can be cached up to 24 h: Refresh shows a newer run)"
+          "fieldName": "chosen_by",
+          "displayName": "Chosen"
+         },
+         {
+          "fieldName": "pass",
+          "displayName": "PASS"
+         },
+         {
+          "fieldName": "fail",
+          "displayName": "FAIL"
+         },
+         {
+          "fieldName": "skip",
+          "displayName": "SKIP"
+         },
+         {
+          "fieldName": "manual",
+          "displayName": "MANUAL"
+         },
+         {
+          "fieldName": "info",
+          "displayName": "INFO"
+         },
+         {
+          "fieldName": "pending",
+          "displayName": "PENDING"
+         },
+         {
+          "fieldName": "missing",
+          "displayName": "MISSING"
+         },
+         {
+          "fieldName": "note",
+          "displayName": "Note"
          }
         ]
        },
        "frame": {
         "showTitle": true,
-        "title": "Selected run and the previous run of the same mode"
+        "title": "Base run and compare run"
        }
       }
      },
      "position": {
       "x": 0,
-      "y": 0,
+      "y": 3,
       "width": 12,
-      "height": 2
+      "height": 3
      }
     },
     {
@@ -1711,20 +2184,24 @@
            "expression": "`change`"
           },
           {
-           "name": "previous_status",
-           "expression": "`previous_status`"
+           "name": "base_status",
+           "expression": "`base_status`"
           },
           {
-           "name": "current_status",
-           "expression": "`current_status`"
+           "name": "compare_status",
+           "expression": "`compare_status`"
           },
           {
            "name": "title",
            "expression": "`title`"
           },
           {
-           "name": "observed",
-           "expression": "`observed`"
+           "name": "base_observed",
+           "expression": "`base_observed`"
+          },
+          {
+           "name": "compare_observed",
+           "expression": "`compare_observed`"
           }
          ],
          "disaggregated": true
@@ -1749,34 +2226,38 @@
           "displayName": "Change"
          },
          {
-          "fieldName": "previous_status",
-          "displayName": "Previous"
+          "fieldName": "base_status",
+          "displayName": "Base"
          },
          {
-          "fieldName": "current_status",
-          "displayName": "Selected"
+          "fieldName": "compare_status",
+          "displayName": "Compare"
          },
          {
           "fieldName": "title",
           "displayName": "Title"
          },
          {
-          "fieldName": "observed",
-          "displayName": "Observed now"
+          "fieldName": "base_observed",
+          "displayName": "Observed (base)"
+         },
+         {
+          "fieldName": "compare_observed",
+          "displayName": "Observed (compare)"
          }
         ]
        },
        "frame": {
         "showTitle": true,
-        "title": "Tests whose status changed (empty: none changed, or no previous run of this mode)"
+        "title": "Every test in either run, changes first"
        }
       }
      },
      "position": {
       "x": 0,
-      "y": 2,
+      "y": 6,
       "width": 12,
-      "height": 9
+      "height": 10
      }
     }
    ]
@@ -2260,6 +2741,19 @@
         }
        },
        {
+        "name": "p_mode_compare_runs",
+        "query": {
+         "datasetName": "compare_runs",
+         "parameters": [
+          {
+           "name": "mode",
+           "keyword": "mode"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
         "name": "p_mode_compare",
         "query": {
          "datasetName": "compare",
@@ -2324,6 +2818,10 @@
          {
           "parameterName": "mode",
           "queryName": "p_mode_run_history"
+         },
+         {
+          "parameterName": "mode",
+          "queryName": "p_mode_compare_runs"
          },
          {
           "parameterName": "mode",
@@ -2422,19 +2920,6 @@
         }
        },
        {
-        "name": "p_run_compare",
-        "query": {
-         "datasetName": "compare",
-         "parameters": [
-          {
-           "name": "run",
-           "keyword": "run"
-          }
-         ],
-         "disaggregated": false
-        }
-       },
-       {
         "name": "p_run_inventory_summary",
         "query": {
          "datasetName": "inventory_summary",
@@ -2486,10 +2971,6 @@
          {
           "parameterName": "run",
           "queryName": "p_run_run_history"
-         },
-         {
-          "parameterName": "run",
-          "queryName": "p_run_compare"
          },
          {
           "parameterName": "run",

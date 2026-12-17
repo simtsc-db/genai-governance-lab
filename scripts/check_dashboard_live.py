@@ -5,6 +5,8 @@ test (src/lib/test_dashboard_sql.py, SQLite) can't show. Only SELECT / WITH stat
 1. Every dataset of src/dashboards/results.lvdash.json runs with its default parameters.
 2. Per mode: the RUN options are exactly the register's runs of that mode, newest first, every label unique; each
    label selects exactly its own run (selection, results); the run history has one row per run.
+4. Compare: its BASE RUN / COMPARE RUN options are every run (both modes), each label picks exactly its run (the
+   same label twice shows the same-run row); the defaults per MODE and the newest two runs, printed.
 3. The time conversion the dashboard uses (gen_dashboard.LOCAL) on literals: UTC instants around DST changes
    (Europe/Berlin, America/New_York) and in zones without DST, against Python's zoneinfo, in the warehouse's default
    session and, with databricks-sql-connector installed, in sessions whose time zone is UTC, Asia/Singapore,
@@ -83,7 +85,7 @@ def main():
 
     def ds(name, **params):
         sql = "".join(next(d for d in DASH["datasets"] if d["name"] == name)["queryLines"])
-        return q(sql, {k: params.get(k, "") for k in ("mode", "run", "run_id")})
+        return q(sql, {k: params.get(k, "") for k in ("mode", "run", "run_id", "base_run", "compare_run")})
 
     print("1. every dataset with its defaults")
     for d in DASH["datasets"]:
@@ -145,6 +147,32 @@ def main():
                         if got != want:
                             problems.append(f"session {tz}: {name} ({mode}) shows {got}, default session {want}")
                     print(f"  session {tz}: RUN options and run history equal the default session's")
+    print("4. Compare: BASE RUN / COMPARE RUN options, defaults, every label picks its own run, an explicit pair")
+    labels = [o["cmp_label"] for o in ds("compare_options")]
+    if len(labels) != len(reg) or len(set(labels)) != len(labels):
+        problems.append(f"compare options: {len(labels)} labels ({len(set(labels))} distinct), {len(reg)} runs")
+
+    def show(head, rows, what):
+        print(f"  {what}:")
+        for h in head:
+            print(f"    {h['role']}: {h['run']} [{h['status']}] {h['chosen_by']} PASS {h['pass']} FAIL {h['fail']} "
+                  f"SKIP {h['skip']} MISSING {h['missing']}{' NOTE ' + h['note'] if h['note'] else ''}")
+        counts = {}
+        for r in rows:
+            counts[r["change"]] = counts.get(r["change"], 0) + 1
+        print(f"    changes: {counts}")
+    for mode in [""] + sorted({r["m"] for r in reg}):
+        show(ds("compare_runs", mode=mode), ds("compare", mode=mode), f"defaults (MODE {mode or 'empty'})")
+    for label, r in zip(labels, reg):
+        head = ds("compare_runs", compare_run=label, base_run=label)
+        if [(h["run_id"], h["chosen_by"]) for h in head] != [(r["run_id"], "picked")] * 2:
+            problems.append(f"compare: label {label!r} picks {[h['run_id'] for h in head]}, expected {r['run_id']}")
+        same = ds("compare", compare_run=label, base_run=label)
+        if [x["change"] for x in same] != [G.SAME_RUN]:
+            problems.append(f"compare: same run {label!r} shows {len(same)} rows, not the same-run row")
+    if len(labels) >= 2:
+        show(ds("compare_runs", base_run=labels[1], compare_run=labels[0]),
+             ds("compare", base_run=labels[1], compare_run=labels[0]), f"picked {labels[1]!r} -> {labels[0]!r}")
     for p in problems:
         print("FAIL", p)
     print("check_dashboard_live:", "FAILED" if problems else "clean", f"({len(problems)} problem(s))")

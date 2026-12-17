@@ -3,7 +3,8 @@ generated dataset SQL runs on an in-memory SQLite database (the Spark functions 
 functions). Regressions: every run of the selected mode is an option, newest first, an unfinished one too; every label
 names exactly one run (two runs in the same second, a repeated DST hour) and selecting it shows that run; the empty
 default is the latest finished run of the mode; times are shown in the latest run's display zone (UTC when it has
-none); an unfinished run's results are marked partial.
+none); an unfinished run's results are marked partial. Compare: any two runs (BASE RUN / COMPARE RUN, either mode),
+its defaults, the same run picked twice, a test in only one run.
 
 What SQLite can't show, and how it is covered instead:
 * Session time zones and Spark's own timestamp functions. Here `convert_timezone(..., timestampadd(MICROSECOND,
@@ -12,8 +13,8 @@ What SQLite can't show, and how it is covered instead:
   it is correct on Databricks under any session time zone (incl. DST gaps and overlaps) is checked live, read-only,
   by scripts/check_dashboard_live.py.
 * QUALIFY, FULL OUTER JOIN (SQLite 3.31), IS DISTINCT FROM, left(): rewritten to equivalents (QUALIFY -> a filtered
-  subquery; FULL -> LEFT, equal here because every fixture result is a catalogue test and compared runs share the
-  catalogue). The rewrites are listed in _sqlite().
+  subquery; FULL -> LEFT, equal here because every fixture result is a catalogue test; Compare joins the two runs
+  without FULL OUTER JOIN, so a test in only one of them is covered). The rewrites are listed in _sqlite().
 * Lakeview itself (filter widgets, caching, rendering): not testable offline.
 """
 import datetime as dt
@@ -93,7 +94,7 @@ def _sqlite(sql, with_tz_column=True):
 
 def _query(db, name, with_tz_column=True, **params):
     sql = _sqlite(_sql(name), with_tz_column)
-    args = {k: params.get(k, "") for k in ("mode", "run", "run_id") if ":" + k in sql}
+    args = {k: params.get(k, "") for k in ("mode", "run", "run_id", "base_run", "compare_run") if ":" + k in sql}
     cur = db.execute(sql, args)
     names = [c[0] for c in cur.description]
     return [dict(zip(names, row)) for row in cur.fetchall()]
@@ -136,8 +137,10 @@ def test_dsql_two_runs_in_the_same_second_each_select_their_own_run():
         assert [s["run_id"] for s in _query(db, "selection", run=label)] == [rid]
         got = {(r["test_id"], r["persona"]): r for r in _query(db, "results", run=label)}
         assert got[("A-01", "clinician")]["status"] == status and got[("A-01", "clinician")]["suite_run_id"] == rid
-    cmp = _query(db, "compare", run=opts[0])                             # the later of the two vs the earlier
-    assert [(c["test_id"], c["previous_status"], c["current_status"]) for c in cmp] == [("A-01", "PASS", "FAIL")]
+    cmp = _query(db, "compare")                                          # default: the later vs the earlier
+    assert [(c["test_id"], c["base_status"], c["compare_status"], c["change"]) for c in cmp] == \
+        [("A-01", "PASS", "FAIL", "new FAIL"), ("P-01", "MISSING", "MISSING", "unchanged")]   # changes first
+    assert [c["changed"] for c in cmp] == [1, 0]
 
 
 def test_dsql_colliding_tags_use_the_whole_run_id():
@@ -195,11 +198,97 @@ def test_dsql_unfinished_run_is_selectable_and_marked_partial():
     assert got["P-01"]["status"] == "PASS"                                 # recorded so far
     assert got["A-01"]["status"] == "MISSING"
     assert got["A-01"]["observed"] == "not recorded yet: this run is unfinished (partial results)"
-    cmp = {c["test_id"]: c for c in _query(db, "compare", run=opts[0])}
-    assert cmp["A-01"]["change"] == "not recorded yet (run unfinished)" and "P-01" not in cmp
+    cmp = {c["test_id"]: c for c in _query(db, "compare", compare_run="LAB · " + opts[0])}
+    assert cmp["A-01"]["change"] == "not recorded yet (unfinished run)" and cmp["P-01"]["change"] == "unchanged"
+    head = _query(db, "compare_runs", compare_run="LAB · " + opts[0])
+    assert head[1]["run_id"] == "suite-r-run001" and head[1]["status"] == "RUNNING (unfinished: partial results)"
+    assert head[0]["run_id"] == TWO_LAB[1]["run_id"]                      # base: the finished LAB run before it
     hist = _query(db, "run_history")
     assert hist[0]["status"] == "RUNNING (unfinished: partial results)" and hist[0]["run_finished"] is None
     # a finished run's missing result keeps its own wording
     fin = {r["test_id"]: r for r in _query(_db(TWO_LAB, res[2:], CAT), "results")}
     assert fin["A-01"]["observed"].startswith("no result in this run")
     assert [o["run_label"] for o in _query(db, "run_options", mode="AUDIT")] == ["2026-12-16 09:00 UTC · aud001"]
+
+
+CMP_CAT = CAT + [("S-01", "clinician", 5, "Serving", "allowed", "demo", "persona"),
+                 ("O-01", "admin", 7, "Audit log", "on", "audit", "audit")]
+CMP_RUNS = [_run("suite-a-aud001", "AUDIT", "2026-12-15 09:00:00", "2026-12-15 09:05:00", tz="Asia/Singapore"),
+            _run("suite-l-lab001", "LAB", "2026-12-16 03:00:00", "2026-12-16 03:20:00", tz="Asia/Singapore"),
+            _run("suite-a-aud002", "AUDIT", "2026-12-16 06:00:00", "2026-12-16 06:05:00", tz="Asia/Singapore"),
+            _run("suite-l-lab002", "LAB", "2026-12-16 10:16:37", "2026-12-16 10:35:11", tz="Asia/Singapore")]
+
+
+def _res(run, test, persona, status):
+    return (run, test, persona, 1, test, status, f"{status.lower()} in {run[-6:]}", "2026-12-16 11:00:00")
+
+
+CMP_RES = [_res("suite-l-lab001", "A-01", "clinician", "PASS"), _res("suite-l-lab001", "P-01", "admin", "FAIL"),
+           _res("suite-l-lab001", "S-01", "clinician", "PASS"),
+           _res("suite-l-lab002", "A-01", "clinician", "FAIL"), _res("suite-l-lab002", "P-01", "admin", "PASS"),
+           _res("suite-l-lab002", "S-01", "clinician", "SKIP"),
+           _res("suite-a-aud001", "P-01", "admin", "PASS"), _res("suite-a-aud001", "O-01", "admin", "PASS"),
+           _res("suite-a-aud002", "P-01", "admin", "PASS"), _res("suite-a-aud002", "O-01", "admin", "FAIL")]
+
+
+def _cmp(db, **kw):
+    return {(c["test_id"], c["persona"]): c for c in _query(db, "compare", **kw)}
+
+
+def test_dsql_compare_options_are_every_run_of_both_modes_newest_first():
+    opts = [o["cmp_label"] for o in _query(_db(CMP_RUNS), "compare_options")]
+    assert opts == ["LAB · 2026-12-16 18:16 Asia/Singapore · lab002",
+                    "AUDIT · 2026-12-16 14:00 Asia/Singapore · aud002",
+                    "LAB · 2026-12-16 11:00 Asia/Singapore · lab001",
+                    "AUDIT · 2026-12-15 17:00 Asia/Singapore · aud001"]
+
+
+def test_dsql_compare_defaults_latest_of_the_mode_and_the_run_before_it():
+    db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
+    head = _query(db, "compare_runs")                                     # install has LAB runs: LAB
+    assert [(h["role"], h["run_id"], h["chosen_by"]) for h in head] == \
+        [("Base run", "suite-l-lab001", "default"), ("Compare run", "suite-l-lab002", "default")]
+    assert head[1]["mode"] == "LAB" and head[1]["pass"] == 1 and head[1]["fail"] == 1 and head[1]["skip"] == 1
+    assert head[0]["note"] is None
+    rows = _query(db, "compare")
+    assert [(r["test_id"], r["change"]) for r in rows] == \
+        [("A-01", "new FAIL"), ("P-01", "fixed"), ("S-01", "newly SKIP")]   # changes first
+    assert rows[0]["base_observed"] == "pass in lab001" and rows[0]["compare_observed"] == "fail in lab002"
+    audit = _query(db, "compare_runs", mode="AUDIT")                       # MODE sets the defaults
+    assert [h["run_id"] for h in audit] == ["suite-a-aud001", "suite-a-aud002"]
+    assert {k[0]: c["change"] for k, c in _cmp(db, mode="AUDIT").items()} == {"O-01": "new FAIL", "P-01": "unchanged"}
+    assert _query(db, "compare", compare_run="no such run")[0]["compare_status"] == "FAIL"   # unknown: default
+
+
+def test_dsql_compare_two_picked_runs_of_different_modes():
+    db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
+    opts = [o["cmp_label"] for o in _query(db, "compare_options")]
+    kw = dict(base_run=opts[3], compare_run=opts[2])                       # AUDIT aud001 -> LAB lab001
+    head = _query(db, "compare_runs", **kw)
+    assert [(h["mode"], h["run_id"], h["chosen_by"]) for h in head] == \
+        [("AUDIT", "suite-a-aud001", "picked"), ("LAB", "suite-l-lab001", "picked")]
+    got = _cmp(db, **kw)
+    assert got[("P-01", "admin")]["change"] == "new FAIL"
+    assert got[("A-01", "clinician")]["change"] == "only in compare run"   # LAB-only test
+    assert got[("A-01", "clinician")]["base_status"] is None
+    assert got[("O-01", "admin")]["change"] == "only in base run"          # AUDIT-only test
+    assert got[("O-01", "admin")]["compare_status"] is None
+    # a picked base newer than the compare run, and only the base picked (compare: the default)
+    assert [h["run_id"] for h in _query(db, "compare_runs", base_run=opts[1])] == ["suite-a-aud002", "suite-l-lab002"]
+
+
+def test_dsql_compare_same_run_and_no_base_run_say_so():
+    db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
+    lab2 = "LAB · 2026-12-16 18:16 Asia/Singapore · lab002"
+    rows = _query(db, "compare", base_run=lab2, compare_run=lab2)
+    assert [(r["test_id"], r["change"]) for r in rows] == [(None, "same run selected: Base run and Compare run are "
+                                                                   "one run; pick two different runs")]
+    head = _query(db, "compare_runs", base_run=lab2, compare_run=lab2)
+    assert [h["run_id"] for h in head] == ["suite-l-lab002"] * 2 and head[0]["note"].startswith("same run selected")
+    first = "LAB · 2026-12-16 11:00 Asia/Singapore · lab001"                # the first LAB run has no base
+    assert [r["change"] for r in _query(db, "compare", compare_run=first)] == \
+        ["no base run: no finished run of this mode before the compare run; pick a Base run"]
+    head = _query(db, "compare_runs", compare_run=first)
+    assert head[0]["run_id"] is None and head[0]["run"].startswith("no base run")
+    assert head[1]["run_id"] == "suite-l-lab001"
+    assert head[0]["status"] is None and head[0]["pass"] is None and head[1]["status"] == "SUCCESS"

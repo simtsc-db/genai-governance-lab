@@ -93,8 +93,10 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
   seq, git commit, warehouse, display time zone, counts). The dashboard shows times in the bundle variable
   `display_timezone` (default `Asia/Singapore`). Its two filters, **MODE** and **RUN** (any run of the mode, by its
   start time and run ID tag), default to the latest finished run of the install's mode; pages: Overview (latest AUDIT
-  and LAB side by side), Run history (tests per status over time), Results, Compare (vs the previous run of the same
-  mode). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview caches results for up to 24 hours).
+  and LAB side by side), Run history (tests per status over time), Results, Compare (any two runs of either mode,
+  picked with the page's own BASE RUN and COMPARE RUN filters; empty: the latest finished run of the MODE and the run
+  of its mode before it; changes first). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview
+  caches results for up to 24 hours).
 * `lab` run: personas → setup → three persona jobs → collect → audit →
   results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
   the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (Git folder: the

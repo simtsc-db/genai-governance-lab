@@ -194,8 +194,16 @@ def test_rm_dashboard_has_exactly_two_global_filters():
     widgets = [l["widget"] for l in filt["layout"]]
     assert [w["spec"]["frame"]["title"] for w in widgets] == ["MODE", "RUN"]
     assert all(w["spec"]["widgetType"] == "filter-single-select" for w in widgets)
-    for p in DASH["pages"]:            # no other global filter; one page filter: the Inventory page's Category
-        if p["name"] != "filters":
+    for p in DASH["pages"]:            # no other global filter; page filters: Inventory's Category, Compare's pickers
+        if p["name"] == "compare":
+            page_filters = [l["widget"] for l in p["layout"] if l["widget"].get("spec", {}).get("widgetType",
+                                                                                               "").startswith("filter")]
+            assert [w["spec"]["frame"]["title"] for w in page_filters] == ["BASE RUN", "COMPARE RUN", "Change"]
+            for w, kw in zip(page_filters, ("base_run", "compare_run")):
+                assert {q["query"]["datasetName"] for q in w["queries"] if "parameters" in q["query"]} == \
+                    {"compare", "compare_runs"} == set(S_PARAM(kw))
+                assert w["queries"][0]["query"]["datasetName"] == "compare_options"
+        elif p["name"] != "filters":
             page_filters = [l["widget"] for l in p["layout"]
                             if str(l["widget"].get("spec", {}).get("widgetType", "")).startswith(("filter", "range"))]
             if p["name"] == "inventory":
@@ -210,21 +218,25 @@ def test_rm_dashboard_has_exactly_two_global_filters():
         enc = w["spec"]["encodings"]["fields"]
         assert {e.get("parameterName") for e in enc if "parameterName" in e} == {kw}
         bound = {q["query"]["datasetName"] for q in w["queries"] if "parameters" in q["query"]}
-        assert bound == set(S_PARAM())
+        assert bound == set(S_PARAM(kw))
         assert any(q["query"]["datasetName"] == opts and "fields" in q["query"] for q in w["queries"])
-    # every parameterized dataset declares mode / run / run_id, default empty (= the latest)
+    assert set(S_PARAM("mode")) == set(S_PARAM("run")) | {"compare", "compare_runs"}   # RUN: not on Compare
+    # every parameterized dataset declares mode / run / run_id (Compare's: mode / base_run / compare_run), default
+    # empty (= the default run)
     for d in DASH["datasets"]:
-        if d["name"] in S_PARAM():
+        if "parameters" in d:
+            kws = ("mode", "base_run", "compare_run") if d["name"] in ("compare", "compare_runs") else \
+                ("mode", "run", "run_id")
             assert [(p["keyword"], p["defaultSelection"]["values"]["values"]) for p in d["parameters"]] == \
-                [("mode", [{"value": ""}]), ("run", [{"value": ""}]), ("run_id", [{"value": ""}])]
+                [(k, [{"value": ""}]) for k in kws]
 
 
-def S_PARAM():
+def S_PARAM(keyword):
     import importlib.util
     spec = importlib.util.spec_from_file_location("gen_dashboard", os.path.join(REPO, "scripts", "gen_dashboard.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    return m.PARAM_DATASETS
+    return m.param_datasets(keyword)
 
 
 def _sql(name):
@@ -255,9 +267,9 @@ def test_rm_dashboard_run_label_defaults_and_cascade():
     assert "WHEN c.n = 1 AND r.run_id = c.run_id THEN 1" in runs
     # modes of earlier versions (audit / demo) are read as AUDIT / LAB
     assert "WHEN 'DEMO' THEN 'LAB'" in runs
-    # Overview: latest per mode, not filtered; Compare: against the previous run of the same mode
+    # Overview: latest per mode, not filtered; Compare: its default base is the run of the same mode before it
     assert "parameters" not in next(d for d in DASH["datasets"] if d["name"] == "overview")
-    assert "(r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))" in _sql("compare")
+    assert "(l.started_at < c.started_at OR (l.started_at = c.started_at AND l.run_id < c.run_id))" in _sql("compare")
     # the runner reads the same results dataset, by run ID or the latest of its mode
     assert R.results_query(DASH).startswith(runs) and R.result_args("AUDIT") == {"mode": "AUDIT", "run": "",
                                                                                    "run_id": ""}
@@ -455,7 +467,7 @@ def test_rm_run_history_chart_is_time_by_status():
     its fixed color and marker shape, a legend, a tooltip; MODE filters it (run_history is a parameterized dataset)."""
     hist = next(p for p in DASH["pages"] if p["name"] == "history")
     w = next(l["widget"] for l in hist["layout"] if l["widget"]["name"] == "hist_trend")
-    assert w["queries"][0]["query"]["datasetName"] == "run_history" and "run_history" in S_PARAM()
+    assert w["queries"][0]["query"]["datasetName"] == "run_history" and "run_history" in S_PARAM("mode")
     vl = json.loads(w["spec"]["jsonSpec"]["spec"])
     assert vl["encoding"]["x"] == {"field": "started_iso", "type": "temporal", "title": "Run start (display time zone)",
                                    "axis": {"format": "%Y-%m-%d %H:%M", "labelAngle": 0, "labelOverlap": True}}
