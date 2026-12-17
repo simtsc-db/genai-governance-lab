@@ -237,7 +237,7 @@ def _cmp(db, **kw):
 
 
 def test_dsql_compare_options_are_every_run_of_both_modes_newest_first():
-    opts = [o["cmp_label"] for o in _query(_db(CMP_RUNS), "compare_options")]
+    opts = [o["cmp_label"] for o in _query(_db(CMP_RUNS), "compare_run_options")]
     assert opts == ["LAB · 2026-12-16 18:16 Asia/Singapore · lab002",
                     "AUDIT · 2026-12-16 14:00 Asia/Singapore · aud002",
                     "LAB · 2026-12-16 11:00 Asia/Singapore · lab001",
@@ -264,7 +264,7 @@ def test_dsql_compare_defaults_latest_of_the_mode_and_the_run_before_it():
 
 def test_dsql_compare_two_picked_runs_of_different_modes():
     db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
-    opts = [o["cmp_label"] for o in _query(db, "compare_options")]
+    opts = [o["cmp_label"] for o in _query(db, "compare_run_options")]
     kw = dict(base_run=opts[3], compare_run=opts[2])                       # AUDIT aud001 -> LAB lab001
     head = _query(db, "compare_runs", **kw)
     assert [(h["mode"], h["run_id"], h["chosen_by"]) for h in head] == \

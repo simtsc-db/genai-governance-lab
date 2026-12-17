@@ -552,8 +552,44 @@
    ]
   },
   {
-   "name": "compare_options",
-   "displayName": "Every run, both modes, newest first (BASE RUN / COMPARE RUN options)",
+   "name": "base_run_options",
+   "displayName": "Every run, both modes, newest first (BASE RUN options)",
+   "queryLines": [
+    "WITH reg AS (\n",
+    "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
+    "), zone AS (\n",
+    "  SELECT coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz\n",
+    "), runs0 AS (\n",
+    "  SELECT r.run_id, r.started_at, r.finished_at, r.status, r.run_by, r.started_from, r.warehouse, r.git_commit,\n",
+    "         r.bundle_seq, r.n_pass, r.n_fail, r.n_skip, r.n_manual, r.n_info, r.n_pending, r.n_missing,\n",
+    "         CASE upper(r.mode) WHEN 'LAB' THEN 'LAB' WHEN 'DEMO' THEN 'LAB' ELSE 'AUDIT' END AS run_mode,\n",
+    "         z.tz AS display_tz,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.started_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS started_local,\n",
+    "         convert_timezone('UTC', z.tz, timestampadd(MICROSECOND, unix_micros(r.finished_at), TIMESTAMP_NTZ'1970-01-01 00:00:00')) AS finished_local,\n",
+    "         (r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished,\n",
+    "         coalesce(n.n, 0) AS n_results\n",
+    "  FROM reg r CROSS JOIN zone z\n",
+    "  LEFT JOIN (SELECT run_id, count(*) AS n FROM test_results GROUP BY run_id) n ON n.run_id = r.run_id\n",
+    "), runs1 AS (\n",
+    "  SELECT *, concat(substr(string(started_local), 1, 16), ' ', display_tz) AS start_label,\n",
+    "         count(*) OVER (PARTITION BY substr(string(started_local), 1, 16), substr(run_id, -6)) AS same_tag\n",
+    "  FROM runs0\n",
+    "), runs AS (\n",
+    "  SELECT *, concat(start_label, ' \u00b7 ', CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END,\n",
+    "                   CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label,\n",
+    "         CASE WHEN finished AND coalesce(status, 'SUCCESS') = 'SUCCESS' THEN 0 WHEN finished THEN 1 ELSE 2 END AS default_class,\n",
+    "         row_number() OVER (PARTITION BY run_mode ORDER BY CASE WHEN finished AND coalesce(status, 'SUCCESS') = 'SUCCESS' THEN 0 WHEN finished THEN 1 ELSE 2 END, started_at DESC, run_id DESC)\n",
+    "           AS default_rank\n",
+    "  FROM runs1\n",
+    "), labeled AS (\n",
+    "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
+    ")\n",
+    "SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC\n"
+   ]
+  },
+  {
+   "name": "compare_run_options",
+   "displayName": "Every run, both modes, newest first (COMPARE RUN options)",
    "queryLines": [
     "WITH reg AS (\n",
     "  SELECT *, get_json_object(to_json(struct(*)), '$.display_timezone') AS run_tz FROM suite_runs\n",
@@ -1844,7 +1880,7 @@
        {
         "name": "opts_cmp_base",
         "query": {
-         "datasetName": "compare_options",
+         "datasetName": "base_run_options",
          "fields": [
           {
            "name": "cmp_label",
@@ -1921,7 +1957,7 @@
        {
         "name": "opts_cmp_compare",
         "query": {
-         "datasetName": "compare_options",
+         "datasetName": "compare_run_options",
          "fields": [
           {
            "name": "cmp_label",

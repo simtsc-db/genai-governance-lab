@@ -151,7 +151,9 @@ def main():
                             problems.append(f"session {tz}: {name} ({mode}) shows {got}, default session {want}")
                     print(f"  session {tz}: RUN options and run history equal the default session's")
     print("4. Compare: BASE RUN / COMPARE RUN options, defaults, every label picks its own run, an explicit pair")
-    labels = [o["cmp_label"] for o in ds("compare_options")]
+    labels = [o["cmp_label"] for o in ds("compare_run_options")]
+    if [o["cmp_label"] for o in ds("base_run_options")] != labels:
+        problems.append("compare options: BASE RUN and COMPARE RUN list different runs")
     if len(labels) != len(reg) or len(set(labels)) != len(labels):
         problems.append(f"compare options: {len(labels)} labels ({len(set(labels))} distinct), {len(reg)} runs")
 
