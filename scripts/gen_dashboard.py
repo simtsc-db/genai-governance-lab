@@ -285,8 +285,14 @@ NO_BASE = "no base run: no finished run of this mode before the compare run; pic
 # normalisation): the same status with a different observation (FAIL 'error A' -> FAIL 'error B') is 'other change'.
 CHANGES = ["new FAIL", "fixed", "newly SKIP", "only in base run", "only in compare run", "other change",
            "not recorded yet (unfinished run)", "unchanged"]
-SQL["compare_options"] = RUNS + CMP_LABEL + """
+# The options of BASE RUN and of COMPARE RUN: the same query, but one dataset per picker. A filter's selection filters
+# every widget of its page on the dataset of its options field, except the filter itself; with one shared options
+# dataset each picker's selection (empty by default) filtered the other picker's options to that label: no options.
+CMP_OPTIONS = RUNS + CMP_LABEL + """
 SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC"""
+CMP_PICKERS = (("cmp_base", "BASE RUN", "base_run"), ("cmp_compare", "COMPARE RUN", "compare_run"))
+for _, _, kw in CMP_PICKERS:
+    SQL[f"{kw}_options"] = CMP_OPTIONS
 SQL["compare_runs"] = RUNS + CMP_PICK + RUN_COUNTS + """, roles AS (
   SELECT 'Base run' AS role, 1 AS ord UNION ALL SELECT 'Compare run' AS role, 2 AS ord
 ), both_runs AS (
@@ -374,7 +380,8 @@ DATASETS = [dataset("results", "Results of the selected run (MISSING / PENDING s
             dataset("run_options", "Runs of the selected mode, newest first (RUN filter options)", RUN_PARAMS),
             dataset("overview", "Latest AUDIT and LAB run"),
             dataset("run_history", "Runs of the selected mode", RUN_PARAMS),
-            dataset("compare_options", "Every run, both modes, newest first (BASE RUN / COMPARE RUN options)"),
+            *[dataset(f"{kw}_options", f"Every run, both modes, newest first ({title} options)")
+              for _, title, kw in CMP_PICKERS],
             dataset("compare_runs", "Compare: the base run and the compare run", CMP_PARAMS),
             dataset("compare", "Compare: every test in either run, its status in each and the change", CMP_PARAMS),
             dataset("inventory_summary", "Configuration inventory of the selected run: one row per check", RUN_PARAMS),
@@ -529,10 +536,9 @@ PAGES = [
                                                                                    "height": 9})]},
     {"name": "compare", "displayName": "Compare", "pageType": "PAGE_TYPE_CANVAS", "layoutVersion": "GRID_V1",
      "layout": [
-         {**param_filter("cmp_base", "BASE RUN", "base_run", "compare_options", "cmp_label"),
-          "position": {"x": 0, "y": 0, "width": 4, "height": 2}},
-         {**param_filter("cmp_compare", "COMPARE RUN", "compare_run", "compare_options", "cmp_label"),
-          "position": {"x": 4, "y": 0, "width": 4, "height": 2}},
+         *[{**param_filter(name, title, kw, f"{kw}_options", "cmp_label"),
+            "position": {"x": 4 * i, "y": 0, "width": 4, "height": 2}}
+           for i, (name, title, kw) in enumerate(CMP_PICKERS)],
          page_filter("cmp_change", "Change", "change", ("compare",), {"x": 8, "y": 0, "width": 4, "height": 2}),
          text("cmp_note", ["Any two runs, either mode. Empty COMPARE RUN: the latest successful run of the MODE "
                            "filter's mode. Empty BASE RUN: the successful run of the compare run's mode before it "

@@ -204,7 +204,7 @@ def test_rm_dashboard_has_exactly_two_global_filters():
             for w, kw in zip(page_filters, ("base_run", "compare_run")):
                 assert {q["query"]["datasetName"] for q in w["queries"] if "parameters" in q["query"]} == \
                     {"compare", "compare_runs"} == set(S_PARAM(kw))
-                assert w["queries"][0]["query"]["datasetName"] == "compare_options"
+                assert w["queries"][0]["query"]["datasetName"] == f"{kw}_options"
         elif p["name"] != "filters":
             page_filters = [l["widget"] for l in p["layout"]
                             if str(l["widget"].get("spec", {}).get("widgetType", "")).startswith(("filter", "range"))]
@@ -231,6 +231,48 @@ def test_rm_dashboard_has_exactly_two_global_filters():
                 ("mode", "run", "run_id")
             assert [(p["keyword"], p["defaultSelection"]["values"]["values"]) for p in d["parameters"]] == \
                 [(k, [{"value": ""}]) for k in kws]
+
+
+def test_rm_compare_pickers_each_have_their_own_options_dataset():
+    """BASE RUN / COMPARE RUN follow the working RUN filter pattern: a single-select whose options are the cmp_label
+    field of a dataset no other widget uses, plus the parameter on compare and compare_runs. A filter's selection
+    filters every widget of its page on the dataset of its options field (not the filter itself), so with one shared
+    options dataset each picker's selection (empty by default) emptied the other's options."""
+    page = next(p for p in DASH["pages"] if p["name"] == "compare")
+    widgets = [l["widget"] for l in page["layout"]]
+    by_name = {w["name"]: w for w in widgets}
+    datasets = {d["name"]: d for d in DASH["datasets"]}
+    for name, title, kw in (("filter_cmp_base", "BASE RUN", "base_run"),
+                            ("filter_cmp_compare", "COMPARE RUN", "compare_run")):
+        w = by_name[name]
+        assert w["spec"]["widgetType"] == "filter-single-select" and w["spec"]["frame"]["title"] == title
+        opts = f"{kw}_options"
+        assert w["queries"][0] == {"name": f"opts_{name[len('filter_'):]}", "query": {
+            "datasetName": opts, "fields": [{"name": "cmp_label", "expression": "`cmp_label`"}],
+            "disaggregated": False}}
+        enc = w["spec"]["encodings"]["fields"]
+        assert enc[0] == {"fieldName": "cmp_label", "displayName": title, "queryName": w["queries"][0]["name"]}
+        assert [e["parameterName"] for e in enc[1:]] == [kw, kw]
+        assert {q["query"]["datasetName"] for q in w["queries"][1:]} == {"compare_runs", "compare"}
+        assert all(q["query"]["parameters"] == [{"name": kw, "keyword": kw}] for q in w["queries"][1:])
+        assert "parameters" not in datasets[opts]                     # the options don't depend on any picker
+        others = {q["query"]["datasetName"] for o in widgets if o is not w for q in o.get("queries", ())}
+        assert opts not in others, opts                               # no other picker filters these options
+    assert datasets["base_run_options"]["queryLines"] == datasets["compare_run_options"]["queryLines"]
+    assert "compare_options" not in datasets
+    # the same rule everywhere: a filter's options dataset is used by no other widget of its page, and a global
+    # filter's by no widget at all except that filter
+    glob = [l["widget"] for p in DASH["pages"] if p["pageType"] == "PAGE_TYPE_GLOBAL_FILTERS" for l in p["layout"]]
+    for p in DASH["pages"]:
+        ws = [l["widget"] for l in p["layout"]]
+        for w in ws:
+            if w.get("spec", {}).get("widgetType") != "filter-single-select":
+                continue
+            opts = {q["query"]["datasetName"] for q in w["queries"] if "fields" in q["query"]}
+            scope = [o for pp in DASH["pages"] for l in pp["layout"] for o in [l["widget"]]] if w in glob else ws
+            used = {q["query"]["datasetName"] for o in scope if o is not w for q in o.get("queries", ())
+                    if "fields" in q["query"]}
+            assert not opts & used, (w["name"], opts & used)
 
 
 def S_PARAM(keyword):
