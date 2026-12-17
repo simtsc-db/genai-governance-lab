@@ -1036,29 +1036,40 @@ def acl_teardown_action(rec: dict, live_levels) -> tuple:
     return "unresolved", f"live entry is now {levels}, not the recorded {want}: manual review"
 
 
-def receipted_acl(receipts: list, role: str, principal_id, level: str) -> dict | None:
-    """The active ACL receipt for exactly this entry: object|ID|role, the principal's immutable ID (group SCIM ID or
-    application ID) and the level, with valid before/after proof. None if there is none."""
+def receipted_acl(receipts: list, role: str, principal_id) -> dict | None:
+    """ANY ACL receipt, in any state, for this entry's key: object|ID|role and the principal's immutable ID (group SCIM
+    ID or application ID). This is exactly the key IdentityStore.add_receipt refuses a second receipt for, so a grant
+    is only ever chosen when its receipt can be written. None if there is none."""
     for r in receipts:
-        if (r.get("kind") == "acl" and r.get("state") == "active" and r.get("role") == role
-                and str(r.get("scim_id")) == str(principal_id) and acl_level(r) == level and receipt_proof_ok(r)):
+        if r.get("kind") == "acl" and r.get("role") == role and str(r.get("scim_id")) == str(principal_id):
             return r
     return None
 
 
 def acl_grant_action(receipt: dict | None, live_levels: list, level: str) -> tuple:
-    """What a run does with one ACL entry it needs. receipt: receipted_acl() for exactly this entry, or None;
-    live_levels: the principal's direct (non-inherited) levels on the object now.
+    """What a run does with one ACL entry it needs, decided BEFORE any permission is written. receipt: receipted_acl()
+    for this entry's key (any state), or None; live_levels: the principal's direct (non-inherited) levels now.
     -> ('grant' | 'restore' | 'present' | 'keep' | 'stop', why)
        grant    no receipt, no entry: add it with a new receipt
-       restore  receipt, no entry (a bundle redeploy rewrote the ACL): add it again, keep the receipt (no second one)
-       present  receipt, entry exactly at the recorded level: nothing to do
+       restore  active receipt of this level with valid proof, no entry (a bundle redeploy rewrote the ACL): add it
+                again, keep the receipt (no second one)
+       present  active receipt, entry exactly at the recorded level: nothing to do
        keep     no receipt, an entry exists: not the lab's, never adopted or changed
-       stop     receipt, entry at another level: not the lab's to change"""
+       stop     a receipt that isn't active (deleted, unresolved, pending removal: an uninstall decided it), whose
+                level or proof doesn't match, or an entry at another level: nothing is written, manual review.
+                The store defines no re-activation of a receipt, so none is attempted."""
     levels = sorted(live_levels or [])
     if receipt is None:
         return ("keep", "an entry the lab didn't add: kept as it is, not recorded") if levels else \
             ("grant", "absent: added with a receipt")
+    state = str(receipt.get("state") or "")
+    if state != "active":
+        return "stop", (f"its receipt is {state or 'without a state'} ({receipt.get('note') or 'no note'}), not active: "
+                        "not granted again (a second receipt is refused); finish the uninstall or resolve by hand")
+    if acl_level(receipt) != level or not receipt_proof_ok(receipt):
+        return "stop", (f"its receipt records {acl_level(receipt)}"
+                        f"{'' if receipt_proof_ok(receipt) else ' without valid before/after proof'}, not a provable "
+                        f"{level}: not granted, manual review")
     if not levels:
         return "restore", f"receipted {level} entry removed by a redeploy: restored, the receipt kept"
     if levels == [level]:
@@ -3585,7 +3596,8 @@ class Runner:
         as the personas). Added only where the group has no direct entry yet, each with a before/after receipt that
         uninstall uses to remove exactly that entry. A bundle redeploy rewrites the warehouse ACL from the bundle's
         permissions and drops these entries: an entry with an active receipt for exactly this warehouse, group ID and
-        level is then added again under that receipt (no second receipt). Returns the groups newly added."""
+        level is then added again under that receipt (no second receipt). Any receipt for the entry that isn't active
+        (deleted, unresolved, pending) stops the run before anything is written. Returns the groups newly added."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
         self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the warehouse is this sealed job's warehouse_id
         wid = self.warehouse()
@@ -3597,13 +3609,13 @@ class Runner:
             before = self.principal_levels("warehouses", wid, "group", g)
             if before is None:
                 raise Stop(f"warehouse {wid} not found while granting CAN_USE")
-            if before and not any(r.get("role") == key and r.get("state") == "active" for r in receipts):
+            if before and not any(r.get("kind") == "acl" and r.get("role") == key for r in receipts):
                 continue                                  # an entry the lab didn't add: kept as it is, not recorded
             named = groups_named(self.w, g)
             if len(named) != 1:
                 raise Stop(f"{len(named)} workspace groups are named {g}: the CAN_USE entry can't be tied to one")
             gid = named[0][0]
-            act, why = acl_grant_action(receipted_acl(receipts, key, gid, "CAN_USE"), before, "CAN_USE")
+            act, why = acl_grant_action(receipted_acl(receipts, key, gid), before, "CAN_USE")
             if act == "stop":
                 raise Stop(f"CAN_USE on warehouse {wid} for {g}: {why}")
             if act in ("keep", "present"):
@@ -3626,14 +3638,14 @@ class Runner:
         return added
 
     def receipted_acl_plan(self, dep: Deployment) -> list:
-        """Read only, for preflight: [(status, detail)] for every active ACL receipt on the run's warehouse or notebook
-        folder whose live entry a redeploy removed (run restores it under the receipt) or that is now at another level
-        (run stops: not the lab's to change). [] when nothing differs or no identity store exists yet."""
+        """Read only, for preflight: [(status, detail)] for every ACL receipt on the run's warehouse or notebook folder
+        whose live entry a redeploy removed (run restores it under the receipt), or that run stops on (a receipt that
+        isn't active, or an entry now at another level). [] when nothing differs or no identity store exists yet."""
         try:
             st = self.store(dep)
             if not st.open(create=False):
                 return []
-            receipts = [r for r in st.receipts() if r.get("kind") == "acl" and r.get("state") == "active"]
+            receipts = [r for r in st.receipts() if r.get("kind") == "acl"]
             if not receipts:
                 return []
             objects = {("warehouses", str(self.warehouse()))}
@@ -3683,7 +3695,8 @@ class Runner:
     def grant_source_read(self, apps: dict, st: IdentityStore) -> list:
         """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt. An entry
         with an active receipt for exactly this folder, application ID and level that a redeploy removed is added again
-        under that receipt (no second receipt). Returns the personas newly added."""
+        under that receipt (no second receipt); a receipt that isn't active stops the run before anything is written.
+        Returns the personas newly added."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
         self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the folder of this sealed job's notebooks
         root, otype, oid = self._source_object()
@@ -3694,7 +3707,7 @@ class Runner:
         for p, a in apps.items():
             key = f"{otype}|{oid}|{p}"
             before = self.sp_direct_levels(otype, oid, a) or []
-            act, why = acl_grant_action(receipted_acl(receipts, key, a, "CAN_READ"), before, "CAN_READ")
+            act, why = acl_grant_action(receipted_acl(receipts, key, a), before, "CAN_READ")
             if act == "stop":
                 raise Stop(f"CAN_READ on {root} for {p}: {why}")
             if act in ("keep", "present"):
