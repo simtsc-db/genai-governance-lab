@@ -54,7 +54,8 @@ Needs the Databricks CLI (signed in: `databricks auth login -p <profile>`) and P
                                     # then your warehouses); non-interactive: --warehouse <ID|name> or
                                     # --create-warehouse
 ./lab run                           # shows what it will do, asks, runs; run again to resume
-./lab results                       # latest suite; MISSING / PENDING / MANUAL; CSV in evidence/
+./lab results                       # latest successful run; MISSING / PENDING / MANUAL; CSV in evidence/
+                                    # (says which run and any newer FAILED one; --run <tag> picks one)
 ./lab uninstall                     # shows the plan, asks, removes everything the lab created
 ```
 
@@ -92,9 +93,12 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
   one row of the run register (`suite_runs`: mode, start and end time in UTC, status, who ran it, from where, deploy
   seq, git commit, warehouse, display time zone, counts). The dashboard shows times in the bundle variable
   `display_timezone` (default `Asia/Singapore`). Its two filters, **MODE** and **RUN** (any run of the mode, by its
-  start time and run ID tag), default to the latest finished run of the install's mode; pages: Overview (latest AUDIT
-  and LAB side by side), Run history (tests per status over time), Results, Compare (vs the previous run of the same
-  mode). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview caches results for up to 24 hours).
+  start time and run ID tag), default to the latest successful run of the install's mode (else its latest finished
+  one; FAILED runs stay selectable and say so); pages: Overview (latest AUDIT and LAB side by side), Run history
+  (tests per status over time), Results, Compare (any two runs of either mode, picked with the page's own BASE RUN and
+  COMPARE RUN filters; empty: the latest successful run of the MODE and the successful run of its mode before it;
+  changes first). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview
+  caches results for up to 24 hours).
 * `lab` run: personas → setup → three persona jobs → collect → audit →
   results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
   the latest suite only. If the schedule can't be set and verified, `run` says so; `./lab evidence` (Git folder: the

@@ -1202,8 +1202,60 @@ def results_query(dashboard_json: dict) -> str:
 
 
 def result_args(mode: str, run_id: str | None = None) -> dict:
-    """The results dataset's parameters for one run: run_id, else the latest finished run of `mode`."""
+    """The results dataset's parameters for one run: run_id, else the default run of `mode` (results_heading)."""
     return {"mode": mode, "run": "", "run_id": run_id or ""}
+
+
+def _run_mode(r: dict) -> str:
+    return "LAB" if str(r.get("mode") or "").upper() in ("LAB", "DEMO") else "AUDIT"
+
+
+def _run_class(r: dict) -> int:
+    """As the dashboard's DEFAULT_CLASS (scripts/gen_dashboard.py): 0 SUCCESS (no status: an older register's finished
+    run), 1 finished with another status (FAILED), 2 unfinished."""
+    st = r.get("status")
+    finished = st is None or (r.get("finished_at") is not None and st != "RUNNING")
+    return 2 if not finished else 0 if (st or "SUCCESS") == "SUCCESS" else 1
+
+
+def _run_state(r: dict) -> str:
+    """'is unfinished', 'FAILED: no results recorded' (its register counts say nothing was recorded), 'FAILED'."""
+    if _run_class(r) == 2:
+        return "is unfinished"
+    counts = [r.get(f"n_{k}") for k in ("pass", "fail", "skip", "manual", "info")]
+    empty = any(c is not None for c in counts) and not any(c for c in counts)
+    return f"{r.get('status')}" + (": no results recorded" if empty else "")
+
+
+def results_heading(register: list, mode: str, shown: str) -> str:
+    """What `./lab results` without --run shows and why: the dashboard's default run of `mode` (the latest SUCCESS run,
+    else the latest finished, else the latest), and the newest run of the mode it skipped, if any."""
+    runs = sorted((r for r in register if _run_mode(r) == mode),
+                  key=lambda r: (str(r.get("started_at") or ""), str(r.get("run_id"))), reverse=True)
+    i = next((k for k, r in enumerate(runs) if r.get("run_id") == shown), None)
+    if i is None:
+        return f"{mode} run {shown}"
+    cls = _run_class(runs[i])
+    head = f"latest {('successful ', 'finished ', '')[cls]}{mode} run {shown}"
+    notes = [[], [f"{runs[i].get('status')}; no successful {mode} run"], [f"unfinished; no finished {mode} run"]][cls]
+    if i:                                          # newer runs of the mode were skipped: name the newest
+        n = runs[0]
+        more = f", and {i - 1} more newer run{'s' if i > 2 else ''}" if i > 1 else ""
+        notes.append(f"the newer run {n['run_id']} {_run_state(n)}{more}; show it with ./lab results --run "
+                     f"{n['run_id']}")
+    return head + (f" ({'; '.join(notes)})" if notes else "")
+
+
+def resolve_run(register: list, ref: str) -> str:
+    """A run ID from --run: the whole run ID, or its tag as the dashboard shows it (the last characters, or the RUN
+    label itself: '2026-12-17 08:36 Asia/Singapore · 7bf7ba'). Exactly one run must match."""
+    ref = ref.strip().removesuffix(" (unfinished)").split("·")[-1].strip()
+    ids = [str(r.get("run_id")) for r in register]
+    hits = [x for x in ids if x == ref] or [x for x in ids if ref and x.endswith(ref)]
+    if len(hits) != 1:
+        raise Stop(f"--run {ref!r}: {'no run' if not hits else str(len(hits)) + ' runs'} in the run register match "
+                   "(give the whole run ID)")
+    return hits[0]
 
 
 def display_zone(value) -> str | None:
@@ -4467,15 +4519,25 @@ class Runner:
         runs = sorted(self.tables.rows(t), key=lambda r: str(r.get("started_at") or ""))
         return [row for r in runs for row in self.result_rows(r["run_id"])]
 
-    def results(self, dep: Deployment | None = None, suite: str | None = None) -> dict:
+    def register_rows(self) -> list:
+        t = f"{self.cfg.full_schema}.suite_runs"
+        return self.tables.rows(t) if self.tables.exists(t) else []
+
+    def results(self, dep: Deployment | None = None, suite: str | None = None, run_ref: str | None = None) -> dict:
+        """One run's results: `suite` (the runner's own run), `run_ref` (./lab results --run), else the default run of
+        this mode, as the dashboard picks it (results_heading)."""
         dep = dep or self.deployment()             # deployment and target are checked before anything is read
+        if run_ref:
+            suite = resolve_run(self.register_rows(), run_ref)
         rows = self.result_rows(suite)
         s = summarize_results(rows)
         s["rows"] = rows
         s["detail_rows"] = self.detail_rows(s["suite"]) if isinstance(s["suite"], str) else []
         self.display([{k: r.get(k) for k in ("test_id", "persona", "status", "expected", "observed", "title",
                                               "suite_run_id")} for r in rows])
-        self.log(f"{'run' if suite else 'latest finished ' + self.cfg.run_label + ' run'} {s['suite']} "
+        shown = (f"run {s['suite']}" if suite or not isinstance(s["suite"], str)
+                 else results_heading(self.register_rows(), self.cfg.run_label, s["suite"]))
+        self.log(f"{shown} "
                  f"({s.get('mode') or self.cfg.run_label} on the {self.cfg.target} install): "
                  + ", ".join(f"{k} {v}" for k, v in s["counts"].items()))
         self.log(f"MISSING ({len(s['missing'])}): {', '.join(s['missing']) or 'none'}")
