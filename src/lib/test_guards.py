@@ -103,11 +103,15 @@ CALL_SITES = {
                                            ('live.display_name != rec.get("display_name")',)),
     # ACLs
     "Runner.grant_warehouse_use": ("warehouse ACL entry (CAN_USE)", "the sealed audit job's warehouse; only where "
-                                   "absent; before/after receipt", ('self.own_job(self.bound_dep().jobs.get("lab_audit"))',
-                                                                    "if before:")),
+                                   "absent; before/after receipt, or the active receipt of exactly this warehouse, group "
+                                   "ID and level (restored after a redeploy)",
+                                   ('self.own_job(self.bound_dep().jobs.get("lab_audit"))', "acl_grant_action(",
+                                    'if act == "stop":', 'if act in ("keep", "present"):')),
     "Runner.grant_source_read": ("notebook folder ACL entry (CAN_READ)", "the sealed audit job's notebook folder; only "
-                                 "where absent; receipt", ('self.own_job(self.bound_dep().jobs.get("lab_audit"))',
-                                                           "if before:")),
+                                 "where absent; receipt, or the active receipt of exactly this folder, application ID "
+                                 "and level (restored after a redeploy)",
+                                 ('self.own_job(self.bound_dep().jobs.get("lab_audit"))', "acl_grant_action(",
+                                  'if act == "stop":', 'if act in ("keep", "present"):')),
     "Runner._remove_acl_entry": ("ACL entry (remove)", "receipt; the live entry is still exactly the recorded one",
                                  ("self.acl_owner_check(rec)", "if mine != [want]:")),
     # bundle resources (uninstall)
