@@ -17,7 +17,10 @@
                              also collect the read-only account inventory (P-10, P-11, P-14, P-15, C-04) with an
                              account CLI profile (your own account-admin login, never a service principal); without
                              it those items are recorded as not_collected. Also for preflight.
-  ./lab results              latest suite, MISSING / PENDING / MANUAL; writes evidence/results-<target>-<suite>.csv
+  ./lab results              the latest successful run (else the latest finished one), MISSING / PENDING / MANUAL;
+                             writes evidence/results-<target>-<suite>.csv. It says which run and whether a newer one
+                             was skipped (FAILED, unfinished).
+  ./lab results --run R      that run: its whole run ID or the tag the dashboard's RUN filter shows (7bf7ba)
   ./lab evidence             lab target: run the evidence job now for the latest finished suite
   ./lab uninstall [--plan]   plan, confirm, then remove everything the lab created (--plan: only the plan)
 
@@ -71,6 +74,8 @@ def parse_args(argv: list) -> argparse.Namespace:
                    help="run / preflight: an account CLI profile (your own account-admin login, never a service "
                         "principal) for the read-only account inventory")
     p.add_argument("--yes", "-y", action="store_true", help="confirm without asking")
+    p.add_argument("--run", dest="run_ref", default=None,
+                   help="results: one run, by its run ID or its tag (default: the latest successful run)")
     a = p.parse_args(argv)
     if a.command == "evidence" and (a.target or a.target_opt) == "audit":
         p.error("the audit target has no evidence run")
@@ -80,6 +85,8 @@ def parse_args(argv: list) -> argparse.Namespace:
         p.error("--create-warehouse is an install option")
     if a.audit and a.command not in ("run", "preflight", "results"):
         p.error("--audit is an option of run, preflight and results")
+    if a.run_ref is not None and a.command != "results":
+        p.error("--run is an option of results")
     if a.account_profile is not None and a.command not in ("run", "preflight"):
         p.error("--account-profile is an option of run and preflight")
     if a.account_profile is not None and (not a.account_profile or set(a.account_profile) - _PROFILE_OK):
@@ -402,7 +409,7 @@ def main(argv: list, root: str = ROOT) -> int:
         elif args.command == "evidence":
             r.evidence()
         elif args.command == "results":
-            res = r.results()
+            res = r.results(run_ref=args.run_ref)
             out = export_local(root, target, export_rows(res["rows"], res.get("detail_rows") or []))
             if out:
                 print(f"exported to {out}")

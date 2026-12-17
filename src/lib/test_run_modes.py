@@ -3,11 +3,13 @@ the read-only workspace checks) into the same tables; one row per run in suite_r
 results dashboard (two global filters MODE and RUN, RUN labelled by its start time in the display time zone,
 defaults = the latest finished run of the selected mode). Run through: python3 src/lib/test_checks.py (no Databricks
 needed)."""
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+from contextlib import redirect_stderr
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -528,3 +530,63 @@ def test_rm_display_timezone_from_the_deployment_into_the_register():
     r2._dep.display_timezone = "Mars/Olympus"
     r2.register_start(r2._dep, row2["run_id"])
     assert tables2.rows("cat.lab_s.suite_runs")[0]["display_timezone"] == "UTC"
+
+
+# ./lab results without --run: the dashboard's default run, and what it skipped (review of #28)
+def _reg(run_id, start, status="SUCCESS", finished=True, n_pass=5, mode="LAB"):
+    return {"run_id": run_id, "mode": mode, "started_at": start, "status": status,
+            "finished_at": start if finished else None, "n_pass": n_pass, "n_fail": 0, "n_skip": 0, "n_manual": 0,
+            "n_info": 0, "n_missing": 149 if not n_pass else 0}
+
+
+def test_rm_results_heading_names_the_shown_run_and_why():
+    a, b = _reg("suite-a", "2026-12-16 10:16"), _reg("suite-b", "2026-12-17 00:36", status="FAILED", n_pass=0)
+    aud = _reg("suite-x", "2026-12-18 00:00", status="FAILED", n_pass=0, mode="AUDIT")      # other mode: ignored
+    assert R.results_heading([a, aud], "LAB", "suite-a") == "latest successful LAB run suite-a"
+    assert R.results_heading([a, b, aud], "LAB", "suite-a") == (
+        "latest successful LAB run suite-a (the newer run suite-b FAILED: no results recorded; "
+        "show it with ./lab results --run suite-b)")
+    c = _reg("suite-c", "2026-12-17 05:00", finished=False, status="RUNNING", n_pass=None)
+    assert R.results_heading([a, b, c], "LAB", "suite-a") == (
+        "latest successful LAB run suite-a (the newer run suite-c is unfinished, and 1 more newer run; "
+        "show it with ./lab results --run suite-c)")
+    f1 = dict(b, n_pass=3)                                                 # FAILED with results
+    assert R.results_heading([f1], "LAB", "suite-b") == "latest finished LAB run suite-b (FAILED; no successful LAB run)"
+    assert R.results_heading([f1, c], "LAB", "suite-b") == (
+        "latest finished LAB run suite-b (FAILED; no successful LAB run; the newer run suite-c is unfinished; "
+        "show it with ./lab results --run suite-c)")
+    assert R.results_heading([c], "LAB", "suite-c") == "latest LAB run suite-c (unfinished; no finished LAB run)"
+    assert R.results_heading([dict(a, status=None)], "LAB", "suite-a") == "latest successful LAB run suite-a"
+
+
+def test_rm_results_run_option_picks_one_run():
+    reg = [_reg("suite-20261216T101633Z-d82bce", "1"),
+           _reg("suite-20261217T003649Z-7bf7ba", "2", status="FAILED", n_pass=0)]
+    for ref in ("suite-20261217T003649Z-7bf7ba", "7bf7ba", "2026-12-17 08:36 Asia/Singapore · 7bf7ba"):
+        assert R.resolve_run(reg, ref) == "suite-20261217T003649Z-7bf7ba"
+    assert "no run" in raises(lambda: R.resolve_run(reg, "ffffff"))
+    assert "2 runs" in raises(lambda: R.resolve_run(reg + [_reg("suite-x-00f7ba", "3")], "f7ba"))   # ambiguous
+    assert CLI.parse_args(["results", "--run", "7bf7ba"]).run_ref == "7bf7ba"
+    with redirect_stderr(io.StringIO()):
+        try:
+            CLI.parse_args(["run", "--run", "7bf7ba"])
+            assert False
+        except SystemExit:
+            pass
+    r, w, tables, fs, _ = make(action="results")
+    tables.t["cat.lab_s.suite_runs"] = {"rows": reg, "props": {}, "id": "x", "owner": "someone"}
+    got = []
+    r.result_rows = lambda suite=None: got.append(suite) or [{"test_id": "P-01", "persona": "admin",
+                                                               "status": "MISSING", "suite_run_id": suite}]
+    logs = []
+    r.log = logs.append
+    r.results(run_ref="7bf7ba")
+    assert got == ["suite-20261217T003649Z-7bf7ba"]
+    assert any(x.startswith("run suite-20261217T003649Z-7bf7ba (LAB") for x in logs)
+    logs.clear()
+    r.result_rows = lambda suite=None: [{"test_id": "P-01", "persona": "admin", "status": "PASS",
+                                         "suite_run_id": suite or "suite-20261216T101633Z-d82bce"}]
+    r.results()                                                           # the default: says what it skipped
+    assert any(x.startswith("latest successful LAB run suite-20261216T101633Z-d82bce (the newer run "
+                            "suite-20261217T003649Z-7bf7ba FAILED: no results recorded; show it with ./lab results "
+                            "--run suite-20261217T003649Z-7bf7ba) (LAB on the") for x in logs), logs
