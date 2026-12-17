@@ -33,6 +33,12 @@ LOCAL_RE = re.compile(r"convert_timezone\('UTC', ([^,]+), timestampadd\(MICROSEC
 COLS = ("run_id, mode, started_at, finished_at, status, run_by, started_from, warehouse, git_commit, bundle_seq, "
         "n_pass, n_fail, n_skip, n_manual, n_info, n_pending, n_missing")
 NOW = "2026-12-16 12:00:00"                     # current_timestamp() (UTC)
+# every parameter's default as the dashboard declares it (one per keyword): the run pickers' explicit default options
+PARAM_DEFAULT = {p["keyword"]: p["defaultSelection"]["values"]["values"][0]["value"]
+                 for d in DASH["datasets"] for p in d.get("parameters", ())}
+OPTS_LABEL = {"run_options": ("run", "run_label"), "base_run_options": ("base_run", "cmp_label"),
+              "compare_run_options": ("compare_run", "cmp_label")}
+PICKED, DEFAULT = "you picked it", "default (no run picked)"
 
 
 def _ts(v):
@@ -95,10 +101,19 @@ def _sqlite(sql, with_tz_column=True):
 
 def _query(db, name, with_tz_column=True, **params):
     sql = _sqlite(_sql(name), with_tz_column)
-    args = {k: params.get(k, "") for k in ("mode", "run", "run_id", "base_run", "compare_run") if ":" + k in sql}
+    args = {k: params.get(k, PARAM_DEFAULT.get(k, "")) for k in ("mode", "run", "run_id", "base_run", "compare_run")
+            if ":" + k in sql}
     cur = db.execute(sql, args)
     names = [c[0] for c in cur.description]
     return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def _opts(db, name, with_tz_column=True, **params):
+    """A picker's options: its default option first (asserted), then the runs' labels."""
+    kw, col = OPTS_LABEL[name]
+    got = [o[col] for o in _query(db, name, with_tz_column, **params)]
+    assert got[0] == PARAM_DEFAULT[kw] and got[0] not in got[1:], got
+    return got[1:]
 
 
 def _run(run_id, mode, start, end, status="SUCCESS", tz=None, n_pass=1):
@@ -114,7 +129,7 @@ CAT = [("A-01", "clinician", 4, "Genie answers", "allowed", "demo", "persona"),
 
 def test_dsql_two_runs_of_a_mode_are_both_run_options_newest_first():
     db = _db(TWO_LAB)
-    opts = [o["run_label"] for o in _query(db, "run_options")]
+    opts = _opts(db, "run_options")
     assert opts == ["2026-12-16 10:16 UTC · d82bce", "2026-12-16 03:58 UTC · ff98fd"]
     sel = _query(db, "selection")[0]                                       # empty default: the latest
     assert (sel["run_id"], sel["run"], sel["previous_run"]) == (TWO_LAB[1]["run_id"], opts[0], opts[1])
@@ -131,7 +146,7 @@ def test_dsql_two_runs_in_the_same_second_each_select_their_own_run():
     res = [("suite-x-aaa111", "A-01", "clinician", 4, "Genie answers", "PASS", "ok a", "2026-12-16 10:20:00"),
            ("suite-x-bbb222", "A-01", "clinician", 4, "Genie answers", "FAIL", "bad b", "2026-12-16 10:21:00")]
     db = _db(rows, res, CAT)
-    opts = [o["run_label"] for o in _query(db, "run_options")]
+    opts = _opts(db, "run_options")
     assert opts == ["2026-12-16 18:16 Asia/Singapore · bbb222", "2026-12-16 18:16 Asia/Singapore · aaa111"]
     assert len(set(opts)) == 2
     for label, rid, status in ((opts[0], "suite-x-bbb222", "FAIL"), (opts[1], "suite-x-aaa111", "PASS")):
@@ -147,7 +162,7 @@ def test_dsql_two_runs_in_the_same_second_each_select_their_own_run():
 def test_dsql_colliding_tags_use_the_whole_run_id():
     rows = [_run("suite-a-cafe01", "LAB", "2026-12-16 10:16:10", "2026-12-16 10:20:00"),
             _run("suite-b-cafe01", "LAB", "2026-12-16 10:16:50", "2026-12-16 10:21:00")]
-    opts = [o["run_label"] for o in _query(_db(rows), "run_options")]
+    opts = _opts(_db(rows), "run_options")
     assert opts == ["2026-12-16 10:16 UTC · suite-b-cafe01", "2026-12-16 10:16 UTC · suite-a-cafe01"]
     assert [s["run_id"] for s in _query(_db(rows), "selection", run=opts[1])] == ["suite-a-cafe01"]
 
@@ -157,7 +172,7 @@ def test_dsql_dst_gap_and_repeated_hour_in_the_display_zone():
             _run("suite-o-000002", "LAB", "2026-10-25 00:30:00", "2026-10-25 00:40:00", tz="Europe/Berlin"),
             _run("suite-o-000003", "LAB", "2026-10-25 01:30:00", "2026-10-25 01:40:00", tz="Europe/Berlin")]
     db = _db(rows)
-    opts = [o["run_label"] for o in _query(db, "run_options")]
+    opts = _opts(db, "run_options")
     # 02:00Z on the spring-forward day is 04:00 CEST; 00:30Z and 01:30Z on the fall-back day are both 02:30 local
     assert opts == ["2026-10-25 02:30 Europe/Berlin · 000003", "2026-10-25 02:30 Europe/Berlin · 000002",
                     "2026-03-29 04:00 Europe/Berlin · 000001"]
@@ -178,7 +193,7 @@ def test_dsql_zone_is_the_latest_runs_only():
 
 def test_dsql_register_without_the_zone_column_still_works():
     db = _db(TWO_LAB, with_tz_column=False)
-    assert [o["run_label"] for o in _query(db, "run_options", with_tz_column=False)] == \
+    assert _opts(db, "run_options", with_tz_column=False) == \
         ["2026-12-16 10:16 UTC · d82bce", "2026-12-16 03:58 UTC · ff98fd"]
 
 
@@ -189,7 +204,7 @@ def test_dsql_unfinished_run_is_selectable_and_marked_partial():
            (TWO_LAB[1]["run_id"], "P-01", "admin", 1, "Region", "PASS", "ok", "2026-12-16 10:20:00"),
            ("suite-r-run001", "P-01", "admin", 1, "Region", "PASS", "ok", "2026-12-16 11:01:00")]
     db = _db(rows, res, CAT)
-    opts = [o["run_label"] for o in _query(db, "run_options")]
+    opts = _opts(db, "run_options")
     assert opts[0] == "2026-12-16 11:00 UTC · run001 (unfinished)" and len(opts) == 3
     assert _query(db, "selection")[0]["run_id"] == TWO_LAB[1]["run_id"]   # default: latest FINISHED run
     sel = _query(db, "selection", run=opts[0])[0]
@@ -209,7 +224,7 @@ def test_dsql_unfinished_run_is_selectable_and_marked_partial():
     # a finished run's missing result keeps its own wording
     fin = {r["test_id"]: r for r in _query(_db(TWO_LAB, res[2:], CAT), "results")}
     assert fin["A-01"]["observed"].startswith("no result in this run")
-    assert [o["run_label"] for o in _query(db, "run_options", mode="AUDIT")] == ["2026-12-16 09:00 UTC · aud001"]
+    assert _opts(db, "run_options", mode="AUDIT") == ["2026-12-16 09:00 UTC · aud001"]
 
 
 CMP_CAT = CAT + [("S-01", "clinician", 5, "Serving", "allowed", "demo", "persona"),
@@ -237,7 +252,7 @@ def _cmp(db, **kw):
 
 
 def test_dsql_compare_options_are_every_run_of_both_modes_newest_first():
-    opts = [o["cmp_label"] for o in _query(_db(CMP_RUNS), "compare_run_options")]
+    opts = _opts(_db(CMP_RUNS), "compare_run_options")
     assert opts == ["LAB · 2026-12-16 18:16 Asia/Singapore · lab002",
                     "AUDIT · 2026-12-16 14:00 Asia/Singapore · aud002",
                     "LAB · 2026-12-16 11:00 Asia/Singapore · lab001",
@@ -248,7 +263,7 @@ def test_dsql_compare_defaults_latest_of_the_mode_and_the_run_before_it():
     db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
     head = _query(db, "compare_runs")                                     # install has LAB runs: LAB
     assert [(h["role"], h["run_id"], h["chosen_by"]) for h in head] == \
-        [("Base run", "suite-l-lab001", "default"), ("Compare run", "suite-l-lab002", "default")]
+        [("Base run", "suite-l-lab001", DEFAULT), ("Compare run", "suite-l-lab002", DEFAULT)]
     assert head[1]["mode"] == "LAB" and head[1]["pass"] == 1 and head[1]["fail"] == 1 and head[1]["skip"] == 1
     assert head[0]["note"] is None
     rows = _query(db, "compare")
@@ -264,11 +279,11 @@ def test_dsql_compare_defaults_latest_of_the_mode_and_the_run_before_it():
 
 def test_dsql_compare_two_picked_runs_of_different_modes():
     db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
-    opts = [o["cmp_label"] for o in _query(db, "compare_run_options")]
+    opts = _opts(db, "compare_run_options")
     kw = dict(base_run=opts[3], compare_run=opts[2])                       # AUDIT aud001 -> LAB lab001
     head = _query(db, "compare_runs", **kw)
     assert [(h["mode"], h["run_id"], h["chosen_by"]) for h in head] == \
-        [("AUDIT", "suite-a-aud001", "picked"), ("LAB", "suite-l-lab001", "picked")]
+        [("AUDIT", "suite-a-aud001", PICKED), ("LAB", "suite-l-lab001", PICKED)]
     got = _cmp(db, **kw)
     assert got[("P-01", "admin")]["change"] == "new FAIL"
     assert got[("A-01", "clinician")]["change"] == "only in compare run"   # LAB-only test
@@ -335,14 +350,14 @@ FAILED_LAB = "2026-12-17 01:00 UTC · 7bf7ba"
 
 def test_dsql_failed_latest_run_is_not_the_default_on_results_and_compare():
     db = _db(DEF_RUNS, DEF_RES, CAT)
-    opts = [o["run_label"] for o in _query(db, "run_options")]
+    opts = _opts(db, "run_options")
     assert opts[0] == FAILED_LAB and len(opts) == 3                        # still listed, newest first
     sel = _query(db, "selection")[0]
     assert sel["run_id"] == "suite-l-d82bce" and sel["status"] == "SUCCESS"
     assert {r["suite_run_id"] for r in _query(db, "results")} == {"suite-l-d82bce"}
     head = _query(db, "compare_runs")
-    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-ff98fd", "default"),
-                                                             ("suite-l-d82bce", "default")]
+    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-ff98fd", DEFAULT),
+                                                             ("suite-l-d82bce", DEFAULT)]
     assert [(r["test_id"], r["change"]) for r in _query(db, "compare")] == [("A-01", "new FAIL"),
                                                                              ("P-01", "other change")]
     assert {r["run"] for r in _query(db, "overview") if r["mode"] == "LAB"} == {"LAB · 2026-12-16 10:16 UTC · d82bce"}
@@ -354,11 +369,11 @@ def test_dsql_failed_run_picked_explicitly_shows_the_failed_marker():
     assert sel["run_id"] == "suite-l-7bf7ba" and sel["status"] == FAILED_EMPTY and sel["run_finished"]
     assert {r["status"] for r in _query(db, "results", run=FAILED_LAB)} == {"MISSING"}
     head = _query(db, "compare_runs", compare_run="LAB · " + FAILED_LAB)
-    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-d82bce", "default"),
-                                                             ("suite-l-7bf7ba", "picked")]
+    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-d82bce", DEFAULT),
+                                                             ("suite-l-7bf7ba", PICKED)]
     assert head[1]["status"] == FAILED_EMPTY and head[1]["missing"] == 2
     head = _query(db, "compare_runs", base_run="LAB · " + FAILED_LAB)       # picked as the base run too
-    assert head[0]["run_id"] == "suite-l-7bf7ba" and head[0]["chosen_by"] == "picked"
+    assert head[0]["run_id"] == "suite-l-7bf7ba" and head[0]["chosen_by"] == PICKED
     assert _query(db, "run_history")[0]["status"] == FAILED_EMPTY
 
 
@@ -386,3 +401,41 @@ def test_dsql_default_successful_run_per_mode():
     later = DEF_RUNS + [_run("suite-a-aud003", "AUDIT", "2026-12-17 09:00:00", "2026-12-17 09:05:00")]
     assert [h["run_id"] for h in _query(_db(later, DEF_RES, CAT), "compare_runs", mode="AUDIT")] == \
         ["suite-a-aud001", "suite-a-aud003"]
+
+
+def test_dsql_pickers_list_their_default_option_first_and_it_selects_the_default_run():
+    """Each run picker's first option is its explicit default (also the parameter's default, so no blank entry):
+    it selects what an empty value (the runner's) selects, the default rule; a real label still selects exactly its
+    run; no real label can equal a default option."""
+    db = _db(CMP_RUNS, CMP_RES, CMP_CAT)
+    # RUN (global): the default option, then every run of the mode
+    lab = _opts(db, "run_options")
+    assert lab == ["2026-12-16 18:16 Asia/Singapore · lab002", "2026-12-16 11:00 Asia/Singapore · lab001"]
+    assert _opts(db, "run_options", mode="AUDIT") == ["2026-12-16 14:00 Asia/Singapore · aud002",
+                                                      "2026-12-15 17:00 Asia/Singapore · aud001"]
+    for name in ("selection", "results"):
+        assert _query(db, name) == _query(db, name, run="") == _query(db, name, run=PARAM_DEFAULT["run"])
+    assert _query(db, "selection")[0]["run_id"] == "suite-l-lab002"
+    for label, rid in zip(lab, ("suite-l-lab002", "suite-l-lab001")):
+        assert [s["run_id"] for s in _query(db, "selection", run=label)] == [rid]
+        assert {r["suite_run_id"] for r in _query(db, "results", run=label)} == {rid}
+    # BASE RUN / COMPARE RUN: the same runs after each picker's own default option
+    cmp_opts = _opts(db, "compare_run_options")
+    assert _opts(db, "base_run_options") == cmp_opts and len(cmp_opts) == 4
+    blank = dict(base_run="", compare_run="")
+    for name in ("compare_runs", "compare"):
+        assert _query(db, name) == _query(db, name, **blank)
+    assert [(h["run_id"], h["chosen_by"]) for h in _query(db, "compare_runs")] == \
+        [("suite-l-lab001", DEFAULT), ("suite-l-lab002", DEFAULT)]
+    rid = {o: "suite-" + ("l-" if o.startswith("LAB") else "a-") + o[-6:] for o in cmp_opts}
+    for label in cmp_opts:
+        head = _query(db, "compare_runs", compare_run=label)
+        assert (head[1]["run_id"], head[1]["chosen_by"]) == (rid[label], PICKED)
+        head = _query(db, "compare_runs", base_run=label)
+        assert (head[0]["run_id"], head[0]["chosen_by"]) == (rid[label], PICKED)
+    # one picker's default option means nothing to the other: unknown there, so its default applies too
+    swapped = dict(base_run=PARAM_DEFAULT["compare_run"], compare_run=PARAM_DEFAULT["base_run"])
+    assert _query(db, "compare_runs", **swapped) == _query(db, "compare_runs")
+    defaults = {PARAM_DEFAULT[k] for k in ("run", "base_run", "compare_run")}
+    assert len(defaults) == 3 and all(d.startswith("(Default) ") for d in defaults)
+    assert not any(o.startswith("(") for o in lab + cmp_opts)          # a real label starts with a date or a mode

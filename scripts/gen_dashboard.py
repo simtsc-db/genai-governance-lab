@@ -6,8 +6,9 @@ Exactly two global filters, both dataset parameters (their defaults can't be sta
   RUN   any run of the selected mode: its start in the display time zone and its run ID's tag ('2026-12-13 16:27
         Asia/Singapore · 2a0197'; the whole run ID where two tags collide; ' (unfinished)' while it runs), newest
         first; every label names exactly one run and selects exactly that run. Its options come from a dataset the
-        MODE parameter filters (they cascade). Empty (the default) = the default run of the selected mode (DEFAULT_RANK).
-        A label that isn't one run of the selected mode also falls back to that default run.
+        MODE parameter filters (they cascade), after its explicit default option RUN_DEFAULT (listed first, the
+        parameter's default), which selects the default run of the selected mode (DEFAULT_RANK), as does an empty value
+        (the runner's) or a label that isn't one run of the selected mode.
 Default run (wherever no run is picked: RUN, the Compare page's defaults, the Overview): the latest SUCCESS run (or one
 of an older register without a status), else the latest finished run of any status (FAILED), else the latest run. A
 run that failed before recording anything must not hide the last good run. Every run stays listed and selectable; a
@@ -27,7 +28,8 @@ parameter `run_id` it selects one run by its ID.
 The Compare page compares any two runs, either mode, with its own two filters BASE RUN and COMPARE RUN (page-level,
 dataset parameters; labels: the mode and the RUN label, 'LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'). The global
 MODE filter sets their defaults (COMPARE RUN: the default run of the mode; BASE RUN: the default run among the
-finished runs of the compare run's mode before it); the global RUN filter doesn't apply there. Rules: CMP_PICK below.
+finished runs of the compare run's mode before it), each picker's first option (CMP_DEFAULTS); the global RUN filter
+doesn't apply there. Rules: CMP_PICK below.
 
 The Inventory page shows the configuration inventory of the selected run (src/lib/inventory.py): one summary row per
 check (test_results) and its records (test_results_detail), filterable by category on the page itself.
@@ -95,6 +97,27 @@ RUNS = f"""WITH reg AS (
            AS default_rank
   FROM runs1
 )"""
+# The explicit default option of each run picker: listed first, the parameter's default, and selecting what an empty
+# value selects (the default rule). A single-select parameter filter shows its parameter's value as its selection, so
+# a default of '' showed as a blank entry. Each starts with '(', which no real label does (RUN: its start date; BASE /
+# COMPARE RUN: its mode), and sorts before every digit and letter, so it stays first whatever order the dropdown uses.
+RUN_DEFAULT = "(Default) latest successful run of this mode"
+CMP_DEFAULTS = {"compare_run": "(Default) latest successful run", "base_run": "(Default) run before the Compare run"}
+PARAM_DEFAULTS = {"run": RUN_DEFAULT, **CMP_DEFAULTS}
+
+
+def picked(keyword: str) -> str:
+    """SQL: the picker parameter `keyword` names a run (it is neither empty nor its default option)."""
+    return f":{keyword} NOT IN ('', '{PARAM_DEFAULTS[keyword]}')"
+
+
+def with_default(keyword: str, label: str, query: str) -> str:
+    """A picker's options: its default option first, then the `label` column of `query` (which selects label,
+    started_at, run_id) newest first."""
+    return (f"SELECT {label} FROM (\n  SELECT '{PARAM_DEFAULTS[keyword]}' AS {label}, NULL AS started_at, "
+            f"NULL AS run_id, 0 AS opt_ord\n  UNION ALL\n{query}\n) o\nORDER BY opt_ord, started_at DESC, run_id DESC")
+
+
 # The selected mode and run (parameters :mode, :run and, for the runner, :run_id) and the previous run of that mode.
 # Each priority matches at most one run: :run_id is the register's key, :run is resolved to a run ID only when exactly
 # one run of the mode has that label (labels are unique by construction), else the default run of the mode.
@@ -104,7 +127,7 @@ PICK = """, pick AS (
   FROM runs
 ), chosen AS (
   SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p
-  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode
+  WHERE """ + picked("run") + """ AND r.run_label = :run AND r.run_mode = p.sel_mode
 ), cand AS (
   SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0
                    WHEN c.n = 1 AND r.run_id = c.run_id THEN 1
@@ -204,11 +227,11 @@ FROM sel s""",
     # options of the MODE filter
     "mode_options": RUNS + """
 SELECT DISTINCT run_mode FROM runs ORDER BY run_mode""",
-    # options of the RUN filter: every run of the selected mode (an unfinished one too), newest first (cascades
-    # from MODE). No finished condition, no limit.
-    "run_options": RUNS + PICK + """
-SELECT r.run_label, r.started_at FROM runs r CROSS JOIN pick p
-WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC""",
+    # options of the RUN filter: its default option, then every run of the selected mode (an unfinished one too),
+    # newest first (cascades from MODE). No finished condition, no limit.
+    "run_options": RUNS + PICK + "\n" + with_default("run", "run_label", """\
+  SELECT r.run_label, r.started_at, r.run_id, 1 AS opt_ord FROM runs r CROSS JOIN pick p
+  WHERE r.run_mode = p.sel_mode"""),
     # Run history: every run of the selected mode with its counts and duration
     "run_history": RUNS + PICK + RUN_COUNTS + """
 SELECT r.run_label AS run, r.run_mode AS mode, r.run_by, r.started_from,
@@ -246,7 +269,8 @@ ORDER BY d.test_id, d.seq"""
 # Compare page: any two runs, picked by the page's own BASE RUN / COMPARE RUN filters (parameters :base_run,
 # :compare_run; the global MODE filter only sets the defaults, the global RUN filter doesn't apply). A picker label is
 # the run's mode and its RUN label ('LAB · 2026-12-16 18:16 Asia/Singapore · d82bce'), unique across both modes. A
-# label selects its run only when exactly one run has it; otherwise (empty, unknown) the default applies:
+# label selects its run only when exactly one run has it; otherwise (the default option, empty, unknown) the default
+# applies:
 #   compare run: the default run of the selected mode (DEFAULT_CLASS: SUCCESS first) if it is finished, else the
 #                default run of the other mode if finished, else the latest run;
 #   base run:    among the finished runs of the compare run's mode that started before it, the latest SUCCESS run,
@@ -260,10 +284,10 @@ CMP_PICK = CMP_LABEL + """, mode_default AS (
   FROM runs
 ), picked AS (
   SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled
-  WHERE :compare_run <> '' AND cmp_label = :compare_run
+  WHERE """ + picked("compare_run") + """ AND cmp_label = :compare_run
   UNION ALL
   SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled
-  WHERE :base_run <> '' AND cmp_label = :base_run
+  WHERE """ + picked("base_run") + """ AND cmp_label = :base_run
 ), crun AS (
   SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m
   LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id
@@ -285,14 +309,15 @@ NO_BASE = "no base run: no finished run of this mode before the compare run; pic
 # normalisation): the same status with a different observation (FAIL 'error A' -> FAIL 'error B') is 'other change'.
 CHANGES = ["new FAIL", "fixed", "newly SKIP", "only in base run", "only in compare run", "other change",
            "not recorded yet (unfinished run)", "unchanged"]
-# The options of BASE RUN and of COMPARE RUN: the same query, but one dataset per picker. A filter's selection filters
-# every widget of its page on the dataset of its options field, except the filter itself; with one shared options
-# dataset each picker's selection (empty by default) filtered the other picker's options to that label: no options.
-CMP_OPTIONS = RUNS + CMP_LABEL + """
-SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC"""
+# The options of BASE RUN and of COMPARE RUN: its default option, then every run of both modes, newest first; one
+# dataset per picker. A filter's selection filters every widget of its page on the dataset of its options field,
+# except the filter itself; with one shared options dataset each picker's selection filtered the other picker's
+# options to that label: no options.
 CMP_PICKERS = (("cmp_base", "BASE RUN", "base_run"), ("cmp_compare", "COMPARE RUN", "compare_run"))
 for _, _, kw in CMP_PICKERS:
-    SQL[f"{kw}_options"] = CMP_OPTIONS
+    SQL[f"{kw}_options"] = RUNS + CMP_LABEL + "\n" + with_default(kw, "cmp_label", """\
+  SELECT cmp_label, started_at, run_id, 1 AS opt_ord FROM labeled""")
+PICKED_BY = {True: "you picked it", False: "default (no run picked)"}
 SQL["compare_runs"] = RUNS + CMP_PICK + RUN_COUNTS + """, roles AS (
   SELECT 'Base run' AS role, 1 AS ord UNION ALL SELECT 'Compare run' AS role, 2 AS ord
 ), both_runs AS (
@@ -300,7 +325,8 @@ SQL["compare_runs"] = RUNS + CMP_PICK + RUN_COUNTS + """, roles AS (
 )
 SELECT x.role, r.run_mode AS mode, coalesce(r.run_label, '""" + NO_BASE + """') AS run,
        CASE WHEN r.run_id IS NOT NULL THEN """ + SHOWN_STATUS.format(r="r") + """ END AS status, r.run_by,
-       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN 'picked' ELSE 'default' END AS chosen_by,
+       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN '""" + PICKED_BY[True] + """'
+            ELSE '""" + PICKED_BY[False] + """' END AS chosen_by,
        CASE WHEN (SELECT run_id FROM brun) = (SELECT run_id FROM crun) THEN '""" + SAME_RUN + """' END AS note,
 """ + ",\n".join(f"       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c "
                  f"WHERE c.run_id = r.run_id AND c.status = '{st}'), 0) END AS {st.lower()}"
@@ -369,7 +395,8 @@ def dataset(name: str, display: str, params=()) -> dict:
     d = {"name": name, "displayName": display, "queryLines": lines(SQL[name])}
     if params:
         d["parameters"] = [{"keyword": k, "displayName": k, "dataType": "STRING",
-                            "defaultSelection": {"values": {"dataType": "STRING", "values": [{"value": ""}]}}}
+                            "defaultSelection": {"values": {"dataType": "STRING",
+                                                            "values": [{"value": PARAM_DEFAULTS.get(k, "")}]}}}
                            for k in params]
     return d
 
@@ -540,20 +567,23 @@ PAGES = [
             "position": {"x": 4 * i, "y": 0, "width": 4, "height": 2}}
            for i, (name, title, kw) in enumerate(CMP_PICKERS)],
          page_filter("cmp_change", "Change", "change", ("compare",), {"x": 8, "y": 0, "width": 4, "height": 2}),
-         text("cmp_note", ["Any two runs, either mode. Empty COMPARE RUN: the latest successful run of the MODE "
-                           "filter's mode. Empty BASE RUN: the successful run of the compare run's mode before it "
+         text("cmp_note", ["Any two runs, either mode. COMPARE RUN's default: the latest successful run of the MODE "
+                           "filter's mode. BASE RUN's default: the successful run of the compare run's mode before it "
                            "(else a finished one; FAILED runs stay selectable). "
-                           "The RUN filter doesn't apply on this page."], {"x": 0, "y": 2, "width": 12, "height": 1}),
+                           "The RUN filter doesn't apply on this page.\n", "\n",
+                           "Change: **unchanged** = the same status and exactly the same observation; **other change** "
+                           "= the status changed in a way not listed (e.g. PASS <-> MISSING, SKIP -> PASS), or the same "
+                           "status with a different observation."], {"x": 0, "y": 2, "width": 12, "height": 2}),
          table("cmp_runs", "compare_runs",
                [("role", "Role"), ("mode", "Mode"), ("run", "Run"), ("status", "Status"), ("run_by", "Run by"),
                 ("chosen_by", "Chosen"), ("pass", "PASS"), ("fail", "FAIL"), ("skip", "SKIP"),
                 ("manual", "MANUAL"), ("info", "INFO"), ("pending", "PENDING"), ("missing", "MISSING"),
-                ("note", "Note")], "Base run and compare run", {"x": 0, "y": 3, "width": 12, "height": 3}),
+                ("note", "Note")], "Base run and compare run", {"x": 0, "y": 4, "width": 12, "height": 3}),
          table("cmp_table", "compare",
                [("test_id", "Test"), ("persona", "Persona"), ("change", "Change"), ("base_status", "Base"),
                 ("compare_status", "Compare"), ("title", "Title"), ("base_observed", "Observed (base)"),
                 ("compare_observed", "Observed (compare)")],
-               "Every test in either run, changes first", {"x": 0, "y": 6, "width": 12, "height": 10})]},
+               "Every test in either run, changes first", {"x": 0, "y": 7, "width": 12, "height": 10})]},
     {"name": "inventory", "displayName": "Inventory", "pageType": "PAGE_TYPE_CANVAS", "layoutVersion": "GRID_V1",
      "layout": [
          table("inv_sel", "selection", SELECTED, "Selected run", {"x": 0, "y": 0, "width": 12, "height": 2}),
