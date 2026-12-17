@@ -4,7 +4,8 @@ test (src/lib/test_dashboard_sql.py, SQLite) can't show. Only SELECT / WITH stat
 
 1. Every dataset of src/dashboards/results.lvdash.json runs with its default parameters.
 2. Per mode: the RUN options are exactly the register's runs of that mode, newest first, every label unique; each
-   label selects exactly its own run (selection, results); the run history has one row per run.
+   label selects exactly its own run (selection, results); the run history has one row per run. Printed: each
+   label's status and the default run (empty RUN: the latest SUCCESS run, else the latest finished one).
 4. Compare: its BASE RUN / COMPARE RUN options are every run (both modes), each label picks exactly its run (the
    same label twice shows the same-run row); the defaults per MODE and the newest two runs, printed.
 3. The time conversion the dashboard uses (gen_dashboard.LOCAL) on literals: UTC instants around DST changes
@@ -112,8 +113,10 @@ def main():
         shown[(mode, "run_options")] = [(o,) for o in opts]
         shown[(mode, "run_history")] = [(h["run"], h["started_iso"]) for h in hrows]
         print(f"  {mode}: {len(want)} runs, {len(opts)} options ({len(set(opts))} distinct), history {len(hist)} rows")
-        for o in opts:
-            print(f"    {o}")
+        for o, rid in zip(opts, picked):
+            print(f"    {o}  [{ds('selection', mode=mode, run=o)[0]['status'] if rid else '?'}]")
+        d = ds("selection", mode=mode)
+        print(f"    default (RUN empty): {d[0]['run'] if d else None} [{d[0]['status'] if d else None}]")
         if picked != want or len(set(opts)) != len(opts):
             problems.append(f"{mode}: options select {picked}, the register has {want}")
         if hist != want:

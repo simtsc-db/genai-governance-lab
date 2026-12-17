@@ -254,9 +254,11 @@ def test_rm_dashboard_run_label_defaults_and_cascade():
     assert "coalesce((SELECT run_tz FROM reg ORDER BY started_at DESC, run_id DESC LIMIT 1), 'UTC') AS tz" in runs
     assert "' UTC'" not in runs and "CASE WHEN same_tag > 1 THEN run_id ELSE substr(run_id, -6) END" in runs
     assert "CASE WHEN finished THEN '' ELSE ' (unfinished)' END) AS run_label" in runs
-    # defaults: empty MODE = LAB if the install has LAB runs, else AUDIT; empty RUN = latest finished run of it
+    # defaults: empty MODE = LAB if the install has LAB runs, else AUDIT; empty RUN = its default run (the latest
+    # SUCCESS run, else the latest finished, else the latest; behaviour: test_dashboard_sql.py)
     assert "coalesce(nullif(:mode, '')" in runs and "THEN 'LAB'" in runs
-    assert "WHEN r.finished_rank = 1 AND r.run_mode = p.sel_mode THEN 2" in runs
+    assert "WHEN r.default_rank = 1 AND r.run_mode = p.sel_mode THEN 2" in runs
+    assert "PARTITION BY run_mode ORDER BY CASE WHEN finished AND coalesce(status, 'SUCCESS') = 'SUCCESS' THEN 0" in runs
     assert "(r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished" in runs
     # RUN options: every run of the selected mode (they cascade from MODE), newest first, no limit
     opts = _sql("run_options")

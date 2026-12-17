@@ -2,7 +2,8 @@
 generated dataset SQL runs on an in-memory SQLite database (the Spark functions it uses are registered as Python
 functions). Regressions: every run of the selected mode is an option, newest first, an unfinished one too; every label
 names exactly one run (two runs in the same second, a repeated DST hour) and selecting it shows that run; the empty
-default is the latest finished run of the mode; times are shown in the latest run's display zone (UTC when it has
+default is the latest successful run of the mode (a FAILED run only when there is no successful one, still selectable
+and marked FAILED); times are shown in the latest run's display zone (UTC when it has
 none); an unfinished run's results are marked partial. Compare: any two runs (BASE RUN / COMPARE RUN, either mode),
 its defaults, the same run picked twice, a test in only one run.
 
@@ -315,3 +316,73 @@ def test_dsql_compare_same_status_other_observation_and_unfinished_missing():
                                            compare_run="LAB · 2026-12-16 11:00 UTC · run003 (unfinished)")}
     assert (unf["S-01"]["base_status"], unf["S-01"]["compare_status"]) == ("MISSING", "MISSING")
     assert unf["S-01"]["change"] == "not recorded yet (unfinished run)" and unf["S-01"]["changed"] == 1
+
+
+FAILED_EMPTY = "FAILED: no results recorded (the run failed before any test ran)"
+FAILED_SOME = "FAILED: the run failed, its results may be incomplete"
+# LAB: two SUCCESS runs, then one that FAILED before any job ran (no result rows: seen live, 7bf7ba after d82bce).
+# AUDIT: an older register's run without a status (counts as successful), then a FAILED run with some results.
+DEF_RUNS = [_run("suite-l-ff98fd", "LAB", "2026-12-16 03:58:32", "2026-12-16 04:18:58"),
+            _run("suite-l-d82bce", "LAB", "2026-12-16 10:16:37", "2026-12-16 10:35:11"),
+            _run("suite-l-7bf7ba", "LAB", "2026-12-17 01:00:00", "2026-12-17 01:01:00", status="FAILED", n_pass=0),
+            _run("suite-a-aud001", "AUDIT", "2026-12-15 09:00:00", "2026-12-15 09:05:00", status=None),
+            _run("suite-a-aud002", "AUDIT", "2026-12-16 09:00:00", "2026-12-16 09:02:00", status="FAILED")]
+DEF_RES = [_res("suite-l-ff98fd", "A-01", "clinician", "PASS"), _res("suite-l-ff98fd", "P-01", "admin", "PASS"),
+           _res("suite-l-d82bce", "A-01", "clinician", "FAIL"), _res("suite-l-d82bce", "P-01", "admin", "PASS"),
+           _res("suite-a-aud001", "P-01", "admin", "PASS"), _res("suite-a-aud002", "P-01", "admin", "FAIL")]
+FAILED_LAB = "2026-12-17 01:00 UTC · 7bf7ba"
+
+
+def test_dsql_failed_latest_run_is_not_the_default_on_results_and_compare():
+    db = _db(DEF_RUNS, DEF_RES, CAT)
+    opts = [o["run_label"] for o in _query(db, "run_options")]
+    assert opts[0] == FAILED_LAB and len(opts) == 3                        # still listed, newest first
+    sel = _query(db, "selection")[0]
+    assert sel["run_id"] == "suite-l-d82bce" and sel["status"] == "SUCCESS"
+    assert {r["suite_run_id"] for r in _query(db, "results")} == {"suite-l-d82bce"}
+    head = _query(db, "compare_runs")
+    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-ff98fd", "default"),
+                                                             ("suite-l-d82bce", "default")]
+    assert [(r["test_id"], r["change"]) for r in _query(db, "compare")] == [("A-01", "new FAIL"),
+                                                                             ("P-01", "other change")]
+    assert {r["run"] for r in _query(db, "overview") if r["mode"] == "LAB"} == {"LAB · 2026-12-16 10:16 UTC · d82bce"}
+
+
+def test_dsql_failed_run_picked_explicitly_shows_the_failed_marker():
+    db = _db(DEF_RUNS, DEF_RES, CAT)
+    sel = _query(db, "selection", run=FAILED_LAB)[0]
+    assert sel["run_id"] == "suite-l-7bf7ba" and sel["status"] == FAILED_EMPTY and sel["run_finished"]
+    assert {r["status"] for r in _query(db, "results", run=FAILED_LAB)} == {"MISSING"}
+    head = _query(db, "compare_runs", compare_run="LAB · " + FAILED_LAB)
+    assert [(h["run_id"], h["chosen_by"]) for h in head] == [("suite-l-d82bce", "default"),
+                                                             ("suite-l-7bf7ba", "picked")]
+    assert head[1]["status"] == FAILED_EMPTY and head[1]["missing"] == 2
+    head = _query(db, "compare_runs", base_run="LAB · " + FAILED_LAB)       # picked as the base run too
+    assert head[0]["run_id"] == "suite-l-7bf7ba" and head[0]["chosen_by"] == "picked"
+    assert _query(db, "run_history")[0]["status"] == FAILED_EMPTY
+
+
+def test_dsql_only_failed_runs_default_to_the_latest_failed():
+    rows = [dict(r, status="FAILED") for r in DEF_RUNS if r["mode"] == "LAB"]
+    db = _db(rows, DEF_RES, CAT)
+    sel = _query(db, "selection")[0]
+    assert sel["run_id"] == "suite-l-7bf7ba" and sel["status"] == FAILED_EMPTY
+    assert [h["run_id"] for h in _query(db, "compare_runs")] == ["suite-l-d82bce", "suite-l-7bf7ba"]
+    assert _query(db, "compare_runs")[0]["status"] == FAILED_SOME
+    assert {r["run"] for r in _query(db, "overview")} == {"LAB · " + FAILED_LAB}
+
+
+def test_dsql_default_successful_run_per_mode():
+    db = _db(DEF_RUNS, DEF_RES, CAT)
+    sel = _query(db, "selection", mode="AUDIT")[0]                         # NULL status (older register): successful
+    assert sel["run_id"] == "suite-a-aud001" and sel["status"] == "FINISHED"
+    picked = _query(db, "selection", mode="AUDIT", run="2026-12-16 09:00 UTC · aud002")[0]
+    assert picked["run_id"] == "suite-a-aud002" and picked["status"] == FAILED_SOME
+    audit = _query(db, "compare_runs", mode="AUDIT")
+    assert [h["run_id"] for h in audit] == [None, "suite-a-aud001"]          # nothing before it: no base run
+    assert {(r["mode"], r["run"]) for r in _query(db, "overview")} == \
+        {("LAB", "LAB · 2026-12-16 10:16 UTC · d82bce"), ("AUDIT", "AUDIT · 2026-12-15 09:00 UTC · aud001")}
+    # base default: the SUCCESS run before the compare run, skipping a FAILED one in between
+    later = DEF_RUNS + [_run("suite-a-aud003", "AUDIT", "2026-12-17 09:00:00", "2026-12-17 09:05:00")]
+    assert [h["run_id"] for h in _query(_db(later, DEF_RES, CAT), "compare_runs", mode="AUDIT")] == \
+        ["suite-a-aud001", "suite-a-aud003"]
