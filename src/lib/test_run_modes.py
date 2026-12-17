@@ -224,13 +224,15 @@ def test_rm_dashboard_has_exactly_two_global_filters():
         assert any(q["query"]["datasetName"] == opts and "fields" in q["query"] for q in w["queries"])
     assert set(S_PARAM("mode")) == set(S_PARAM("run")) | {"compare", "compare_runs"}   # RUN: not on Compare
     # every parameterized dataset declares mode / run / run_id (Compare's: mode / base_run / compare_run), default
-    # empty (= the default run)
+    # empty (= the default run) except the run pickers': their explicit default option (same rule)
+    gen = _gen()
+    defaults = {"mode": "", "run_id": "", "run": gen.RUN_DEFAULT, **gen.CMP_DEFAULTS}
     for d in DASH["datasets"]:
         if "parameters" in d:
             kws = ("mode", "base_run", "compare_run") if d["name"] in ("compare", "compare_runs") else \
                 ("mode", "run", "run_id")
             assert [(p["keyword"], p["defaultSelection"]["values"]["values"]) for p in d["parameters"]] == \
-                [(k, [{"value": ""}]) for k in kws]
+                [(k, [{"value": defaults[k]}]) for k in kws]
 
 
 def test_rm_compare_pickers_each_have_their_own_options_dataset():
@@ -258,7 +260,9 @@ def test_rm_compare_pickers_each_have_their_own_options_dataset():
         assert "parameters" not in datasets[opts]                     # the options don't depend on any picker
         others = {q["query"]["datasetName"] for o in widgets if o is not w for q in o.get("queries", ())}
         assert opts not in others, opts                               # no other picker filters these options
-    assert datasets["base_run_options"]["queryLines"] == datasets["compare_run_options"]["queryLines"]
+    gen = _gen()                                                      # the same query but for the default option
+    base_q, cmp_q = ("".join(datasets[f"{k}_options"]["queryLines"]) for k in ("base_run", "compare_run"))
+    assert base_q.replace(gen.CMP_DEFAULTS["base_run"], gen.CMP_DEFAULTS["compare_run"]) == cmp_q != base_q
     assert "compare_options" not in datasets
     # the same rule everywhere: a filter's options dataset is used by no other widget of its page, and a global
     # filter's by no widget at all except that filter
@@ -275,12 +279,41 @@ def test_rm_compare_pickers_each_have_their_own_options_dataset():
             assert not opts & used, (w["name"], opts & used)
 
 
-def S_PARAM(keyword):
+def _gen():
     import importlib.util
     spec = importlib.util.spec_from_file_location("gen_dashboard", os.path.join(REPO, "scripts", "gen_dashboard.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    return m.param_datasets(keyword)
+    return m
+
+
+def S_PARAM(keyword):
+    return _gen().param_datasets(keyword)
+
+
+def test_rm_run_pickers_default_to_their_first_option():
+    """RUN, BASE RUN, COMPARE RUN: no blank entry. The options dataset lists the explicit default option first, the
+    same value is the parameter's default on every dataset the filter sets (so it shows selected), and the selection
+    SQL treats it as empty (the default rule; behaviour: test_dashboard_sql.py)."""
+    gen = _gen()
+    datasets = {d["name"]: d for d in DASH["datasets"]}
+    widgets = {l["widget"]["name"]: l["widget"] for p in DASH["pages"] for l in p["layout"]}
+    for name, kw, label in (("filter_run", "run", gen.RUN_DEFAULT),
+                            ("filter_cmp_base", "base_run", gen.CMP_DEFAULTS["base_run"]),
+                            ("filter_cmp_compare", "compare_run", gen.CMP_DEFAULTS["compare_run"])):
+        w = widgets[name]
+        opts_ds, field = w["queries"][0]["query"]["datasetName"], w["queries"][0]["query"]["fields"][0]["name"]
+        q = "".join(datasets[opts_ds]["queryLines"])
+        assert f"SELECT '{label}' AS {field}, NULL AS started_at, NULL AS run_id, 0 AS opt_ord" in q
+        assert q.rstrip().endswith("ORDER BY opt_ord, started_at DESC, run_id DESC")
+        assert "LIMIT" not in q.split("AS opt_ord", 1)[1]                    # every run
+        for qq in w["queries"][1:]:
+            p = next(p for p in datasets[qq["query"]["datasetName"]]["parameters"] if p["keyword"] == kw)
+            assert p["defaultSelection"]["values"]["values"] == [{"value": label}]
+        assert label.startswith("(") and label < "0" and "'" not in label   # sorts first, never a real label
+        assert gen.picked(kw) == f":{kw} NOT IN ('', '{label}')"
+        for ds in ("results", "selection") if kw == "run" else ("compare", "compare_runs"):
+            assert gen.picked(kw) in "".join(datasets[ds]["queryLines"]), (kw, ds)
 
 
 def _sql(name):
@@ -306,10 +339,11 @@ def test_rm_dashboard_run_label_defaults_and_cascade():
     assert "(r.status IS NULL OR (r.finished_at IS NOT NULL AND r.status <> 'RUNNING')) AS finished" in runs
     # RUN options: every run of the selected mode (they cascade from MODE), newest first, no limit
     opts = _sql("run_options")
-    assert opts.rstrip().endswith("WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC") and \
-        "LIMIT" not in opts.split("\nSELECT r.run_label", 1)[1]
+    assert "FROM runs r CROSS JOIN pick p\n  WHERE r.run_mode = p.sel_mode\n) o\nORDER BY opt_ord, started_at DESC" \
+        in opts and "LIMIT" not in opts.split("SELECT r.run_label", 1)[1]
     # any run of the mode is selectable, and :run resolves to a run ID only if exactly one run has that label
-    assert "WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode" in runs
+    assert "WHERE :run NOT IN ('', '" + _gen().RUN_DEFAULT + "') AND r.run_label = :run AND r.run_mode = p.sel_mode" \
+        in runs
     assert "WHEN c.n = 1 AND r.run_id = c.run_id THEN 1" in runs
     # modes of earlier versions (audit / demo) are read as AUDIT / LAB
     assert "WHEN 'DEMO' THEN 'LAB'" in runs

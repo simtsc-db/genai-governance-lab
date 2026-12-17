@@ -36,7 +36,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -98,7 +98,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -157,7 +157,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -202,7 +202,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -295,7 +295,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -308,8 +308,13 @@
     "    AND (r.started_at < s.started_at OR (r.started_at = s.started_at AND r.run_id < s.run_id))\n",
     "  ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1\n",
     ")\n",
-    "SELECT r.run_label, r.started_at FROM runs r CROSS JOIN pick p\n",
-    "WHERE r.run_mode = p.sel_mode ORDER BY r.started_at DESC, r.run_id DESC\n"
+    "SELECT run_label FROM (\n",
+    "  SELECT '(Default) latest successful run of this mode' AS run_label, NULL AS started_at, NULL AS run_id, 0 AS opt_ord\n",
+    "  UNION ALL\n",
+    "  SELECT r.run_label, r.started_at, r.run_id, 1 AS opt_ord FROM runs r CROSS JOIN pick p\n",
+    "  WHERE r.run_mode = p.sel_mode\n",
+    ") o\n",
+    "ORDER BY opt_ord, started_at DESC, run_id DESC\n"
    ],
    "parameters": [
     {
@@ -336,7 +341,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -460,7 +465,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -528,7 +533,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -584,7 +589,12 @@
     "), labeled AS (\n",
     "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
     ")\n",
-    "SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC\n"
+    "SELECT cmp_label FROM (\n",
+    "  SELECT '(Default) run before the Compare run' AS cmp_label, NULL AS started_at, NULL AS run_id, 0 AS opt_ord\n",
+    "  UNION ALL\n",
+    "  SELECT cmp_label, started_at, run_id, 1 AS opt_ord FROM labeled\n",
+    ") o\n",
+    "ORDER BY opt_ord, started_at DESC, run_id DESC\n"
    ]
   },
   {
@@ -620,7 +630,12 @@
     "), labeled AS (\n",
     "  SELECT *, concat(run_mode, ' \u00b7 ', run_label) AS cmp_label FROM runs\n",
     ")\n",
-    "SELECT cmp_label, started_at FROM labeled ORDER BY started_at DESC, run_id DESC\n"
+    "SELECT cmp_label FROM (\n",
+    "  SELECT '(Default) latest successful run' AS cmp_label, NULL AS started_at, NULL AS run_id, 0 AS opt_ord\n",
+    "  UNION ALL\n",
+    "  SELECT cmp_label, started_at, run_id, 1 AS opt_ord FROM labeled\n",
+    ") o\n",
+    "ORDER BY opt_ord, started_at DESC, run_id DESC\n"
    ]
   },
   {
@@ -661,10 +676,10 @@
     "  FROM runs\n",
     "), picked AS (\n",
     "  SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
-    "  WHERE :compare_run <> '' AND cmp_label = :compare_run\n",
+    "  WHERE :compare_run NOT IN ('', '(Default) latest successful run') AND cmp_label = :compare_run\n",
     "  UNION ALL\n",
     "  SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
-    "  WHERE :base_run <> '' AND cmp_label = :base_run\n",
+    "  WHERE :base_run NOT IN ('', '(Default) run before the Compare run') AND cmp_label = :base_run\n",
     "), crun AS (\n",
     "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m\n",
     "  LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id\n",
@@ -699,7 +714,8 @@
     ")\n",
     "SELECT x.role, r.run_mode AS mode, coalesce(r.run_label, 'no base run: no finished run of this mode before the compare run; pick a Base run') AS run,\n",
     "       CASE WHEN r.run_id IS NOT NULL THEN CASE WHEN NOT r.finished THEN concat(coalesce(r.status, 'RUNNING'), ' (unfinished: partial results)') WHEN r.status = 'FAILED' AND r.n_results = 0 THEN 'FAILED: no results recorded (the run failed before any test ran)' WHEN r.status = 'FAILED' THEN 'FAILED: the run failed, its results may be incomplete' ELSE coalesce(r.status, 'FINISHED') END END AS status, r.run_by,\n",
-    "       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN 'picked' ELSE 'default' END AS chosen_by,\n",
+    "       CASE WHEN r.run_id IS NULL THEN NULL WHEN r.was_picked THEN 'you picked it'\n",
+    "            ELSE 'default (no run picked)' END AS chosen_by,\n",
     "       CASE WHEN (SELECT run_id FROM brun) = (SELECT run_id FROM crun) THEN 'same run selected: Base run and Compare run are one run; pick two different runs' END AS note,\n",
     "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'PASS'), 0) END AS pass,\n",
     "       CASE WHEN r.run_id IS NOT NULL THEN coalesce((SELECT sum(n) FROM run_counts c WHERE c.run_id = r.run_id AND c.status = 'FAIL'), 0) END AS fail,\n",
@@ -737,7 +753,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) run before the Compare run"
         }
        ]
       }
@@ -752,7 +768,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run"
         }
        ]
       }
@@ -798,10 +814,10 @@
     "  FROM runs\n",
     "), picked AS (\n",
     "  SELECT 'compare' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
-    "  WHERE :compare_run <> '' AND cmp_label = :compare_run\n",
+    "  WHERE :compare_run NOT IN ('', '(Default) latest successful run') AND cmp_label = :compare_run\n",
     "  UNION ALL\n",
     "  SELECT 'base' AS role, min(run_id) AS run_id, count(*) AS n FROM labeled\n",
-    "  WHERE :base_run <> '' AND cmp_label = :base_run\n",
+    "  WHERE :base_run NOT IN ('', '(Default) run before the Compare run') AND cmp_label = :base_run\n",
     "), crun AS (\n",
     "  SELECT l.*, p.run_id IS NOT NULL AS was_picked FROM labeled l CROSS JOIN mode_default m\n",
     "  LEFT JOIN picked p ON p.role = 'compare' AND p.n = 1 AND p.run_id = l.run_id\n",
@@ -912,7 +928,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) run before the Compare run"
         }
        ]
       }
@@ -927,7 +943,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run"
         }
        ]
       }
@@ -971,7 +987,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -1019,7 +1035,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -1078,7 +1094,7 @@
     "  FROM runs\n",
     "), chosen AS (\n",
     "  SELECT min(r.run_id) AS run_id, count(*) AS n FROM runs r CROSS JOIN pick p\n",
-    "  WHERE :run <> '' AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
+    "  WHERE :run NOT IN ('', '(Default) latest successful run of this mode') AND r.run_label = :run AND r.run_mode = p.sel_mode\n",
     "), cand AS (\n",
     "  SELECT r.*, CASE WHEN :run_id <> '' AND r.run_id = :run_id THEN 0\n",
     "                   WHEN c.n = 1 AND r.run_id = c.run_id THEN 1\n",
@@ -1122,7 +1138,7 @@
        "dataType": "STRING",
        "values": [
         {
-         "value": ""
+         "value": "(Default) latest successful run of this mode"
         }
        ]
       }
@@ -2075,7 +2091,9 @@
       "name": "cmp_note",
       "multilineTextboxSpec": {
        "lines": [
-        "Any two runs, either mode. Empty COMPARE RUN: the latest successful run of the MODE filter's mode. Empty BASE RUN: the successful run of the compare run's mode before it (else a finished one; FAILED runs stay selectable). The RUN filter doesn't apply on this page."
+        "Any two runs, either mode. COMPARE RUN's default: the latest successful run of the MODE filter's mode. BASE RUN's default: the successful run of the compare run's mode before it (else a finished one; FAILED runs stay selectable). The RUN filter doesn't apply on this page.\n",
+        "\n",
+        "Change: **unchanged** = the same status and exactly the same observation; **other change** = the status changed in a way not listed (e.g. PASS <-> MISSING, SKIP -> PASS), or the same status with a different observation."
        ]
       }
      },
@@ -2083,7 +2101,7 @@
       "x": 0,
       "y": 2,
       "width": 12,
-      "height": 1
+      "height": 2
      }
     },
     {
@@ -2227,7 +2245,7 @@
      },
      "position": {
       "x": 0,
-      "y": 3,
+      "y": 4,
       "width": 12,
       "height": 3
      }
@@ -2325,7 +2343,7 @@
      },
      "position": {
       "x": 0,
-      "y": 6,
+      "y": 7,
       "width": 12,
       "height": 10
      }

@@ -2,7 +2,8 @@
 """Read-only live check of the results dashboard's SQL against an installed lab's results schema: what the offline
 test (src/lib/test_dashboard_sql.py, SQLite) can't show. Only SELECT / WITH statements are sent; nothing is written.
 
-1. Every dataset of src/dashboards/results.lvdash.json runs with its default parameters.
+1. Every dataset of src/dashboards/results.lvdash.json runs with its default parameters (the run pickers': their
+   explicit default option, listed first in their options; it selects what an empty value selects).
 2. Per mode: the RUN options are exactly the register's runs of that mode, newest first, every label unique; each
    label selects exactly its own run (selection, results); the run history has one row per run. Printed: each
    label's status and the default run (empty RUN: the latest SUCCESS run, else the latest finished one).
@@ -86,7 +87,15 @@ def main():
 
     def ds(name, **params):
         sql = "".join(next(d for d in DASH["datasets"] if d["name"] == name)["queryLines"])
-        return q(sql, {k: params.get(k, "") for k in ("mode", "run", "run_id", "base_run", "compare_run")})
+        return q(sql, {k: params.get(k, G.PARAM_DEFAULTS.get(k, ""))
+                       for k in ("mode", "run", "run_id", "base_run", "compare_run")})
+
+    def opts_of(name, col, kw, **params):
+        """A picker's options without its default option, which must come first (and only there)."""
+        got = [o[col] for o in ds(name, **params)]
+        if not got or got[0] != G.PARAM_DEFAULTS[kw] or G.PARAM_DEFAULTS[kw] in got[1:]:
+            problems.append(f"{name} {params}: the default option {G.PARAM_DEFAULTS[kw]!r} is not first: {got[:2]}")
+        return got[1:]
 
     print("1. every dataset with its defaults")
     for d in DASH["datasets"]:
@@ -100,7 +109,7 @@ def main():
     shown = {}                                         # (mode, dataset) -> what the default session shows
     for mode in sorted({r["m"] for r in reg}):
         want = [r["run_id"] for r in reg if r["m"] == mode]
-        opts = [o["run_label"] for o in ds("run_options", mode=mode)]
+        opts = opts_of("run_options", "run_label", "run", mode=mode)
         picked = []
         for label in opts:
             sel = ds("selection", mode=mode, run=label)
@@ -110,13 +119,15 @@ def main():
                 problems.append(f"{mode}: label {label!r} selects {[s['run_id'] for s in sel]}, results {res}")
         hrows = ds("run_history", mode=mode)
         hist = [h["run_id"] for h in hrows]
-        shown[(mode, "run_options")] = [(o,) for o in opts]
+        shown[(mode, "run_options")] = [(G.RUN_DEFAULT,)] + [(o,) for o in opts]
         shown[(mode, "run_history")] = [(h["run"], h["started_iso"]) for h in hrows]
         print(f"  {mode}: {len(want)} runs, {len(opts)} options ({len(set(opts))} distinct), history {len(hist)} rows")
         for o, rid in zip(opts, picked):
             print(f"    {o}  [{ds('selection', mode=mode, run=o)[0]['status'] if rid else '?'}]")
         d = ds("selection", mode=mode)
-        print(f"    default (RUN empty): {d[0]['run'] if d else None} [{d[0]['status'] if d else None}]")
+        print(f"    default ({G.RUN_DEFAULT}): {d[0]['run'] if d else None} [{d[0]['status'] if d else None}]")
+        if [x["run_id"] for x in d] != [x["run_id"] for x in ds("selection", mode=mode, run="")]:
+            problems.append(f"{mode}: the RUN default option selects another run than an empty RUN")
         if picked != want or len(set(opts)) != len(opts):
             problems.append(f"{mode}: options select {picked}, the register has {want}")
         if hist != want:
@@ -151,8 +162,8 @@ def main():
                             problems.append(f"session {tz}: {name} ({mode}) shows {got}, default session {want}")
                     print(f"  session {tz}: RUN options and run history equal the default session's")
     print("4. Compare: BASE RUN / COMPARE RUN options, defaults, every label picks its own run, an explicit pair")
-    labels = [o["cmp_label"] for o in ds("compare_run_options")]
-    if [o["cmp_label"] for o in ds("base_run_options")] != labels:
+    labels = opts_of("compare_run_options", "cmp_label", "compare_run")
+    if opts_of("base_run_options", "cmp_label", "base_run") != labels:
         problems.append("compare options: BASE RUN and COMPARE RUN list different runs")
     if len(labels) != len(reg) or len(set(labels)) != len(labels):
         problems.append(f"compare options: {len(labels)} labels ({len(set(labels))} distinct), {len(reg)} runs")
@@ -167,10 +178,13 @@ def main():
             counts[r["change"]] = counts.get(r["change"], 0) + 1
         print(f"    changes: {counts}")
     for mode in [""] + sorted({r["m"] for r in reg}):
-        show(ds("compare_runs", mode=mode), ds("compare", mode=mode), f"defaults (MODE {mode or 'empty'})")
+        head = ds("compare_runs", mode=mode)
+        show(head, ds("compare", mode=mode), f"defaults (MODE {mode or 'empty'})")
+        if head != ds("compare_runs", mode=mode, base_run="", compare_run=""):
+            problems.append(f"compare (MODE {mode or 'empty'}): the default options pick another pair than empty")
     for label, r in zip(labels, reg):
         head = ds("compare_runs", compare_run=label, base_run=label)
-        if [(h["run_id"], h["chosen_by"]) for h in head] != [(r["run_id"], "picked")] * 2:
+        if [(h["run_id"], h["chosen_by"]) for h in head] != [(r["run_id"], G.PICKED_BY[True])] * 2:
             problems.append(f"compare: label {label!r} picks {[h['run_id'] for h in head]}, expected {r['run_id']}")
         same = ds("compare", compare_run=label, base_run=label)
         if [x["change"] for x in same] != [G.SAME_RUN]:

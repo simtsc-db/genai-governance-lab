@@ -96,8 +96,8 @@ Both paths use the same runner (`src/lib/runner.py`), the same checks and the sa
   start time and run ID tag), default to the latest successful run of the install's mode (else its latest finished
   one; FAILED runs stay selectable and say so); pages: Overview (latest AUDIT and LAB side by side), Run history
   (tests per status over time), Results, Compare (any two runs of either mode, picked with the page's own BASE RUN and
-  COMPARE RUN filters; empty: the latest successful run of the MODE and the successful run of its mode before it;
-  changes first). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview
+  COMPARE RUN filters; their first option, the default: the latest successful run of the MODE and the successful
+  run of its mode before it; changes first). After a run, **Refresh** the dashboard if it doesn't list it yet (Lakeview
   caches results for up to 24 hours).
 * `lab` run: personas → setup → three persona jobs → collect → audit →
   results, then one evidence run (audit logs, gateway usage, inference table) scheduled about 24 hours later, for
