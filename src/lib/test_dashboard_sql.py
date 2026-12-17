@@ -256,7 +256,8 @@ def test_dsql_compare_defaults_latest_of_the_mode_and_the_run_before_it():
     assert rows[0]["base_observed"] == "pass in lab001" and rows[0]["compare_observed"] == "fail in lab002"
     audit = _query(db, "compare_runs", mode="AUDIT")                       # MODE sets the defaults
     assert [h["run_id"] for h in audit] == ["suite-a-aud001", "suite-a-aud002"]
-    assert {k[0]: c["change"] for k, c in _cmp(db, mode="AUDIT").items()} == {"O-01": "new FAIL", "P-01": "unchanged"}
+    assert {k[0]: c["change"] for k, c in _cmp(db, mode="AUDIT").items()} == \
+        {"O-01": "new FAIL", "P-01": "other change"}                        # PASS both, observation differs
     assert _query(db, "compare", compare_run="no such run")[0]["compare_status"] == "FAIL"   # unknown: default
 
 
@@ -292,3 +293,25 @@ def test_dsql_compare_same_run_and_no_base_run_say_so():
     assert head[0]["run_id"] is None and head[0]["run"].startswith("no base run")
     assert head[1]["run_id"] == "suite-l-lab001"
     assert head[0]["status"] is None and head[0]["pass"] is None and head[1]["status"] == "SUCCESS"
+
+
+def test_dsql_compare_same_status_other_observation_and_unfinished_missing():
+    """Review of #26: equal status with a different observation is a change; a finished MISSING vs an unfinished
+    run's MISSING is 'not recorded yet', not 'unchanged'."""
+    rows = [_run("suite-l-lab001", "LAB", "2026-12-16 03:00:00", "2026-12-16 03:20:00"),
+            _run("suite-l-lab002", "LAB", "2026-12-16 10:00:00", "2026-12-16 10:20:00"),
+            _run("suite-l-run003", "LAB", "2026-12-16 11:00:00", None, status="RUNNING")]
+    res = [("suite-l-lab001", "A-01", "clinician", 4, "Genie answers", "FAIL", "error A", "2026-12-16 03:10:00"),
+           ("suite-l-lab002", "A-01", "clinician", 4, "Genie answers", "FAIL", "error B", "2026-12-16 10:10:00"),
+           ("suite-l-lab001", "P-01", "admin", 1, "Region", "PASS", "ok", "2026-12-16 03:10:00"),
+           ("suite-l-lab002", "P-01", "admin", 1, "Region", "PASS", "ok", "2026-12-16 10:10:00")]
+    db = _db(rows, res, CAT)
+    got = _query(db, "compare")                                            # default: lab001 -> lab002
+    assert [(r["test_id"], r["change"], r["changed"]) for r in got] == \
+        [("A-01", "other change", 1), ("P-01", "unchanged", 0)]            # changes first
+    # base: a finished run without a result for S-01 (MISSING); compare: the unfinished run, nothing recorded yet
+    cat = CAT + [("S-01", "clinician", 5, "Serving", "allowed", "demo", "persona")]
+    unf = {r["test_id"]: r for r in _query(_db(rows, res, cat), "compare",
+                                           compare_run="LAB · 2026-12-16 11:00 UTC · run003 (unfinished)")}
+    assert (unf["S-01"]["base_status"], unf["S-01"]["compare_status"]) == ("MISSING", "MISSING")
+    assert unf["S-01"]["change"] == "not recorded yet (unfinished run)" and unf["S-01"]["changed"] == 1

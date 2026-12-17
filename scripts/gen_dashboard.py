@@ -262,7 +262,9 @@ CMP_PICK = CMP_LABEL + """, mode_default AS (
 )"""
 SAME_RUN = "same run selected: Base run and Compare run are one run; pick two different runs"
 NO_BASE = "no base run: no finished run of this mode before the compare run; pick a Base run"
-# Change categories, changes first (change_order)
+# Change categories, changes first (change_order). A missing result of an unfinished run is 'not recorded yet' whatever
+# the other run has. 'unchanged' = the same status AND exactly the same observation text (compared verbatim, no
+# normalisation): the same status with a different observation (FAIL 'error A' -> FAIL 'error B') is 'other change'.
 CHANGES = ["new FAIL", "fixed", "newly SKIP", "only in base run", "only in compare run", "other change",
            "not recorded yet (unfinished run)", "unchanged"]
 SQL["compare_options"] = RUNS + CMP_LABEL + """
@@ -293,12 +295,13 @@ SQL["compare"] = RUNS + CMP_PICK + ", " + results_for("brun", "b") + ", " + resu
   SELECT p.*, CASE
            WHEN p.base_status IS NULL THEN 'only in compare run'
            WHEN p.compare_status IS NULL THEN 'only in base run'
-           WHEN p.compare_status = p.base_status THEN 'unchanged'
            WHEN (NOT cr.finished AND p.compare_status = 'MISSING') OR (NOT br.finished AND p.base_status = 'MISSING')
              THEN 'not recorded yet (unfinished run)'
-           WHEN p.compare_status = 'FAIL' THEN 'new FAIL'
+           WHEN p.compare_status = p.base_status AND coalesce(p.compare_observed, '') = coalesce(p.base_observed, '')
+             THEN 'unchanged'
+           WHEN p.compare_status = 'FAIL' AND p.base_status <> 'FAIL' THEN 'new FAIL'
            WHEN p.base_status = 'FAIL' AND p.compare_status = 'PASS' THEN 'fixed'
-           WHEN p.compare_status = 'SKIP' THEN 'newly SKIP'
+           WHEN p.compare_status = 'SKIP' AND p.base_status <> 'SKIP' THEN 'newly SKIP'
            ELSE 'other change' END AS change
   FROM pair p CROSS JOIN crun cr CROSS JOIN brun br
   WHERE br.run_id <> cr.run_id
