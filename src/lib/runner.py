@@ -1036,6 +1036,53 @@ def acl_teardown_action(rec: dict, live_levels) -> tuple:
     return "unresolved", f"live entry is now {levels}, not the recorded {want}: manual review"
 
 
+def receipted_acl(receipts: list, role: str, principal_id) -> dict | None:
+    """ANY ACL receipt, in any state, for this entry's key: object|ID|role and the principal's immutable ID (group SCIM
+    ID or application ID). This is exactly the key IdentityStore.add_receipt refuses a second receipt for, so a grant
+    is only ever chosen when its receipt can be written. None if there is none."""
+    for r in receipts:
+        if r.get("kind") == "acl" and r.get("role") == role and str(r.get("scim_id")) == str(principal_id):
+            return r
+    return None
+
+
+def acl_grant_action(receipt: dict | None, live_levels: list, level: str) -> tuple:
+    """What a run does with one ACL entry it needs, decided BEFORE any permission is written. receipt: receipted_acl()
+    for this entry's key (any state), or None; live_levels: the principal's direct (non-inherited) levels now.
+    -> ('grant' | 'restore' | 'present' | 'keep' | 'stop', why)
+       grant    no receipt, no entry: add it with a new receipt
+       restore  active receipt of this level with valid proof, no entry (a bundle redeploy rewrote the ACL): add it
+                again, keep the receipt (no second one)
+       present  active receipt, entry exactly at the recorded level: nothing to do
+       keep     no receipt, an entry exists: not the lab's, never adopted or changed
+       stop     a receipt that isn't active (deleted, unresolved, pending removal: an uninstall decided it), whose
+                level or proof doesn't match, or an entry at another level: nothing is written, manual review.
+                The store defines no re-activation of a receipt, so none is attempted."""
+    levels = sorted(live_levels or [])
+    if receipt is None:
+        return ("keep", "an entry the lab didn't add: kept as it is, not recorded") if levels else \
+            ("grant", "absent: added with a receipt")
+    state = str(receipt.get("state") or "")
+    if state != "active":
+        return "stop", (f"its receipt is {state or 'without a state'} ({receipt.get('note') or 'no note'}), not active: "
+                        "not granted again (a second receipt is refused); finish the uninstall or resolve by hand")
+    if acl_level(receipt) != level or not receipt_proof_ok(receipt):
+        return "stop", (f"its receipt records {acl_level(receipt)}"
+                        f"{'' if receipt_proof_ok(receipt) else ' without valid before/after proof'}, not a provable "
+                        f"{level}: not granted, manual review")
+    if not levels:
+        return "restore", f"receipted {level} entry removed by a redeploy: restored, the receipt kept"
+    if levels == [level]:
+        return "present", f"receipted {level} entry present"
+    return "stop", f"the receipted {level} entry is now {levels}: not the lab's to change, manual review"
+
+
+def is_git_folder_status(info: dict) -> bool:
+    """A workspace get-status response (JSON) of a Git folder: REPO, or DIRECTORY with is_git_folder true."""
+    t = str((info or {}).get("object_type") or "")
+    return bool((info or {}).get("object_id")) and (t == "REPO" or (t == "DIRECTORY" and info.get("is_git_folder") is True))
+
+
 def manual_steps(cfg: Config, me: str, failed: str = "") -> str:
     """Exact console steps for the manual fallback (no account-level automation)."""
     ids = persona_identities(cfg.persona_prefix)
@@ -3054,6 +3101,9 @@ class Runner:
                 add(ST_STOP if why else ST_RUN, "warehouse access",
                     f"{why}: deploy with a warehouse you manage (warehouse_id), or ask its owner" if why else
                     f"CAN_USE on {self._wh[0]} for the persona groups (added only where absent; removed by uninstall)")
+                if dep is not None and not why:
+                    for st_, detail in self.receipted_acl_plan(dep):
+                        add(st_, "redeployed access", detail)
         if dep is not None:                    # also on a fresh install: the first seal needs a confirmed preview
             try:
                 prop = self.proposed_inventory(dep)
@@ -3544,34 +3594,88 @@ class Runner:
     def grant_warehouse_use(self, groups: dict, st: IdentityStore) -> list:
         """CAN_USE on the run's SQL warehouse for the persona groups (Genie, the DBSQL MCP test and the probes run SQL
         as the personas). Added only where the group has no direct entry yet, each with a before/after receipt that
-        uninstall uses to remove exactly that entry."""
+        uninstall uses to remove exactly that entry. A bundle redeploy rewrites the warehouse ACL from the bundle's
+        permissions and drops these entries: an entry with an active receipt for exactly this warehouse, group ID and
+        level is then added again under that receipt (no second receipt). Any receipt for the entry that isn't active
+        (deleted, unresolved, pending) stops the run before anything is written. Returns the groups newly added."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
         self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the warehouse is this sealed job's warehouse_id
         wid = self.warehouse()
+        receipts = st.receipts()
         added = []
         for role in WAREHOUSE_ROLES:
             g = groups[role]
+            key = f"warehouses|{wid}|{role}"
             before = self.principal_levels("warehouses", wid, "group", g)
             if before is None:
                 raise Stop(f"warehouse {wid} not found while granting CAN_USE")
-            if before:
+            if before and not any(r.get("kind") == "acl" and r.get("role") == key for r in receipts):
                 continue                                  # an entry the lab didn't add: kept as it is, not recorded
             named = groups_named(self.w, g)
             if len(named) != 1:
                 raise Stop(f"{len(named)} workspace groups are named {g}: the CAN_USE entry can't be tied to one")
             gid = named[0][0]
+            act, why = acl_grant_action(receipted_acl(receipts, key, gid), before, "CAN_USE")
+            if act == "stop":
+                raise Stop(f"CAN_USE on warehouse {wid} for {g}: {why}")
+            if act in ("keep", "present"):
+                continue
             self.w.permissions.update("warehouses", wid, access_control_list=[
                 AccessControlRequest(group_name=g, permission_level=PermissionLevel.CAN_USE)])
             after = sorted(retry(lambda g=g: self.principal_levels("warehouses", wid, "group", g) or [],
                                  sleep=self.sleep, ok=lambda v: v == ["CAN_USE"]))
             if after != ["CAN_USE"]:
                 raise Stop(f"CAN_USE on warehouse {wid} for {g} not visible as exactly CAN_USE (got {after})")
-            st.add_receipt("acl", f"warehouses|{wid}|{role}", g, gid, "",
+            if act == "restore":
+                self.log(f"CAN_USE on warehouse {wid} for {g}: restored after redeploy (verified; existing receipt "
+                         "kept)")
+                continue
+            st.add_receipt("acl", key, g, gid, "",
                            {"confirmed_absent_before": True, "before": [], "after": ["CAN_USE"], "level": "CAN_USE",
                             "principal_type": "group", "principal": g, "principal_id": gid,
                             "object": f"warehouse {wid}", "created_at": str(now())})
             added.append(g)
         return added
+
+    def receipted_acl_plan(self, dep: Deployment) -> list:
+        """Read only, for preflight: [(status, detail)] for every ACL receipt on the run's warehouse or notebook folder
+        whose live entry a redeploy removed (run restores it under the receipt), or that run stops on (a receipt that
+        isn't active, or an entry now at another level). [] when nothing differs or no identity store exists yet."""
+        try:
+            st = self.store(dep)
+            if not st.open(create=False):
+                return []
+            receipts = [r for r in st.receipts() if r.get("kind") == "acl"]
+            if not receipts:
+                return []
+            objects = {("warehouses", str(self.warehouse()))}
+            try:
+                _, otype, oid = self._source_object()
+                objects.add((otype, oid))
+            except Exception:  # noqa: BLE001 - the run's own CAN_READ step reports an unreadable folder
+                pass
+            out = []
+            for rec in receipts:
+                otype, oid, _ = rec["role"].split("|")
+                if (otype, oid) not in objects:
+                    continue
+                ptype, who = acl_principal(rec)
+                levels = self.principal_levels(otype, oid, ptype, who)
+                if levels is None:
+                    continue
+                act, why = acl_grant_action(rec, levels, acl_level(rec))
+                obj = f"warehouse {oid}" if otype == "warehouses" else f"the notebook folder ({otype} {oid})"
+                if act == "restore" and self.acl_owner_check(rec):
+                    out.append((ST_STOP, f"{acl_level(rec)} on {obj} for {who}: removed by a redeploy, but "
+                                         f"{self.acl_owner_check(rec)}: not restored, manual review"))
+                elif act == "restore":
+                    out.append((ST_RUN, f"will restore {acl_level(rec)} removed by a redeploy on {obj} for {who} "
+                                        "(existing receipt kept)"))
+                elif act == "stop":
+                    out.append((ST_STOP, f"{acl_level(rec)} on {obj} for {who}: {why}"))
+            return out
+        except Exception as e:  # noqa: BLE001 - preflight never raises for a finding
+            return [(ST_STOP, f"couldn't compare the receipted ACL entries with the live ones: {first_line(e, 150)}")]
 
     def warehouse_acl_check(self) -> str | None:
         """None if the caller can manage the run's warehouse ACL (needed to grant the personas CAN_USE), else why not."""
@@ -3589,24 +3693,35 @@ class Runner:
         return f"you can't manage the permissions of warehouse {wid} (need CAN_MANAGE)"
 
     def grant_source_read(self, apps: dict, st: IdentityStore) -> list:
-        """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt."""
+        """CAN_READ for each persona SP on the folder that holds the notebooks, with a before/after receipt. An entry
+        with an active receipt for exactly this folder, application ID and level that a redeploy removed is added again
+        under that receipt (no second receipt); a receipt that isn't active stops the run before anything is written.
+        Returns the personas newly added."""
         from databricks.sdk.service.iam import AccessControlRequest, PermissionLevel
         self.own_job(self.bound_dep().jobs.get("lab_audit"))    # the folder of this sealed job's notebooks
         root, otype, oid = self._source_object()
         if otype == "jobs":
             self.own_job(oid)
+        receipts = st.receipts()
         added = []
         for p, a in apps.items():
+            key = f"{otype}|{oid}|{p}"
             before = self.sp_direct_levels(otype, oid, a) or []
-            if before:
-                continue                                  # already has a direct entry: not the lab's, not recorded
+            act, why = acl_grant_action(receipted_acl(receipts, key, a), before, "CAN_READ")
+            if act == "stop":
+                raise Stop(f"CAN_READ on {root} for {p}: {why}")
+            if act in ("keep", "present"):
+                continue                                  # keep: a direct entry that isn't the lab's, not recorded
             self.w.permissions.update(otype, oid, access_control_list=[
                 AccessControlRequest(service_principal_name=a, permission_level=PermissionLevel.CAN_READ)])
             after = sorted(retry(lambda a=a: self.sp_direct_levels(otype, oid, a) or [], sleep=self.sleep,
                                  ok=lambda v: v == ["CAN_READ"]))
             if after != ["CAN_READ"]:
                 raise Stop(f"CAN_READ on {root} for {p} not visible as exactly CAN_READ (got {after})")
-            st.add_receipt("acl", f"{otype}|{oid}|{p}", a, a, a,
+            if act == "restore":
+                self.log(f"CAN_READ on {root} for {p}: restored after redeploy (verified; existing receipt kept)")
+                continue
+            st.add_receipt("acl", key, a, a, a,
                            {"confirmed_absent_before": True, "before": [], "after": ["CAN_READ"], "object": root,
                             "created_at": str(now())})
             added.append(p)
@@ -3748,13 +3863,15 @@ class Runner:
             self.log(f"run register: added {len(missing)} column(s) to {full}")
 
     def git_commit(self) -> str | None:
-        """The commit the runner runs from, where known: the Git folder's head (Repos API) or the checkout's."""
+        """The commit the runner runs from, where known: the Git folder's head (Repos API) or the checkout's. Reads
+        only. A Git folder reports object_type REPO (under /Repos) or DIRECTORY with is_git_folder true (elsewhere in
+        the workspace); the SDK's ObjectInfo drops is_git_folder, so the status is read from the REST API."""
         src = self.source_dir
         try:
             if src.startswith("/Workspace/"):
-                info = self.w.workspace.get_status(ws_path(src))
-                if str(_v(info.object_type)) == "REPO":
-                    return str(self.w.repos.get(int(info.object_id)).head_commit_id or "") or None
+                info = self.api("GET", "/api/2.0/workspace/get-status", query={"path": ws_path(src)}) or {}
+                if is_git_folder_status(info):
+                    return str(self.w.repos.get(int(info["object_id"])).head_commit_id or "") or None
                 return None
             import subprocess
             out = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10)
